@@ -102,6 +102,30 @@ final class PictureChipsTests: XCTestCase {
         XCTAssertEqual(chips(textView).map(\.number), [1, 2, 3])
     }
 
+    /// A clipboard that's only a picture (a screenshot taken to the
+    /// clipboard) leaves Paste on, so ⌘V reaches `paste(_:)` instead of
+    /// beeping. A plain text view lists only text types as readable, and
+    /// AppKit turned Paste off for it (Yuriy, 6 Nov).
+    func testPasteIsOnForAClipboardThatIsOnlyAPicture() {
+        let (_, textView) = composer()
+        let board = NSPasteboard(name: NSPasteboard.Name("threadbear-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        let png = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            .representation(using: .png, properties: [:])!
+        board.setData(png, forType: .png)
+        textView.pasteSource = board
+        let item = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        XCTAssertTrue(textView.validateMenuItem(item))
+        XCTAssertTrue(textView.validateUserInterfaceItem(item))
+
+        // Nothing on it: still off, as before.
+        board.clearContents()
+        XCTAssertFalse(textView.validateMenuItem(item))
+    }
+
     /// One that couldn't be read goes again; none go where they aren't allowed.
     func testAPictureThatCouldNotBeReadGoes() async throws {
         let (_, textView) = composer()

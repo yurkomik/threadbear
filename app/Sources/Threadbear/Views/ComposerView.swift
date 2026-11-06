@@ -722,9 +722,26 @@ final class ComposerTextView: NSTextView {
         nextResponder?.tryToPerform(#selector(NSResponder.cancelOperation(_:)), with: sender)
     }
 
+    /// Where ⌘V reads from: the clipboard, or a private board in tests.
+    var pasteSource: NSPasteboard = .general
+
     override func paste(_ sender: Any?) {
-        if takeImages(from: .general) { return }
+        if takeImages(from: pasteSource) { return }
         super.paste(sender)
+    }
+
+    /// A plain text view lists only text types as readable, so AppKit
+    /// turned Paste off for a clipboard that's only a picture (a
+    /// screenshot taken to the clipboard) and ⌘V beeped before `paste(_:)`
+    /// ran (Yuriy, 6 Nov). Pictures and files keep it on.
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), isEditable, hasFiles(pasteSource) { return true }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(paste(_:)), isEditable, hasFiles(pasteSource) { return true }
+        return super.validateMenuItem(menuItem)
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
