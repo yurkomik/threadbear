@@ -507,6 +507,8 @@ function formatUpdate(u: NonNullable<RunnerStatus['update']>, now: number): stri
       return `Following main: off${u.reason ? ` (${u.reason})` : ''}`;
     case 'checking':
       return `Following main: checking it now`;
+    case 'available':
+      return `Following main: main${at}${u.subject ? ` (${u.subject})` : ''} is waiting for Install (askBeforeUpdating); \`tb rpc runner.installUpdate\` installs it`;
     case 'building':
       return `Following main: building a release of main${at}`;
     case 'waiting':

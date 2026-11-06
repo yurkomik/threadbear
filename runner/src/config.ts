@@ -147,6 +147,8 @@ export type RunnerJson = {
   poolFolders?: Record<string, string[]>;
   pools?: unknown[];
   followMain?: boolean;
+  // Following main waits for Install (settings.ts); off unless true.
+  askBeforeUpdating?: boolean;
   bulletReplies?: boolean;
   oneReply?: boolean;
   // bringIn: how often a fork's runner starts a thread to bring in Mike's

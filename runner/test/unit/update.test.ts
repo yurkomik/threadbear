@@ -479,3 +479,61 @@ test('a failed backend deploy holds the runner back until main changes', async (
   assert.deepEqual(h.backendDeploys, ['c2', 'c3']);
   assert.equal(h.deploys, 1);
 });
+
+// askBeforeUpdating in runner.json (Yuriy, 6 Nov): a change on main waits as
+// "available" until someone clicks Install; nothing is deployed or built first.
+test('asking first: a change to main waits as available, and Install builds it', async () => {
+  const h = harness({}, { ask: () => true, backendPending: async () => false });
+  h.u.start();
+  const d = await h.u.check();
+  assert.deepEqual(d, { action: 'nothing', why: 'waiting for someone to install it' });
+  const s = h.u.status();
+  assert.equal(s.state, 'available');
+  assert.equal(s.commit, 'c2');
+  assert.equal(s.subject, 'Steering');
+  assert.equal(h.deploys, 0);
+  assert.deepEqual(h.backendDeploys, []);
+  assert.deepEqual(h.restarts, []);
+  // Looked at again: still waiting, still nothing built.
+  await h.u.check();
+  assert.equal(h.deploys, 0);
+  assert.equal(h.u.status().state, 'available');
+  // Install: the backend, the build and the restart, as without asking.
+  assert.equal(h.u.install(), true);
+  await h.u.check();
+  assert.deepEqual(h.backendDeploys, ['c2']);
+  assert.equal(h.deploys, 1);
+  assert.deepEqual(h.restarts, [{ release: 'r2', reason: 'Updating to main at c2: Steering' }]);
+  assert.equal(h.u.status().state, 'waiting');
+});
+
+test('asking first: main moving on after Install asks again; a backend-only change asks too', async () => {
+  let backend = false;
+  const h = harness({}, { ask: () => true, backendPending: async () => backend });
+  h.u.start();
+  await h.u.check();
+  assert.equal(h.u.install(), true);
+  // Main moved before the build started: that's not what was agreed to.
+  h.main = { ...h.main, commit: 'c3', short: 'c3', subject: 'More steering' };
+  await h.u.check();
+  assert.equal(h.deploys, 0);
+  assert.equal(h.u.status().state, 'available');
+  assert.equal(h.u.status().commit, 'c3');
+
+  // Nothing for the runner on main, but the backend or website changed.
+  const b = harness({}, { ask: () => true, backendPending: async () => backend });
+  b.main = { ...b.main, tree: 'a+b+c+d' };
+  b.u.start();
+  await b.u.check();
+  assert.equal(b.u.status().state, 'idle');
+  assert.equal(b.u.install(), false, 'nothing to install');
+  backend = true;
+  await b.u.check();
+  assert.equal(b.u.status().state, 'available');
+  assert.deepEqual(b.backendDeploys, []);
+  assert.equal(b.u.install(), true);
+  await b.u.check();
+  assert.deepEqual(b.backendDeploys, ['c2']);
+  assert.equal(b.deploys, 0, 'no runner change, so no runner build');
+  assert.equal(b.u.status().state, 'idle');
+});

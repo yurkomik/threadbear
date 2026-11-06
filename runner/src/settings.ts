@@ -16,6 +16,9 @@ export type Settings = {
   idleMinutes: number;
   maxLiveCLIs: number;
   followMain: boolean;
+  // Following main waits for Install rather than updating by itself, for
+  // the runner and the app (update.ts, AppUpdate.swift). Off unless set.
+  askBeforeUpdating: boolean;
   bulletReplies: boolean;
   oneReply: boolean;
   // How often a fork's runner starts a thread to bring in Mike's releases
@@ -32,6 +35,7 @@ export type SettingsUpdate = {
   idleMinutes?: number;
   maxLiveCLIs?: number;
   followMain?: boolean;
+  askBeforeUpdating?: boolean;
   bulletReplies?: boolean;
   oneReply?: boolean;
   bringIn?: BringInSetting;
@@ -57,6 +61,7 @@ export class SettingsService {
       maxLiveCLIs: this.cfg.maxLive,
       // What the next start will do, which is what the switch means.
       followMain: readRunnerJson(this.cfg.home).followMain !== false,
+      askBeforeUpdating: readRunnerJson(this.cfg.home).askBeforeUpdating === true,
       bulletReplies: this.cfg.bulletReplies,
       oneReply: this.cfg.oneReply,
       bringIn: bringInSetting(this.cfg.home),
@@ -100,6 +105,8 @@ export class SettingsService {
     }
     // Saved only: the updater reads it when the runner starts.
     if (u.followMain !== undefined) json.followMain = u.followMain;
+    // Read at each check (update.ts) and by the app, so it applies at once.
+    if (u.askBeforeUpdating !== undefined) json.askBeforeUpdating = u.askBeforeUpdating;
     if (u.bulletReplies !== undefined) json.bulletReplies = this.cfg.bulletReplies = u.bulletReplies;
     if (u.oneReply !== undefined) json.oneReply = this.cfg.oneReply = u.oneReply;
     // Read each time it's needed (bring-in.ts), so this takes effect at once.
@@ -131,6 +138,10 @@ export function settingsMethods(s: SettingsService): Record<string, (p: Record<s
       if (p.followMain !== undefined) {
         if (typeof p.followMain !== 'boolean') throw bad('followMain must be a boolean');
         u.followMain = p.followMain;
+      }
+      if (p.askBeforeUpdating !== undefined) {
+        if (typeof p.askBeforeUpdating !== 'boolean') throw bad('askBeforeUpdating must be a boolean');
+        u.askBeforeUpdating = p.askBeforeUpdating;
       }
       if (p.bulletReplies !== undefined) {
         if (typeof p.bulletReplies !== 'boolean') throw bad('bulletReplies must be a boolean');

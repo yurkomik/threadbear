@@ -165,7 +165,7 @@ export type Notification =
 
 // hello's `updates` and runner.updates (docs/protocol.md, "Runner updates").
 export type RunnerUpdates = {
-  state: 'off' | 'idle' | 'checking' | 'building' | 'waiting' | 'failed';
+  state: 'off' | 'idle' | 'checking' | 'available' | 'building' | 'waiting' | 'failed';
   commit?: string;
   subject?: string;
   reason?: string;

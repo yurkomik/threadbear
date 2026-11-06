@@ -45,6 +45,19 @@ extension AppModel {
         cliCall("clis.update") { try await $0.updateCli(provider: provider, version: version, force: force) }
     }
 
+    /// The Updates panel's Install, for a runner update waiting on
+    /// askBeforeUpdating. Progress comes through `runner.updates`.
+    func installRunnerUpdate() {
+        guard let client else { return }
+        Task {
+            do {
+                _ = try await client.installRunnerUpdate()
+            } catch {
+                AppLog.write("rpc", "runner.installUpdate failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func setCliPolicy(_ provider: String, _ policy: String) {
         cliCall("clis.setPolicy") { try await $0.setCliPolicy(provider: provider, policy: policy) }
     }

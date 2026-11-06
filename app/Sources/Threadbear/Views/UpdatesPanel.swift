@@ -16,7 +16,7 @@ struct UpdatesActivityButton: View {
 
     var body: some View {
         @Bindable var app = app
-        let side = UpdatesPanel.appSide(updater)
+        let side = UpdatesPanel.appSide(updater, asks: app.runnerSettings?.askBeforeUpdating == true)
         let busy = UpdatesText.shown(app: side, runner: app.runnerUpdates) || app.clis.contains(where: UpdatesText.cliPending)
         ActivityButton(symbol: WindowDock.updatesSymbol, title: "Updates",
                        tip: UpdatesText.iconTooltip(app: side, runner: app.runnerUpdates, clis: app.clis),
@@ -41,7 +41,7 @@ struct AppUpdatePopover: View {
     private var updater: AppUpdater { AppUpdater.shared }
 
     var body: some View {
-        let side = UpdatesPanel.appSide(updater)
+        let side = UpdatesPanel.appSide(updater, asks: app.runnerSettings?.askBeforeUpdating == true)
         VStack(alignment: .leading, spacing: zoomed(10)) {
             HStack(spacing: zoomed(7)) {
                 if side.building && side.staged == nil {
@@ -79,13 +79,13 @@ struct UpdatesPanel: View {
     @Environment(AppModel.self) private var app
     private var updater: AppUpdater { AppUpdater.shared }
 
-    static func appSide(_ updater: AppUpdater) -> UpdatesText.AppSide {
+    static func appSide(_ updater: AppUpdater, asks: Bool = false) -> UpdatesText.AppSide {
         UpdatesText.AppSide(running: updater.running?.short, staged: updater.staged?.short,
-                            building: updater.building != nil, failed: updater.failed != nil && updater.staged == nil)
+                            building: updater.building != nil, failed: updater.failed != nil && updater.staged == nil, asks: asks)
     }
 
     var body: some View {
-        let side = Self.appSide(updater)
+        let side = Self.appSide(updater, asks: app.runnerSettings?.askBeforeUpdating == true)
         let runner = app.runnerUpdates
         ScrollView {
             VStack(alignment: .leading, spacing: zoomed(14)) {
@@ -104,6 +104,10 @@ struct UpdatesPanel: View {
                         let lines = [UpdatesText.buildLine(runner), UpdatesText.oldRunnersLine(runner), UpdatesText.launcherLine(runner)]
                         if lines.allSatisfy({ $0 == nil }) { line("The runner is up to date.") }
                         if let build = lines[0] { line(build) }
+                        if UpdatesText.runnerAvailable(runner) {
+                            Button("Install") { app.installRunnerUpdate() }
+                                .tip("Build this runner update and switch to it. Turns in progress finish first.")
+                        }
                         if let old = lines[1] {
                             line(old)
                             // The threads on the previous version, to jump to.

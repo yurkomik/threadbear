@@ -93,7 +93,9 @@ File references are where to look.
   and redeploy your backend, so whatever reaches your `main` runs, with no
   signature check; only Mike's release tags are signed (below). Turn it
   off for both with `followMain: false` in `runner.json` (ask any thread
-  to; it left Settings on 2 Nov).
+  to; it left Settings on 2 Nov). With `askBeforeUpdating: true` as well,
+  nothing is built, deployed or restarted until you click Install (the
+  runner) or Restart to Update (the app) in the Updates panel.
 - **Schedule checks** (`runner/src/schedule-check.ts`, experiment
   `scheduleChecks`, off by default): a schedule's check command runs in
   `/bin/sh` before each run, as you, for at most a minute. Each keeps a

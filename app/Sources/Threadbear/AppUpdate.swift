@@ -118,8 +118,10 @@ enum AppUpdate {
     /// and the one he's in). A full-screen or minimised window restarts the
     /// old way, and Settings or a panel's own window would close, so those
     /// wait for Restart to Update or for him to be in another app.
-    static func shouldAutoRestart(staged: Bool, loaded: Bool, hasDrafts: Bool, active: Bool, idleFor: TimeInterval, inPlace: Bool) -> Bool {
-        guard staged, loaded, !hasDrafts else { return false }
+    /// `asks` (runner.json askBeforeUpdating, Yuriy 6 Nov): never by itself;
+    /// it waits for Restart to Update, or the next quit.
+    static func shouldAutoRestart(staged: Bool, loaded: Bool, hasDrafts: Bool, active: Bool, idleFor: TimeInterval, inPlace: Bool, asks: Bool = false) -> Bool {
+        guard staged, loaded, !hasDrafts, !asks else { return false }
         return !active || (inPlace && idleFor >= AppUpdater.autoRestartIdleTime)
     }
 
@@ -286,7 +288,8 @@ final class AppUpdater {
         let main = Handover.windowToHandOver()
         let inPlace = main != nil && (NSApp.keyWindow == nil || NSApp.keyWindow === main)
         guard AppUpdate.shouldAutoRestart(staged: true, loaded: loaded, hasDrafts: hasDrafts, active: active,
-                                          idleFor: Date().timeIntervalSince(lastInput), inPlace: inPlace) else { return }
+                                          idleFor: Date().timeIntervalSince(lastInput), inPlace: inPlace,
+                                          asks: app.runnerSettings?.askBeforeUpdating == true) else { return }
         AppLog.write("update", "restarting into \(staged.short): nothing typed, " + (active ? "no input for a while" : "the app isn't in front"))
         restart(app: app, inBackground: !active)
     }

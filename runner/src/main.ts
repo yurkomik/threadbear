@@ -3,7 +3,7 @@
 // THREADBEAR_PORT pointing at temp places.
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, ensureHome, readToken, paths, recordListening, defaultHome, alwaysTrusted, DEFAULT_CWD, RUNNER_VERSION } from './config.ts';
+import { loadConfig, ensureHome, readToken, paths, recordListening, defaultHome, alwaysTrusted, readRunnerJson, DEFAULT_CWD, RUNNER_VERSION } from './config.ts';
 import { startHousekeeping } from './housekeeping.ts';
 import { RELEASE, markGoodLater, onSupervisorGone, ownCheckout, readRelease, readState, requestHandover, supervised, takeRollbackNotice, tellLaunchListening } from './release.ts';
 import { PatchTrust } from './patch-trust.ts';
@@ -436,6 +436,7 @@ async function main(): Promise<void> {
     restart: (p) => restarter.request({ when: 'idle', ...p }),
     pendingRestart: () => Boolean(restarter.status().pendingRestart),
     onChange: () => publishUpdates(),
+    ask: () => readRunnerJson(cfg.home).askBeforeUpdating === true,
   });
   // Mike's releases for a fork, and on Mike's own runner the tagging of
   // them (upstream.ts). Starts with the updater, once this release is good.
@@ -525,6 +526,8 @@ async function main(): Promise<void> {
   // A file here, for a Mac app showing one of this runner's threads from
   // another Mac (files.ts).
   Object.assign(methods, filesMethods());
+  // Install what main has waiting, with askBeforeUpdating on (update.ts).
+  Object.assign(methods, { 'runner.installUpdate': () => ({ started: updater.install() }) });
   methods['upstream.check'] = async () => ({ upstream: await upstream.check() });
   const codexWarning = missingCodex(updates.codexBinary(), cfg);
   if (codexWarning) log.warn('codex CLI not found', { path: updates.codexBinary() });

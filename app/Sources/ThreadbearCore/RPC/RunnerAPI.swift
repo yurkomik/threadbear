@@ -273,10 +273,20 @@ public extension RPCClient {
         return try await call("clis.update", .object(params), as: ClisResult.self).clis
     }
 
+    /// Installs the runner update main has waiting (askBeforeUpdating); false
+    /// when nothing was waiting.
+    func installRunnerUpdate() async throws -> Bool {
+        try await call("runner.installUpdate", .object([:]), as: InstallUpdateResult.self).started
+    }
+
     /// "auto", "notify" or "off".
     func setCliPolicy(provider: String, policy: String) async throws -> [CliStatus] {
         try await call("clis.setPolicy", .object(["provider": .string(provider), "policy": .string(policy)]), as: ClisResult.self).clis
     }
+}
+
+public struct InstallUpdateResult: Sendable, Decodable {
+    public var started: Bool
 }
 
 public struct ClisResult: Sendable, Decodable {

@@ -38,7 +38,9 @@ export const BACKGROUND_WAIT_MS = 30 * 60_000;
 export const RELEASE_PATHS = ['src', 'bin', 'package.json', 'package-lock.json'];
 const TRANSIENT = /Another deploy \(pid/;
 
-export type UpdateState = 'off' | 'idle' | 'checking' | 'building' | 'waiting' | 'failed';
+// available: main has something to install and runner.json's
+// askBeforeUpdating says to wait for Install (runner.installUpdate).
+export type UpdateState = 'off' | 'idle' | 'checking' | 'available' | 'building' | 'waiting' | 'failed';
 
 // runner.status's `update` (docs/protocol.md).
 export type UpdateStatus = {
@@ -98,6 +100,12 @@ export type UpdateDeps = {
   platform?: NodeJS.Platform;
   // Whenever status() may have changed (runner.updates, main.ts).
   onChange?: () => void;
+  // runner.json's askBeforeUpdating, read at each check: nothing at main
+  // is deployed or built until install() (Yuriy, 6 Nov). Off when absent.
+  ask?: () => boolean;
+  // Whether the backend or website at main would deploy (deploy-backend.mjs
+  // --dry-run), so a change only there is offered too.
+  backendPending?: (repoDir: string, runnerDir: string, home: string, commit: string) => Promise<boolean>;
 };
 
 export type Decision = { action: 'build' } | { action: 'nothing'; why: string };
@@ -286,6 +294,24 @@ export function backendLogPath(home: string): string {
 // backend it writes to (docs/setup-and-updates.md section 2.3). The script
 // compares what changed itself, so running it for every new commit of main
 // is cheap when convex/ and web/ are as they were.
+// Whether runBackendDeploy at this commit would deploy anything: the
+// script's --dry-run says "Would deploy ..." then. False when it can't
+// tell, so a broken dry run never holds the runner's own update back.
+export function backendWouldDeploy(repoDir: string, runnerDir: string, home: string, commit: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const script = path.join(runnerDir, 'scripts', 'deploy-backend.mjs');
+    if (!fs.existsSync(script)) {
+      resolve(false);
+      return;
+    }
+    const env: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(process.env)) if (!/^THREADB(EAR|ARE)_/.test(k)) env[k] = v;
+    execFile(process.execPath, [script, '--home', home, '--repo', repoDir, '--commit', commit, '--dry-run'], { cwd: repoDir, env, timeout: 60_000 }, (err, stdout) => {
+      resolve(!err && /^Would deploy /m.test(String(stdout)));
+    });
+  });
+}
+
 export function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => {
     const script = path.join(runnerDir, 'scripts', 'deploy-backend.mjs');
@@ -382,6 +408,8 @@ export class RunnerUpdater {
   private unwatch?: () => void;
   private soonTimer?: TimerHandle;
   private again = false;
+  // The main commit Install was clicked for (askBeforeUpdating).
+  private approved?: string;
 
   constructor(deps: UpdateDeps) {
     this.deps = deps;
@@ -442,6 +470,17 @@ export class RunnerUpdater {
     }, SOON_MS);
   }
 
+  // Install what's waiting (askBeforeUpdating): the commit on show, and only
+  // that one; main moving on before the build asks again. False when
+  // there's nothing waiting.
+  install(): boolean {
+    if (this.state !== 'available' || !this.commit) return false;
+    this.approved = this.commit;
+    this.deps.log.info('install asked for', { commit: this.commit.slice(0, 7) });
+    this.soon();
+    return true;
+  }
+
   status(): UpdateStatus {
     const out: UpdateStatus = { state: this.state };
     if (this.deps.release?.checkout) out.checkout = this.deps.release.checkout;
@@ -484,6 +523,31 @@ export class RunnerUpdater {
       this.subject = main.subject;
       this.launcherReason = launchAgentBehind(path.join(dir, release.prefix), home, this.deps.env ?? process.env, this.deps.findLauncherApp, this.deps.platform);
       this.launcherChanged = this.launcherReason !== undefined;
+      const treeOf = this.deps.treeOf ?? releaseTreeAt;
+      const running = { id: release.id, tree: release.tree ?? (release.dirty ? undefined : treeOf(dir, release.prefix, release.commit)) };
+      const file = readJsonSync<UpdateFile>(updateFilePath(home));
+      const decision = decideUpdate({
+        mainTree: main.tree,
+        mainBuildTree: main.buildTree,
+        running,
+        current: currentLink(home),
+        pendingRestart: this.deps.pendingRestart(),
+        failed: file?.failed,
+        crashedTrees: this.crashedTrees(dir, release.prefix, treeOf),
+      });
+      // Asking first: anything to install waits for Install, the backend's
+      // deploy included.
+      if (this.deps.ask?.() && main.commit !== this.approved) {
+        const backend = main.commit !== this.backendTried && (await (this.deps.backendPending ?? backendWouldDeploy)(dir, path.join(dir, release.prefix), home, main.commit));
+        if (this.stopped) return undefined;
+        if (decision.action === 'build' || backend) {
+          this.state = 'available';
+          this.reason = undefined;
+          return { action: 'nothing', why: 'waiting for someone to install it' };
+        }
+        this.state = wasFailed && failedAlready(file?.failed, main) ? 'failed' : 'idle';
+        return decision;
+      }
       if (main.commit !== this.backendTried) {
         this.backendTried = main.commit;
         const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home));
@@ -501,18 +565,6 @@ export class RunnerUpdater {
         this.reason = `the backend deploy failed: ${this.backendFailed}`;
         return { action: 'nothing', why: 'the backend deploy at main failed' };
       }
-      const treeOf = this.deps.treeOf ?? releaseTreeAt;
-      const running = { id: release.id, tree: release.tree ?? (release.dirty ? undefined : treeOf(dir, release.prefix, release.commit)) };
-      const file = readJsonSync<UpdateFile>(updateFilePath(home));
-      const decision = decideUpdate({
-        mainTree: main.tree,
-        mainBuildTree: main.buildTree,
-        running,
-        current: currentLink(home),
-        pendingRestart: this.deps.pendingRestart(),
-        failed: file?.failed,
-        crashedTrees: this.crashedTrees(dir, release.prefix, treeOf),
-      });
       if (decision.action === 'nothing') {
         log.debug('main checked', { commit: main.short, why: decision.why });
         // A failure stays on show until main moves on from it.

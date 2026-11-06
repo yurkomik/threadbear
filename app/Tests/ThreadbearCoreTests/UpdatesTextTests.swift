@@ -59,6 +59,20 @@ final class UpdatesTextTests: XCTestCase {
         }
     }
 
+    /// askBeforeUpdating (Yuriy, 6 Nov): the runner's update waits for
+    /// Install and the app's for Restart to Update, and both want him.
+    func testAskingFirstWaitsForYou() {
+        let available = RunnerUpdates(state: "available", commit: "c131089", subject: "Handovers")
+        XCTAssertTrue(UpdatesText.needsYou(app: Side(), runner: available))
+        XCTAssertTrue(UpdatesText.shown(app: Side(), runner: available))
+        XCTAssertEqual(UpdatesText.tooltip(app: Side(), runner: available), "A runner update")
+        XCTAssertEqual(UpdatesText.runnerLines(available), ["A runner update is ready to install, from main at c131089: Handovers."])
+        XCTAssertTrue(UpdatesText.needsYou(app: Side(staged: "def5678", asks: true), runner: nil))
+        XCTAssertFalse(UpdatesText.needsYou(app: Side(staged: "def5678"), runner: nil), "updating by itself needs nobody")
+        XCTAssertEqual(UpdatesText.appLine(Side(running: "abc1234", staged: "def5678", asks: true)),
+                       "The app's next version (def5678) is ready. It switches in when you restart the app.")
+    }
+
     func testPopoverLineIsAboutTheAppAlone() {
         XCTAssertEqual(UpdatesText.popoverLine(Side(running: "abc1234", staged: "def5678")), "A new version of the app is ready.")
         // A build of a newer main can start with one staged; the staged one

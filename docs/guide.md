@@ -1062,6 +1062,13 @@ left it alone for a while with nothing typed. The window stays where it is
 while it does: the new version opens the same thread underneath and takes
 over, so you shouldn't see it go.
 
+If you'd rather say when, ask a thread to set `askBeforeUpdating` in
+`runner.json`. Then nothing changes by itself: the Updates icon gets a
+coloured dot, the runner's update waits for Install in the Updates panel,
+and the app's new version waits for Restart to Update (or your next quit).
+Claude Code and Codex have the same choice in their Updates menus:
+Notify tells you about a new version and Update installs it.
+
 A runner update lets a job a thread left running in the background finish, for
 up to about 4 hours after the thread's last turn. If one goes on longer it's
 stopped, and the thread gets told and wakes by itself to check on it, so you'll

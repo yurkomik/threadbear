@@ -105,6 +105,8 @@ final class AppUpdateTests: XCTestCase {
         // Unsent text, no build or no thread list: never.
         XCTAssertFalse(AppUpdate.shouldAutoRestart(staged: true, loaded: true, hasDrafts: true, active: false, idleFor: idle, inPlace: true))
         XCTAssertFalse(AppUpdate.shouldAutoRestart(staged: false, loaded: true, hasDrafts: false, active: false, idleFor: idle, inPlace: true))
+        // Asking first: never by itself, however idle.
+        XCTAssertFalse(AppUpdate.shouldAutoRestart(staged: true, loaded: true, hasDrafts: false, active: false, idleFor: idle, inPlace: true, asks: true))
         XCTAssertFalse(AppUpdate.shouldAutoRestart(staged: true, loaded: false, hasDrafts: false, active: false, idleFor: idle, inPlace: true))
     }
 

@@ -64,6 +64,9 @@ public struct RunnerSettings: Sendable, Hashable, Decodable {
     public var maxLiveCLIs: Int
     /// Takes effect when the runner next restarts.
     public var followMain: Bool
+    /// Following main waits for Install (runner) or Restart to Update (app)
+    /// instead of updating by itself (runner.json `askBeforeUpdating`).
+    public var askBeforeUpdating: Bool
     /// A turn's reply: end_turn's bullets, or (false) the agent's own message.
     public var bulletReplies: Bool
     /// One reply (docs/protocol.md): end_turn carries the card, and the
@@ -75,7 +78,8 @@ public struct RunnerSettings: Sendable, Hashable, Decodable {
     public var models: Models
 
     public init(defaultCwd: String = "", idleMinutes: Int = 30, maxLiveCLIs: Int = 6, followMain: Bool = true, bulletReplies: Bool = true, oneReply: Bool = false,
-                bringIn: BringIn = .standard, bringInSupported: Bool = false, models: Models = Models()) {
+                bringIn: BringIn = .standard, bringInSupported: Bool = false, models: Models = Models(), askBeforeUpdating: Bool = false) {
+        self.askBeforeUpdating = askBeforeUpdating
         self.defaultCwd = defaultCwd
         self.idleMinutes = idleMinutes
         self.maxLiveCLIs = maxLiveCLIs
@@ -93,6 +97,7 @@ public struct RunnerSettings: Sendable, Hashable, Decodable {
         idleMinutes = c.number(.idleMinutes).map { Int($0.rounded()) } ?? 30
         maxLiveCLIs = c.number(.maxLiveCLIs).map { Int($0.rounded()) } ?? 6
         followMain = (try? c.decodeIfPresent(Bool.self, forKey: .followMain)) ?? true
+        askBeforeUpdating = (try? c.decodeIfPresent(Bool.self, forKey: .askBeforeUpdating)) ?? false
         bulletReplies = (try? c.decodeIfPresent(Bool.self, forKey: .bulletReplies)) ?? true
         oneReply = (try? c.decodeIfPresent(Bool.self, forKey: .oneReply)) ?? false
         bringInSupported = c.contains(.bringIn)
@@ -100,7 +105,7 @@ public struct RunnerSettings: Sendable, Hashable, Decodable {
         models = (try? c.decodeIfPresent(Models.self, forKey: .models)) ?? Models()
     }
 
-    enum CodingKeys: String, CodingKey { case defaultCwd, idleMinutes, maxLiveCLIs, followMain, bulletReplies, oneReply, bringIn, models }
+    enum CodingKeys: String, CodingKey { case defaultCwd, idleMinutes, maxLiveCLIs, followMain, askBeforeUpdating, bulletReplies, oneReply, bringIn, models }
 }
 
 /// Fields for `settings.update`; nil ones are left out, so an edit to one

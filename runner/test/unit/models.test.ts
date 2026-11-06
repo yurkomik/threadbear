@@ -410,3 +410,13 @@ test('explain: asks the small model about the selection, and writes nothing to t
   reply = { ok: false, reason: 'private', message: 'This thread is in a private folder.' };
   await assert.rejects(h.runner.explain({ threadId: thread.id, selection: 'x' }), (e: any) => e instanceof RpcError && e.message === 'This thread is in a private folder.');
 });
+
+test('settings: askBeforeUpdating is off until set, saved to runner.json, and only a boolean', () => {
+  const s = settingsSetup();
+  assert.equal(s.svc.get().askBeforeUpdating, false);
+  const r = s.methods['settings.update']({ askBeforeUpdating: true }) as { settings: any };
+  assert.equal(r.settings.askBeforeUpdating, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, 'runner.json'), 'utf8')).askBeforeUpdating, true);
+  assert.throws(() => s.methods['settings.update']({ askBeforeUpdating: 'yes' }), (e: RpcError) => e.code === ErrorCode.badParams);
+  assert.equal(s.svc.get().askBeforeUpdating, true);
+});

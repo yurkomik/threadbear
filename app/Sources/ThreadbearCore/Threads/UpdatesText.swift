@@ -11,12 +11,15 @@ public enum UpdatesText {
         public var staged: String?    // short commit waiting to be swapped in
         public var building: Bool
         public var failed: Bool
+        /// askBeforeUpdating: a staged build waits for Restart to Update.
+        public var asks: Bool
 
-        public init(running: String? = nil, staged: String? = nil, building: Bool = false, failed: Bool = false) {
+        public init(running: String? = nil, staged: String? = nil, building: Bool = false, failed: Bool = false, asks: Bool = false) {
             self.running = running
             self.staged = staged
             self.building = building
             self.failed = failed
+            self.asks = asks
         }
 
         public var isPending: Bool { staged != nil || building }
@@ -26,7 +29,12 @@ public enum UpdatesText {
     /// the runner: the icon's grey dot. The icon itself is always there
     /// since the CLIs' versions moved into its panel (28 Oct).
     public static func shown(app: AppSide, runner: RunnerUpdates?) -> Bool {
-        app.isPending || app.failed || runner?.isPending == true || runner?.failed == true || fromMike(runner)
+        app.isPending || app.failed || runner?.isPending == true || runner?.failed == true || fromMike(runner) || runnerAvailable(runner)
+    }
+
+    /// A runner update waiting for Install (askBeforeUpdating).
+    public static func runnerAvailable(_ runner: RunnerUpdates?) -> Bool {
+        runner?.state == "available"
     }
 
     /// A release of Mike's this copy's main doesn't have yet (protocol
@@ -46,7 +54,7 @@ public enum UpdatesText {
     /// date), or that everything is. The panel has the rest.
     public static func iconTooltip(app: AppSide, runner: RunnerUpdates?, clis: [CliStatus]) -> String {
         var lines: [String] = []
-        if app.isPending || app.failed || runner?.isPending == true || runner?.failed == true { lines.append(tooltip(app: app, runner: runner)) }
+        if app.isPending || app.failed || runner?.isPending == true || runner?.failed == true || runnerAvailable(runner) { lines.append(tooltip(app: app, runner: runner)) }
         if let line = upstreamTooltip(runner?.upstream) { lines.append(line) }
         for cli in clis where cliPending(cli) {
             lines.append(CliText.bannerText(cli) ?? CliText.statusLine(cli))
@@ -62,8 +70,10 @@ public enum UpdatesText {
     /// "the blue dot usually indicates there's something for me to action").
     /// New changes from Mike want him too: they only come in when he says
     /// (docs/setup-and-updates.md 2.3, "Ask by default", 29 Oct).
+    /// With askBeforeUpdating, an update waiting for Install or Restart to
+    /// Update wants him too (Yuriy, 6 Nov).
     public static func needsYou(app: AppSide, runner: RunnerUpdates?) -> Bool {
-        runner?.launcherChanged == true || fromMike(runner)
+        runner?.launcherChanged == true || fromMike(runner) || runnerAvailable(runner) || (app.asks && app.staged != nil)
     }
 
     /// "12 new changes from Mike", for the icon's tooltip.
@@ -118,7 +128,7 @@ public enum UpdatesText {
     /// with an update on its way.
     public static func tooltip(app: AppSide, runner: RunnerUpdates?) -> String {
         let appPart = app.isPending || app.failed
-        let runnerPart = runner?.isPending == true || runner?.failed == true
+        let runnerPart = runner?.isPending == true || runner?.failed == true || runnerAvailable(runner)
         let appFailed = app.failed && !app.isPending
         let runnerFailed = runner?.failed == true && runner?.isPending != true
         if appFailed && runnerFailed { return "The app's and the runner's updates failed" }
@@ -133,6 +143,7 @@ public enum UpdatesText {
     }
 
     public static func appLine(_ a: AppSide) -> String {
+        if let staged = a.staged, a.asks { return "The app's next version (\(staged)) is ready. It switches in when you restart the app." }
         if let staged = a.staged { return "The app's next version (\(staged)) is ready. It switches in when you're not using the app, or now." }
         if a.building { return "Building the app from main." }
         if a.failed { return "The app's last build from main failed. The log says why." }
@@ -154,6 +165,7 @@ public enum UpdatesText {
         let at = u.commit.map { " at \($0)" } ?? ""
         let what = u.subject.map { ": \($0)" } ?? ""
         switch u.state {
+        case "available": return "A runner update is ready to install, from main\(at)\(what)."
         case "building": return "Building the runner from main\(at)\(what)."
         case "waiting": return "The runner from main\(at) is built and starting."
         case "failed": return "The runner couldn't update to main\(at)\(u.reason.map { ": \($0)" } ?? ".")"
