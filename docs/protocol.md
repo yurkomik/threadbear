@@ -148,8 +148,10 @@ type CliStatus = {
   provider: Provider
   path: string          // the binary new sessions start
   managedBy: "threadbear" | "cli" | "none" // Codex: Threadbear's own copies;
-                        // Claude: its own installer; "none": codexPath set by
-                        // hand, never updated
+                        // Claude, and a codexPath that is Codex's own
+                        // standalone install: "cli", its own installer
+                        // (`claude update`, `codex update`); "none": any
+                        // other codexPath set by hand, never updated
   installedVersion?: string // what new sessions start on
   latestVersion?: string
   status: "current" | "behind" | "held" | "unknown" | "missing"

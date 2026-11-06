@@ -302,7 +302,38 @@ export function codexPackageVersion(start: string): string | undefined {
     const pkg = readJsonSync<{ name?: string; version?: string }>(c);
     if (pkg?.name === CODEX_PACKAGE && typeof pkg.version === 'string') return pkg.version;
   }
+  return standaloneCodexVersion(start);
+}
+
+// Codex's own standalone install (~/.codex/packages/standalone, which
+// `codex update` keeps current): a codex-package.json beside bin/ says the
+// version. Undefined for any other binary. Its version was "unknown" in the
+// Updates panel before this (Yuriy, 6 Nov).
+export function standaloneCodexVersion(bin: string): string | undefined {
+  let dir = path.dirname(realpath(bin));
+  for (let i = 0; i < 3; i++) {
+    const pkg = readJsonSync<{ variant?: string; version?: string }>(path.join(dir, 'codex-package.json'));
+    if (pkg?.variant === 'codex' && typeof pkg.version === 'string' && VERSION_RE.test(pkg.version)) return pkg.version;
+    dir = path.dirname(dir);
+  }
   return undefined;
+}
+
+export type StandaloneCodexUpdate =
+  | { kind: 'updated'; from?: string; to: string; output: string }
+  | { kind: 'unchanged'; version?: string; output: string }
+  | { kind: 'failed'; message: string; output: string };
+
+// `codex update` on a standalone install, and what it did.
+export async function runStandaloneCodexUpdate(o: { bin: string; cwd: string; exec: Exec; env?: NodeJS.ProcessEnv; timeoutMs: number }): Promise<StandaloneCodexUpdate> {
+  const before = standaloneCodexVersion(o.bin);
+  fs.mkdirSync(o.cwd, { recursive: true });
+  const r = await o.exec(o.bin, ['update'], { cwd: o.cwd, env: o.env ?? process.env, timeoutMs: o.timeoutMs });
+  const output = `${r.stdout}${r.stderr}`;
+  const after = standaloneCodexVersion(o.bin);
+  if (after && after !== before) return { kind: 'updated', from: before, to: after, output };
+  if (r.code !== 0) return { kind: 'failed', message: r.error ?? `codex update exited ${r.code}`, output };
+  return { kind: 'unchanged', version: after, output };
 }
 
 function realpath(p: string): string {

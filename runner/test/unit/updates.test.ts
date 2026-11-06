@@ -492,3 +492,42 @@ test('compareVersions orders releases and pre-releases', () => {
   const vs = ['0.165.0', '0.164.0', '0.165.0-alpha.2', '0.99.1', '0.165.0-alpha.10', '1.0.0'];
   assert.deepEqual([...vs].sort(compareVersions), ['0.99.1', '0.164.0', '0.165.0-alpha.2', '0.165.0-alpha.10', '0.165.0', '1.0.0']);
 });
+
+// Codex's own standalone install (~/.codex/packages/standalone, kept current
+// by `codex update`), set by hand as codexPath: its version comes from
+// codex-package.json, and its own updater runs when asked (Yuriy, 6 Nov).
+test('a standalone Codex set by hand shows its version, and codex update runs when asked', async () => {
+  const root = tmpDir('tb-standalone-');
+  const sa = path.join(root, 'standalone');
+  const script = `#!/bin/sh
+[ "$1" = update ] || exit 0
+mkdir -p "${sa}/releases/0.165.0/bin"
+cp "$0" "${sa}/releases/0.165.0/bin/codex"
+printf '%s' '{"layoutVersion":1,"version":"0.165.0","variant":"codex","entrypoint":"bin/codex"}' > "${sa}/releases/0.165.0/codex-package.json"
+ln -sfn releases/0.165.0 "${sa}/current"
+echo "Updated Codex to 0.165.0"
+`;
+  const first = path.join(sa, 'releases', '0.159.2');
+  fs.mkdirSync(path.join(first, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(first, 'codex-package.json'), JSON.stringify({ layoutVersion: 1, version: '0.159.2', variant: 'codex', entrypoint: 'bin/codex' }));
+  fs.writeFileSync(path.join(first, 'bin', 'codex'), script, { mode: 0o755 });
+  fs.symlinkSync('releases/0.159.2', path.join(sa, 'current'));
+  const link = path.join(root, 'local-bin', 'codex');
+  fs.mkdirSync(path.dirname(link));
+  fs.symlinkSync(path.join(sa, 'current', 'bin', 'codex'), link);
+
+  const t = setup({ cfg: { codexPath: link, cliUpdates: { claude: 'auto', codex: 'notify', checkMinutes: 60, keepCodexVersions: 2 } } });
+  t.u.check('codex');
+  await t.u.settled();
+  let c = of(t.u.list(), 'codex');
+  assert.deepEqual([c.managedBy, c.policy, c.installedVersion, c.latestVersion, c.status], ['cli', 'notify', '0.159.2', '0.165.0', 'behind']);
+  assert.equal(c.update, undefined, 'notify only reports');
+  assert.deepEqual(t.npm.installs(), []);
+
+  t.u.update('codex');
+  await t.u.settled();
+  c = of(t.u.list(), 'codex');
+  assert.deepEqual([c.installedVersion, c.status, c.update?.state], ['0.165.0', 'current', 'succeeded']);
+  assert.equal(t.u.codexBinary(), link, 'still the one set by hand');
+  assert.deepEqual(t.npm.installs(), [], 'never an npm copy of our own');
+});

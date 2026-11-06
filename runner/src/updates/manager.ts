@@ -17,7 +17,7 @@ import { paths } from '../config.ts';
 import type { CliPolicy, CliStatus, Provider } from '../protocol.ts';
 import { PROVIDERS } from '../protocol.ts';
 import { claudeChannel, claudeInstalledVersion, claudeLatestVersion, runClaudeUpdate } from './claude.ts';
-import { CodexCopies, NPM_LATEST, codexPackageVersion, type CodexResolver, type SurfaceCheck } from './codex.ts';
+import { CodexCopies, NPM_LATEST, codexPackageVersion, runStandaloneCodexUpdate, standaloneCodexVersion, type CodexResolver, type SurfaceCheck } from './codex.ts';
 import { VERSION_RE, compareVersions, defaultExec, defaultFetchText, type Exec, type FetchText } from './exec.ts';
 import { UpdateHistory, type ProviderState, type UpdatesFile } from './history.ts';
 
@@ -209,7 +209,7 @@ export class CliUpdates {
     const out: CliStatus = {
       provider: p,
       path: binary,
-      managedBy: p === 'claude' ? 'cli' : this.cfg.codexPath ? 'none' : 'threadbear',
+      managedBy: p === 'claude' || this.standaloneCodex() ? 'cli' : this.cfg.codexPath ? 'none' : 'threadbear',
       status,
       policy: this.policy(p),
       inUse: this.d.hooks.versionsInUse(p),
@@ -225,11 +225,16 @@ export class CliUpdates {
 
   // THREADBEAR_CLI_UPDATES=off (tests, dev runners) and runner.json's own
   // "off" can't be turned on from the app; a Codex binary set by hand is
-  // never updated.
+  // never updated, unless it's Codex's own standalone install, which
+  // updates through its own `codex update` like Claude Code does.
   private policy(p: Provider): CliPolicy {
     if (this.configOff(p)) return 'off';
-    if (p === 'codex' && this.cfg.codexPath) return 'off';
+    if (p === 'codex' && this.cfg.codexPath && !this.standaloneCodex()) return 'off';
     return this.st[p]?.policy ?? this.cfg.cliUpdates[p];
+  }
+
+  private standaloneCodex(): boolean {
+    return Boolean(this.cfg.codexPath) && standaloneCodexVersion(this.cfg.codexPath!) !== undefined;
   }
 
   private configOff(p: Provider): boolean {
@@ -367,6 +372,7 @@ export class CliUpdates {
 
   private async updateCodex(o: UpdateOptions): Promise<void> {
     if (!this.managedCodex()) {
+      if (this.standaloneCodex()) return this.updateStandaloneCodex();
       this.finish('codex', { state: 'failed', message: 'codexPath is set by hand, so Threadbear leaves that Codex alone.' });
       return;
     }
@@ -384,6 +390,24 @@ export class CliUpdates {
     } finally {
       this.copies.unlock();
     }
+  }
+
+  // A standalone Codex set by hand: its own installer does the work.
+  private async updateStandaloneCodex(): Promise<void> {
+    const target = this.st.codex?.latestVersion;
+    const r = await runStandaloneCodexUpdate({ bin: this.cfg.codexPath!, cwd: paths.run(this.cfg.home), exec: this.exec, env: this.env, timeoutMs: RUN_TIMEOUT_MS });
+    if (r.kind === 'updated') {
+      this.history.append({ at: this.iso(), provider: 'codex', action: 'update', ok: true, version: r.to, message: `from ${r.from ?? 'unknown'}`, output: r.output });
+      this.finish('codex', { state: 'succeeded', targetVersion: r.to });
+      this.d.hooks.releaseIdle('codex', r.to);
+    } else if (r.kind === 'unchanged') {
+      this.history.append({ at: this.iso(), provider: 'codex', action: 'update', ok: true, version: r.version, message: 'unchanged', output: r.output });
+      this.finish('codex', { state: 'unchanged', targetVersion: r.version });
+    } else {
+      this.history.append({ at: this.iso(), provider: 'codex', action: 'update', ok: false, message: r.message, output: r.output });
+      this.finish('codex', { state: 'failed', targetVersion: target, message: r.message });
+    }
+    await this.refreshInstalled();
   }
 
   private async installCodex(target: string, o: UpdateOptions): Promise<void> {
