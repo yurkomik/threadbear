@@ -43,7 +43,7 @@
 #                  8797). A sandbox next to the real runner needs its own
 #                  --home and --label; its port defaults to 0, a free one.
 #   --node PATH    Node 24 binary to pin in the plist
-#                  (default: $THREADBEAR_NODE, else ~/.nvm/versions/node/v24.22.1/bin/node)
+#                  (default: $THREADBEAR_NODE, else the newest Node 24+ under nvm, else node on PATH)
 #   --runner-app DIR  where Threadbear Runner.app goes (default:
 #                  $THREADBEAR_RUNNER_APP_DIR, else ~/Applications/Threadbear
 #                  Runner.app, or <home>/runner/Threadbear Runner.app for a
@@ -62,7 +62,7 @@ for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREA
 DEFAULT_LABEL="com.mikerosoft.threadbear.runner"
 DEFAULT_HOME="$HOME/Library/Application Support/Threadbear"
 RUNNER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NODE="${THREADBEAR_NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}"
+. "$RUNNER_DIR/scripts/find-node.sh"
 LAUNCHCTL="${THREADBEAR_LAUNCHCTL:-launchctl}"
 AGENTS_DIR="${THREADBEAR_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 # A runner on Linux (INSTALL.md, "A runner on Linux"): systemd keeps it up.
@@ -239,7 +239,7 @@ if [ "$MODE" = "uninstall" ]; then
 fi
 
 if [ ! -x "$NODE" ]; then
-  echo "No Node binary at $NODE. Pass --node /path/to/node (Node 24 or newer)." >&2
+  echo "No Node 24 or later at ${NODE:-~/.nvm or on PATH}. Pass --node /path/to/node (Node 24 or newer)." >&2
   exit 1
 fi
 NODE_MAJOR="$("$NODE" -p 'process.versions.node.split(".")[0]')"

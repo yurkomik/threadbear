@@ -18,7 +18,7 @@ set -euo pipefail
 # THREADBARE_* was the old name for these variables: each stands in for its new name.
 for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREADBARE_}"; [ -n "${!n+x}" ] || export "$n=${!v}"; done
 RUNNER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NODE="${THREADBEAR_NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}"
+. "$RUNNER/scripts/find-node.sh"
 CODEX="${1:-${THREADBEAR_CODEX_PATH:-$(dirname "$NODE")/codex}}"
 
 if [ ! -x "$CODEX" ]; then

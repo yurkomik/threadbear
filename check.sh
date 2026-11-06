@@ -34,7 +34,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NODE="${THREADBEAR_NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}"
+. "$ROOT/runner/scripts/find-node.sh"
 QUICK=0
 APP_ONLY=0
 ALL=0
@@ -63,7 +63,7 @@ if [ "$QUICK" = 1 ] && [ "$APP_ONLY" = 1 ]; then
 fi
 
 if [ ! -x "$NODE" ]; then
-  echo "No Node binary at $NODE. Set THREADBEAR_NODE to a Node 24 binary." >&2
+  echo "No Node 24 or later at ${NODE:-~/.nvm or on PATH}. Set THREADBEAR_NODE to one." >&2
   exit 1
 fi
 export PATH="$(dirname "$NODE"):$PATH"

@@ -87,8 +87,9 @@ die() {
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
 node_bin() {
-  local pinned="${THREADBEAR_NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}"
-  if [ -x "$pinned" ]; then printf '%s' "$pinned"; else command -v node || die "no node binary (set THREADBEAR_NODE)"; fi
+  local NODE
+  . "$APP_ROOT/../runner/scripts/find-node.sh"
+  if [ -x "$NODE" ]; then printf '%s' "$NODE"; else command -v node || die "no node binary (set THREADBEAR_NODE)"; fi
 }
 
 # The folder with symlinks resolved, or as given if it doesn't exist.
