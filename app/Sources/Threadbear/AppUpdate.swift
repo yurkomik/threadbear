@@ -281,7 +281,7 @@ final class AppUpdater {
         // throw away what's in them.
         let hasDrafts = app.drafts.values.contains { !$0.text.isEmpty || !$0.images.isEmpty } || app.scheduleEditor != nil
             || app.askPicks.values.contains { $0.notes.values.contains { !$0.isEmpty } }
-        let loaded = app.threadsLoaded && app.connection == .connected
+        let loaded = app.threadsLoaded && app.connection == .connected && (app.runnerSettings != nil || app.settingsUnsupported)
         let active = NSApp.isActive
         // A handover only keeps the main window: with Settings, a panel's
         // own window or a dialog in front of it, he'd see that one close.

@@ -1966,6 +1966,12 @@ left it alone for a while with nothing typed. The window stays where it is
 while it does: the new version opens the same thread underneath and takes
 over, so you shouldn't see it go.
 
+In Yuriy’s fork, `askBeforeUpdating: true` in `runner.json` makes the runner,
+backend and website wait for Install in Updates. The Swift Mac app can build
+in the background and waits for Restart to Update or the next quit. Codex
+installed by its standalone installer can report its version and update
+through `codex update`, even when its path is set by hand.
+
 Whatever's typed in a message box and not sent is kept through a quit or a
 restart. While a runner restart waits for threads to finish, a quiet line at
 the top says how many it's waiting for, and hovering it names them. A message
@@ -2019,11 +2025,11 @@ is in progress and will sort itself out, and a coloured dot means it needs
 you. Right-click it for a quick Restart to Update.
 
 A few parts of the runner (the program that keeps it going, and the small
-Threadbear Runner app macOS names in its privacy prompts) don't come with
-its updates. When one of them is behind, the Updates panel says which and
-has an Update it button. Updating them stops nothing: the new ones are put
-in place and take over the next time your Mac restarts or you log in
-again. If it doesn't work, the panel says why, with Try again and the log.
+Threadbear Runner app macOS names in its privacy prompts) update separately.
+When one is behind, the new desktop app's Updates panel has an Update it
+button. It puts the files in place and they take over the next time your Mac
+restarts or you log in again. If it fails, the panel gives you Try again and
+the log. In the Swift app, Updates shows the command to run in Terminal.
 
 ### Mike's updates
 
@@ -2060,12 +2066,8 @@ longer gets new features, and everything new goes into the new app. There's
 no date yet for when it stops being updated; once there is, the window and
 the card below say it too.
 
-In Yuriy’s fork, `askBeforeUpdating: true` in `runner.json` makes the runner,
-backend and website wait for Install in Updates. The Swift Mac app can build
-in the background and waits for Restart to Update or the next quit. The new
-desktop app has its own update controls. See `docs/fork-update-policy.md`
-before switching. Codex installed by its standalone installer can report its
-version and update through `codex update`, even when its path is set by hand.
+In Yuriy’s fork, the new desktop app has its own update controls. See
+`docs/fork-update-policy.md` before switching if you use `askBeforeUpdating`.
 
 The Mac app tells you about it once when it starts, in a window with Not now
 and Start using the new app, and keeps a card at the top of the sidebar until

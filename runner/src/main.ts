@@ -715,7 +715,7 @@ async function main(): Promise<void> {
       const u = updater.status();
       return u.launcherChanged && u.launcherReason && u.launcherKey ? { reason: u.launcherReason, key: u.launcherKey } : undefined;
     },
-    auto: () => readRunnerJson(cfg.home).askBeforeUpdating !== true && experimentOn(cfg.home, 'selfReinstall'),
+    auto: () => experimentOn(cfg.home, 'selfReinstall') && readRunnerJson(cfg.home).askBeforeUpdating !== true,
     recheck: () => updater.recheckLauncher(),
     onChange: () => publishUpdates(),
   });
