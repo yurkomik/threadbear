@@ -18,7 +18,7 @@ Away is currently a local Claude permission hook plus a patch that exposes its s
 
 ## Fork checks for each release
 
-- A runner or backend update waits for installation of the commit shown, and a staged Mac app waits for the user to restart or quit. Check the owner-only update action and a change to `main` after approval.
+- A runner or backend update waits for installation of the commit shown, and a staged Mac app waits for the user to restart or quit. Check the owner-only update action and a change to `main` after approval. In manual mode an update failure is reported for the user to inspect before any repair is landed.
 - A new thread with no explicit mode starts on Auto on this install. Check the composer, command line, and schedules. Keep explicit mode choices and upstream’s remembered composer choice.
 - The standalone Codex binary reports its version and can use `codex update` under the selected CLI update policy. Other manually configured binaries retain upstream’s behavior.
 - Check that Fleet Listen stays off inside threads, that Fleet, Away, and NEOCRM still load, and that NEOCRM’s scheduled checks use the intended scripts and trust scope. Use local fixtures or read-only probes when checking these workflows. A check needs a separate go-ahead if it would change project or account data.

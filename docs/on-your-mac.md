@@ -318,7 +318,11 @@ File references are where to look.
   watches the next build and archives itself once it goes through, so you
   only hear about it when it needs you (including a step its mode asks
   you about). A later failure goes to the same thread.
-  `followMain: false` turns this off with the rest.
+  `followMain: false` turns this off with the rest. In Yuriy’s fork,
+  `askBeforeUpdating: true` waits for Install before deploying or building
+  the runner and shows a failure in Updates so the user can decide how to
+  handle it. The Swift app still builds in the background and waits for
+  Restart to Update or the next quit.
   The GPUI app, once installed with `desktop/scripts/install-app.sh`,
   follows the `main` of the checkout it was installed from in the same way
   (`desktop/gpui/src/app_update.rs`): it reads main's `desktop/` tree with

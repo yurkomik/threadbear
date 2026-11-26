@@ -683,6 +683,7 @@ async function main(): Promise<void> {
     followsOrigin: () => followOriginOn(cfg.home),
     checkout: updateRelease?.checkout,
   });
+  const askBeforeUpdating = () => readRunnerJson(cfg.home).askBeforeUpdating === true;
   // Follows main once this release has been marked good (below).
   const updater = new RunnerUpdater({
     home: cfg.home,
@@ -691,8 +692,8 @@ async function main(): Promise<void> {
     clock: realClock,
     log,
     notice: (level, message) => runner.notice(level, message),
-    // Only with a checkout to work in (a release that records one).
-    onFailed: (f) => Boolean(updateRelease?.checkout) && (updateFixer.failed(f), true),
+    // In manual mode, show the failure without starting a thread that lands a fix.
+    onFailed: (f) => Boolean(updateRelease?.checkout) && !askBeforeUpdating() && (updateFixer.failed(f), true),
     onThrough: (commit) => updateFixer.through(commit),
     restart: (p) => restarter.request({ when: 'idle', ...p }),
     pendingRestart: () => Boolean(restarter.status().pendingRestart),
@@ -702,7 +703,7 @@ async function main(): Promise<void> {
       if (updaterReady) reinstaller.consider();
       publishUpdates();
     },
-    ask: () => readRunnerJson(cfg.home).askBeforeUpdating === true,
+    ask: askBeforeUpdating,
   });
   // The LaunchAgent updating itself when it's behind main (reinstall.ts):
   // the Updates panel's Update it, or by itself with selfReinstall on.
@@ -715,7 +716,7 @@ async function main(): Promise<void> {
       const u = updater.status();
       return u.launcherChanged && u.launcherReason && u.launcherKey ? { reason: u.launcherReason, key: u.launcherKey } : undefined;
     },
-    auto: () => experimentOn(cfg.home, 'selfReinstall') && readRunnerJson(cfg.home).askBeforeUpdating !== true,
+    auto: () => experimentOn(cfg.home, 'selfReinstall') && !askBeforeUpdating(),
     recheck: () => updater.recheckLauncher(),
     onChange: () => publishUpdates(),
   });
