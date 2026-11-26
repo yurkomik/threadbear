@@ -8,7 +8,7 @@ struct PairView: View {
     @State private var scanning = false
     /// The code the scanner read, asked about once its sheet has gone, so
     /// the alert isn't put up while the sheet is still leaving.
-    @State private var scanned: URL?
+    @State private var scanned: String?
 
     var body: some View {
         VStack(spacing: 24) {
@@ -45,13 +45,13 @@ struct PairView: View {
             }
             Spacer()
             // For when the link came another way (Messages to yourself).
-            Button("Paste a pairing link") {
-                guard let raw = UIPasteboard.general.string, let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                    model.report(TransportError.server("There's no link on the clipboard."))
+            Button("Paste a pairing code") {
+                guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                    model.report(TransportError.server("There's no pairing code on the clipboard."))
                     return
                 }
                 // The clipboard is anyone's to fill, so this is asked about too.
-                model.askToPair(url)
+                model.askToPair(raw, from: .pasted)
             }
             .font(.subheadline)
             // Made-up threads on the phone only, for a look before there's
@@ -62,15 +62,14 @@ struct PairView: View {
         }
         .padding(32)
         .fullScreenCover(isPresented: $scanning, onDismiss: {
-            if let url = scanned { model.askToPair(url) }
+            if let code = scanned { model.askToPair(code, from: .scanned) }
             scanned = nil
         }) {
-            // Only a Threadbear pairing link ends the scan; any other code
-            // in view is ignored.
-            ScanSheet(accept: { $0.hasPrefix("threadbear://pair") }) { code in
-                guard let url = URL(string: code) else { return }
+            // Only a Threadbear pairing code (or an older Mac's pairing
+            // link) ends the scan; any other code in view is ignored.
+            ScanSheet(accept: { $0.hasPrefix(Pairing.textPrefix) || $0.hasPrefix("threadbear://pair") }) { code in
                 // The sheet has already dismissed itself.
-                scanned = url
+                scanned = code
             }
         }
     }
@@ -84,19 +83,40 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Paired with") {
-                LabeledContent("Server", value: model.pairing?.deploymentURL.host() ?? (model.isFake ? "Sample data" : "None"))
+                LabeledContent("Server", value: model.pairing.map { Pairing.serverName($0.deploymentURL) } ?? (model.isFake ? "Sample data" : "None"))
                 if let identity {
                     LabeledContent("Phone", value: identity.name)
                     if let expires = identity.expiresAt {
                         LabeledContent("Token expires", value: expires.formatted(date: .abbreviated, time: .omitted))
                     }
                 }
-                ForEach(model.runners) { runner in
-                    LabeledContent(runner.name, value: runner.isOnline(at: model.now) ? "Online" :
-                                    "Last seen \(RelativeTime.clock(runner.lastSeenAt, now: model.now))")
+                if !model.canChooseRunner {
+                    ForEach(model.runners) { runner in
+                        LabeledContent(runner.name, value: runnerStatus(runner))
+                    }
                 }
             }
-            if model.canChooseNotifications {
+            if model.canChooseRunner {
+                Section {
+                    ForEach(model.runners) { runner in
+                        LabeledContent(runner.name, value: runnerStatus(runner))
+                    }
+                    NavigationLink("Change the order") { RunnerOrderView() }
+                } header: {
+                    Text("Runners")
+                } footer: {
+                    Text("New threads start on the first one that's online.")
+                }
+            }
+            if identity?.pushOff == true {
+                // A self-hosted backend: the push relay only reaches Convex
+                // cloud, so say why nothing comes rather than offer a picker
+                // that does nothing (docs/self-hosting.md).
+                Section("Notifications") {
+                    Label("Your Threadbear backend is self-hosted, so it can't send notifications. Open the app to see what needs you.", systemImage: "bell.slash")
+                        .foregroundStyle(.secondary)
+                }
+            } else if model.canChooseNotifications {
                 Section("Notify me") {
                     Picker("Notify me", selection: Binding(get: { model.notifyMode }, set: { model.setNotifyMode($0) })) {
                         ForEach(NotifyMode.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -128,5 +148,36 @@ struct SettingsView: View {
         .confirmationDialog("Unpair this phone?", isPresented: $confirmUnpair, titleVisibility: .visible) {
             Button("Unpair", role: .destructive) { model.unpair() }
         }
+    }
+
+    private func runnerStatus(_ runner: PhoneRunner) -> String {
+        runner.isOnline(at: model.now) ? "Online" : "Last seen \(RelativeTime.clock(runner.lastSeenAt, now: model.now))"
+    }
+}
+
+/// The runners in Mike's order, to drag about: new threads start on the
+/// first one online (phone:setRunnerOrder). Its own screen because a Form's
+/// rows only show drag handles with the whole list in edit mode.
+struct RunnerOrderView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(model.runners) { runner in
+                    LabeledContent(runner.name, value: runner.isOnline(at: model.now) ? "Online" : "Offline")
+                }
+                .onMove { from, to in
+                    var order = model.runners
+                    order.move(fromOffsets: from, toOffset: to)
+                    model.setRunnerOrder(order)
+                }
+            } footer: {
+                Text("New threads start on the first one that's online. Drag to change the order.")
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("Runner order")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

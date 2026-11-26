@@ -15,13 +15,14 @@ Mike, since it's his app first and other people patch their own copy.
 How it works today (file references are in the research notes at the bottom):
 
 - **Install** is two hand-run scripts: `app/install.sh` builds the Mac app, and
-  `runner/scripts/install-runner.sh` installs the runner's LaunchAgent. Node is pinned
-  to Mike's nvm path, and some defaults are his (`~/dev/me/misc`, `claude-2` for
+  `runner/scripts/install-runner.sh` installs the runner's LaunchAgent. Node was pinned
+  to Mike's nvm path (since 9 Nov, the node on PATH or nvm's newest), and some defaults are his (`~/dev/me/misc`, `claude-2` for
   Convex work, Token Stats for account limits).
 - **Updates** follow the local `main` branch of the checkout. The runner and the Mac app
   both notice when `main` moves and rebuild themselves, and the runner rolls back to its
-  last good release after 3 crashes in 10 minutes. Nothing ever fetches from GitHub, so
-  a commit on Mike's Mac ships to Mike's Mac, and that's all.
+  last good release after 3 crashes in 10 minutes. Nothing fetches from GitHub unless a
+  second machine has `followOrigin` on (docs/dev-tools.md), so a commit on Mike's Mac
+  ships to Mike's Mac, and that's all.
 - **Convex** is a cloud deployment in Mike's account, set up by hand in about 8 steps
   (project, `.env.local`, deploy, make a key, `RUNNER_KEY`, `sync.url`, phone token, the
   APNs keys). Functions are deployed by hand and nothing checks that the runner and the
@@ -75,7 +76,10 @@ Archive moved off Convex because of reads and writes, not storage).
 **Self-hosted as an option:** the same functions run on Convex's open source backend on
 your own machine, served over Tailscale. It's a setting in setup, not a fork. The phone
 then needs Tailscale on, and it can't reach a sleeping Mac unless the backend lives on an
-always-on machine.
+always-on machine. Built 7 Nov (docs/self-hosting.md): `setup --self-hosted`, with no
+phone notifications, as the push relay only reaches Convex cloud. Since 10 Nov,
+`setup --self-hosted --local` keeps it on this Mac's loopback with no Tailscale, for
+someone whose work keeps them on its own tailnet: no phone and no second Mac then.
 
 ### 2.2 Setup: one command
 
@@ -117,13 +121,24 @@ changing someone's Threadbear uses the lowest layer that does the job:
 **Releases, not Mike's main.** Mike's `main` moves dozens of times a day. Once a day,
 Mike's own runner tags the newest commit it has been running as its last good release
 for at least six hours, as `release/YYYY-MM-DD`, if anything changed since the last tag.
-The tag is signed with Mike's SSH signing key and pushed to GitHub. The tag's message
-lists the changes since the last tag, which is what the app shows.
+It also waits until GitHub's checks (the Xcode 26 builds) have passed on that exact
+commit, as the runner staying up says nothing about the apps building. Nothing else
+pushes main, so the runner pushes a settled main to GitHub first if it isn't there yet. A release held
+back says why in `tb status` and the Updates panel, and goes out on the next hourly look
+once the checks are green. The tag is signed with Mike's SSH signing key and pushed to GitHub. The tag's message
+starts with plain-words notes ("What's new:", a few lines Opus writes from the commits
+on Mike's runner, for people who use Threadbear rather than work on it), then lists
+every commit since the last tag. The app's Updates panel shows the notes, and the
+commit subjects only for a release from before there were notes. If the model call
+fails, the release goes out without notes.
 
 **Signed, because it's code that runs as you.** Setup pins Mike's public key
 (`scripts/release-signers`) into the data folder. The runner ignores any release tag that
 doesn't verify against that pinned copy, so a change to the key in the repo (or a hijacked
-GitHub account) can't push code onto everyone's Mac.
+GitHub account) can't push code onto everyone's Mac. Only an SSH signature by that key
+counts (a PGP or X.509 one never does, whatever gpg would say), a release name keeps the
+tag it first verified with, and the bring-in thread merges the commit id that was checked,
+not a ref name a later fetch could move.
 
 - **Your own changes ship as they do today.** Commit to `main` (or ask a thread to) and
   the runner and the app rebuild themselves.
@@ -192,12 +207,14 @@ everyday things. Tailscale is the default for everything that's machine to machi
   website each one shows as a grey box of the right size, and loads only as you scroll
   to it, several at once (Mike, 28 Oct). When the Mac's asleep the box says "on your
   Mac" instead.
-- **A second runner:** Tinker Desk (plan step 6) writes to the same backend and shows up
-  on the phone and the website straight away. The Mac app talks to it over the tailnet,
-  so its threads can be steered from the laptop.
+- **A second runner:** built and supported (section 4, step 7). It writes to the same
+  backend and shows up on the phone and the website straight away. This proposal had the
+  Mac app reach it over the tailnet; today the first Mac's app reads and steers it through
+  Convex, so it needs no Tailscale. (A direct link over the tailnet, behind a setting,
+  was taken out on 13 Nov 2026.)
 - **A self-hosted backend**, for anyone who picks that option (2.1).
-- **Setup checks Tailscale** is installed and logged in, and says what you lose without
-  it (the heavy bits on the phone, a second runner) rather than refusing.
+- **Setup checks Tailscale** is installed and logged in, and says what it adds rather
+  than refusing.
 
 ## 3. What Mike needs to decide
 
@@ -253,8 +270,13 @@ it public is Mike's call, once he's happy for others to use it.
    thread (docs/bringing-in-updates.md); `tb land` never rebases a merge; setup forks
    and pins the key.
 6. The heavy bits over Tailscale for the phone and the website.
-7. Tinker Desk as a second runner on the same backend.
-8. Self-hosted backend as a setup option.
+7. Done 29 Oct: a second runner on the same backend, on Bruce rather than Tinker Desk.
+   Each one has its own key since 5 Nov (docs/protocol.md, "Runner keys"). Any number of
+   Macs or Linux servers can join: INSTALL.md sets them up.
+8. Done 7 Nov: self-hosted backend as a setup option (`setup --self-hosted`,
+   docs/self-hosting.md). Docker on the same Mac, served with `tailscale serve`,
+   phone notifications off. Convex cloud stays the default and the one we
+   recommend everywhere. 10 Nov: `--local`, the same on loopback only, no Tailscale.
 
 Steps 1 and 2 are useful to Mike straight away. 3 to 5 are what make it installable by
 other people. The landing page already says "Threadbear makes a Convex deployment in
@@ -279,7 +301,7 @@ How things work today, from a read of the repo on 28 Oct:
 
 - Install: `app/install.sh` (checks swift and python3, runs `setup_mac.sh`, which runs
   `build-app.sh`); `runner/scripts/install-runner.sh` (main's tip only, not from inside a
-  thread, Node 24 at the nvm path, writes the LaunchAgent, first release through
+  thread, Node 24 or newer from `scripts/find-node.sh`, writes the LaunchAgent, first release through
   `deploy.mjs`). Since 28 Oct the LaunchAgent's program is `~/Applications/Threadbear
   Runner.app` (`runner/launcher/`), which runs `node launch.mjs` as its child, so macOS's
   privacy prompts name Threadbear Runner rather than node (seen on Tinker Desk's first

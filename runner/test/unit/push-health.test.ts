@@ -31,7 +31,7 @@ test('failure text keeps the status and a known reason, never free text', () => 
   // A relay (anyone's, through PUSH_RELAY_URL) that echoes a device token or thread text.
   const token = 'ab'.repeat(32);
   assert.equal(failureText(400, `Rejected device token ${token}`), '400 other');
-  assert.equal(failureText(400, 'Mike your build finished'), '400 other');
+  assert.equal(failureText(400, 'Alex your build finished'), '400 other');
   assert.equal(failureText(400, 'ConfidentialAcquisition'), '400 other', 'a word that only looks like one of Apple\'s');
   assert.equal(failureText(0, 'EPRIVATETEXT'), '0 other');
   assert.equal(failureText(0, 'getaddrinfo EAI_AGAIN x.convex.site'), '0 EAI_AGAIN');
@@ -61,4 +61,14 @@ test("the relay and the backend keep the same lists of Apple's reasons and socke
   const backend = await import('../../../convex/pushHealth.ts');
   assert.deepEqual([...relay.APPLE].sort(), [...backend.APPLE_REASONS].sort());
   assert.deepEqual([...relay.SOCKET].sort(), [...backend.SOCKET_CODES].sort());
+});
+
+test('pushOff: only with the relay off and no Apple key of its own', async () => {
+  const { pushOff } = await import('../../../convex/pushHealth.ts');
+  assert.equal(pushOff({}), false);
+  assert.equal(pushOff({ PUSH_RELAY: 'off' }), true);
+  assert.equal(pushOff({ PUSH_RELAY: 'off', APNS_KEY_P8: 'k', APNS_KEY_ID: 'i', APNS_TEAM_ID: 't', APNS_TOPIC: 'b' }), false);
+  // Half an Apple key is no key: push.ts sends nothing with it.
+  assert.equal(pushOff({ PUSH_RELAY: 'off', APNS_KEY_P8: 'k' }), true);
+  assert.equal(pushOff({ PUSH_RELAY: 'on' }), false);
 });

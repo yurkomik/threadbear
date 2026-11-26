@@ -77,6 +77,14 @@ struct AskPicks: Equatable {
     var notes: [Int: AskNote] = [:]
 }
 
+/// An answer sent from a decision card on the Projects page (the
+/// projectDecisions experiment), while it's on its way: which card it
+/// answered, and what was picked, for the card's "Sending to" line.
+struct DecisionSend: Equatable {
+    var asksSeq: Int
+    var answers: [String]
+}
+
 /// The follow-ups ticked on a thread's done card, and which card they're for.
 struct NextPicks: Equatable {
     var seq: Int
@@ -126,23 +134,78 @@ final class AppModel {
     /// What the runner said about a thread archived elsewhere, held back
     /// while its row slides off, so the row's still there to slide.
     @ObservationIgnored var heldWhileSliding: [String: ThreadSummary] = [:]
+    /// Threads archived here that are already out of the list while the
+    /// runner's answer is on its way (`archive`). A summary that arrives
+    /// before the runner has it still says not archived; `threads`' didSet
+    /// keeps the guess, and leaves the thread's Terminal shell running till
+    /// the runner says yes.
+    @ObservationIgnored var archivesInFlight: Set<String> = []
     /// Archived threads whose panel is still dropping into the Archived
     /// heading (`ArchiveFlight`). The heading leaves them out of its count
     /// and rows until they land, so the count rolls on as one arrives.
     var flyingToArchive: Set<String> = []
     /// How many of those have landed, for the heading's box to bounce.
     var archiveLandings = 0
+    /// Archiving the last thread there was, from its own pane: the bear's
+    /// due in the pane once the archived page has landed, then it's there
+    /// until he types or opens a thread (`PaneBear`).
+    var inboxZeroBear: InboxZeroBear?
+    enum InboxZeroBear { case due, shown }
+    /// The same for Hibernating: threads whose panel is still sinking into
+    /// its heading, and how many have landed for the moon to dip.
+    var flyingToHibernate: Set<String> = []
+
+    /// Pages in flight that left an Inbox or Running row, noted as each one
+    /// sets off. The empty-inbox bear waits for those to land, as arriving
+    /// under the heading mid-flight would push it down and the page would
+    /// land short. A starred or sleeping thread's flight doesn't hold it up:
+    /// the Inbox was already empty, so a bear already there stays put rather
+    /// than blinking off and on under the page.
+    var leavingTheInbox: Set<String> = []
+    var flightLeavingTheInbox: Bool { !leavingTheInbox.isEmpty }
+
+    /// Notes where a flight is leaving from, before the thread moves.
+    func noteFlightLeaving(_ threadId: String) {
+        let sections = sections
+        if sections.inbox.contains(where: { $0.id == threadId }) || sections.running.contains(where: { $0.id == threadId }) {
+            leavingTheInbox.insert(threadId)
+        }
+    }
+    var hibernateLandings = 0
     /// The note at the top of the thread panel after Mike archives a thread
     /// here, with Undo; a click on it opens the thread (Mike asked 30 Oct).
     /// Not for one an agent or the phone archives. `ArchivedToast` takes it
     /// down after a few seconds; the next archive replaces it.
     var archivedNote: ArchivedNote?
+    /// The note at the top of the thread panel when Next Inbox Thread
+    /// (⌥⌘↓) has nowhere to go: the open thread is the Inbox's last, or the
+    /// Inbox is empty. `InboxEndToast` takes it down after a few seconds.
+    var inboxEndNote: InboxEndNote?
+    /// The note at the top of the thread panel when the thread count passes
+    /// a milestone. `MilestoneToast` takes it down.
+    var milestoneNote: MilestoneNote?
+    /// Nil in scripted runs and tests, which never show that note.
+    @ObservationIgnored var milestones: MilestoneWatch?
+    /// Bumped when a thread is picked from somewhere other than the list
+    /// (Next Inbox Thread), so the list scrolls its row into view.
+    var revealSelectionRequests = 0
     /// Archives from the button, ⌘E or the done card that haven't gone to
     /// the runner yet (the row's still sliding). Undo takes one out of here,
     /// and then it never goes.
     @ObservationIgnored var archivesNotSent: Set<String> = []
     var threads: [String: ThreadSummary] = [:] {
         didSet {
+            // An archive still on its way (`archive`): a summary from before
+            // the runner had it (thread.updated, a reconnect's list, another
+            // runner's) doesn't bring the row back. Setting threads in its
+            // own didSet doesn't run didSet again.
+            for id in archivesInFlight where threads[id] != nil && threads[id]?.archivedAt == nil {
+                threads[id]?.archivedAt = oldValue[id]?.archivedAt
+            }
+            // An archived thread's Terminal shell stops (TerminalPanel.swift),
+            // but not on the guess: a refused archive brings the row back,
+            // and its shell should still be there.
+            Terminals.shared.stopArchived(in: threads, except: archivesInFlight)
             // A summary from another runner never says which runner it's on
             // (runnerId is this app's own marker), so one stored over a
             // remote thread's (markSeen's reply, a rename's, an archive's)
@@ -150,7 +213,9 @@ final class AppModel {
             // into one of this Mac's: its calls go to this Mac's runner
             // ("Thread not found") and its own runner's events are dropped.
             // Setting threads in its own didSet doesn't run didSet again.
-            for (id, thread) in threads where thread.runnerId == nil {
+            // Except one this Mac's own list says has arrived here from a move
+            // (`arrivedHere`, confirmArrival).
+            for (id, thread) in threads where thread.runnerId == nil && !arrivedHere.contains(id) {
                 if let runnerId = oldValue[id]?.runnerId { threads[id]?.runnerId = runnerId }
             }
             // Nor does the sidebar's table say if another runner's thread is
@@ -164,11 +229,9 @@ final class AppModel {
             // A thread read through Convex keeps the asks of the card it
             // shows, whatever summary is stored over it (the table's row,
             // a reply's): none of those carry them (withRelayCard).
-            if !directRemoteLink {
-                for (id, thread) in threads where thread.runnerId != nil && oldValue[id] != thread {
-                    let carded = withRelayCard(thread)
-                    if carded != thread { threads[id] = carded }
-                }
+            for (id, thread) in threads where thread.runnerId != nil && oldValue[id] != thread {
+                let carded = withRelayCard(thread)
+                if carded != thread { threads[id] = carded }
             }
             threadsVersion &+= 1
             refreshDockBadge()
@@ -193,7 +256,6 @@ final class AppModel {
                 mainContextChanged()
                 // Back and forward set this without select().
                 servePanelRequest()
-                tidyRemoteClients()
             }
         }
     }
@@ -220,12 +282,38 @@ final class AppModel {
     /// What's typed in the search on the Projects page. Here rather than in
     /// the page, so backing out of a project finds the same results.
     var projectSearchQuery = ""
-    var errorMessage: String?
+    var errorMessage: String? {
+        // What the app knew as it came up, for the bar's Investigate:
+        // the thread acted on (or else the one open) and what he was doing.
+        didSet {
+            errorShown = errorMessage == nil ? nil : (threadId: nextErrorThread ?? selection, doing: nextErrorDoing, at: Date())
+            nextErrorThread = nil
+            nextErrorDoing = nil
+        }
+    }
+    @ObservationIgnored var errorShown: (threadId: String?, doing: String?, at: Date)?
+    /// Set just before `errorMessage` by `showError(_:in:doing:)`.
+    @ObservationIgnored var nextErrorThread: String?
+    @ObservationIgnored var nextErrorDoing: String?
+    var continuingRefusals: Set<String> = []
+    /// Patch versions whose Trust is on its way, as "file hash". The runner
+    /// answers only once it has read every thread's patches again, which
+    /// takes seconds, so the row shows a spinner and its button stops taking
+    /// clicks until then (AGENTS.md, "Assume every action is slow to land").
+    /// By version, so a file that changes again gets its button back.
+    var trustingPatches: Set<String> = []
     /// Bumped to put the cursor in a composer, by its draft key (a thread's
     /// id, or "new"): with threads open in several panels, only that one's.
     var focusRequests: [String: Int] = [:]
     var now = Date()
-    var drafts: [String: Draft] = [:]
+    var drafts: [String: Draft] = [:] {
+        // Kept on disk once the app has asked (DraftStore), so a quit or a
+        // relaunch can't take a message that never went (10 Nov).
+        didSet { draftStore?.changed(self) }
+    }
+    @ObservationIgnored var draftStore: DraftStore?
+    /// Set once this app has handed its drafts to a new build at "go".
+    @ObservationIgnored var handingOver = false
     /// Messages being edited, by thread id: the seq of the message the
     /// composer's draft will replace (docs/protocol.md, "Editing a
     /// message"), and whatever was in the box before, to put back after.
@@ -234,6 +322,13 @@ final class AppModel {
     /// thread id, waiting in the composer to go with his next message.
     /// Ones for an older card count as none.
     var askPicks: [String: AskPicks] = [:]
+    /// Answers sent from the Projects page's decision cards, by thread id,
+    /// until the thread takes them (ProjectDecisions.isSending).
+    var decisionSends: [String: DecisionSend] = [:]
+    /// The tab last picked on each project's page (ProjectTabs), while the
+    /// app runs, and the one each opened on this visit when none was.
+    var projectTabsPicked: [String: ProjectTab] = [:]
+    var projectTabsOpenedOn: [String: ProjectTab] = [:]
     /// The seq of the card of asks collapsed on each thread, by thread id.
     /// By card, so the next one, something new to decide, always opens.
     var collapsedCards: [String: Int] = [:]
@@ -245,15 +340,21 @@ final class AppModel {
     /// The first thread list has arrived. Until then the sidebar list stays
     /// empty, so it's filled in one go.
     var threadsLoaded = false
+    /// How many archived threads the Archived section shows (`ArchiveRows`).
+    var archiveLimit = ArchiveRows.first
     /// New-thread settings shown on the composer. The model and effort
     /// start as whatever was picked last, on any thread, and are kept
     /// across launches; the folder and "Ask before edits" are for one
     /// thread and go back to the defaults after it starts.
     var newThreadCwd: String?
+    /// The project a new thread starts in (New Thread on a project's page):
+    /// it joins before its first turn, so the agent has the project's goals
+    /// from its first message. Cleared by a plain New Thread and once sent.
+    var newThreadProjectId: String?
     /// The runner the next new thread starts on ("Runs on", the
     /// composer's machine chip): nil for this Mac, or another runner's id.
     /// Its folder, account, model and effort are then that runner's
-    /// (`newThreadLogins`), and the thread is made over its connection.
+    /// (`newThreadLogins`), and the thread is made through Convex.
     /// For one thread, like the folder: back to this Mac after it starts.
     var newThreadRunnerId: String?
     /// The runner new threads start on when Mike hasn't picked one (the
@@ -264,19 +365,6 @@ final class AppModel {
     }
     static let defaultRunnerKey = "defaultRunnerId"
 
-    /// Settings > Runners, "Connect to other machines directly": open other
-    /// runners' threads over the tailnet, as before 5 Nov, rather than
-    /// through this Mac's runner and Convex (docs/protocol.md, "Other
-    /// runners' threads through the backend"). Off by default; it goes once
-    /// the Convex way has been used for a while.
-    var directRemoteLink: Bool = UserDefaults.standard.bool(forKey: AppModel.directRemoteLinkKey) {
-        didSet {
-            guard directRemoteLink != oldValue else { return }
-            UserDefaults.standard.set(directRemoteLink, forKey: Self.directRemoteLinkKey)
-            switchedRemoteLink()
-        }
-    }
-    static let directRemoteLinkKey = "directRemoteLink"
     /// Mike picked this draft's runner himself, so the default doesn't
     /// move it when the runner list next changes.
     var newThreadRunnerPicked = false
@@ -290,8 +378,7 @@ final class AppModel {
     /// by `pools.updated`.
     var pools: [Pool] = []
     /// Other runners' logins (accounts, pools, defaults), by runner id, from
-    /// the hello their connection made and their accounts.updated and
-    /// pools.updated since: what the composer's pickers offer on one of
+    /// Convex through this Mac's runner (`loadRelayLogins`): what the composer's pickers offer on one of
     /// their threads (`logins(for:)`).
     var remoteLogins: [String: RunnerLogins] = [:]
     /// The runner has pools. False for an older one, which sends none in
@@ -310,9 +397,27 @@ final class AppModel {
     /// kept across launches: a Codex model is no use to a Claude thread.
     private(set) var lastModels: [String: String] = AppModel.loadMemory(AppModel.lastModelKey)
     private(set) var lastEfforts: [String: String] = AppModel.loadMemory(AppModel.lastEffortKey)
-    // Auto by default (Claude Code's own auto mode, with the user's hooks
-    // and rules); full access is picked per thread.
-    var newThreadPermission: PermissionMode = .auto
+    /// The mode picked in the new-thread composer, for that draft only.
+    /// Nil: the last one picked, else the runner's default (`newThreadPermission`).
+    var newThreadPermissionPick: PermissionMode?
+    /// The mode last picked for a new thread, kept across launches as the
+    /// model is: Full, Ask or Auto, never Plan first, which is for one task
+    /// (Mike, 13 Nov, after Ian kept landing back on Auto).
+    private(set) var lastPermission: PermissionMode? = AppModel.loadLastPermission()
+    /// The mode the next new thread starts on: the one picked, else the one
+    /// last picked, else its runner's `defaults.permissionMode` (Auto on a
+    /// new install), else Full access, for a runner that has none, predates
+    /// it, or hasn't said yet.
+    var newThreadPermission: PermissionMode {
+        get { newThreadPermissionPick ?? lastPermission ?? newThreadLogins?.defaults.permissionMode ?? .full }
+        set {
+            newThreadPermissionPick = newValue
+            if [.full, .ask, .auto].contains(newValue) {
+                lastPermission = newValue
+                UserDefaults.standard.set(newValue.rawValue, forKey: Self.lastPermissionKey)
+            }
+        }
+    }
     /// What the runner says about the Claude and Codex CLIs (`clis.list`,
     /// `clis.updated`). Empty until it's said anything.
     var clis: [CliStatus] = []
@@ -332,6 +437,8 @@ final class AppModel {
     var modelPickerRequest = 0
     /// The same for the account picker.
     var accountPickerRequest = 0
+    /// The same for the composer's context ring.
+    var contextMeterRequest = 0
     /// Every schedule, in the runner's order (soonest first, then the
     /// paused and finished ones). Replaced whole by `schedules.updated`.
     var schedules: [Schedule] = [] {
@@ -344,38 +451,55 @@ final class AppModel {
     /// Empty from a runner before step 6, or before it answers: then
     /// there's no choice to offer and every schedule is this runner's.
     var runners: [RunnerInfo] = []
+    /// Asking for `runners` again after a failure (`retryRunners`).
+    @ObservationIgnored var runnersRetry: Task<Void, Never>?
+    @ObservationIgnored var runnersRetryDelay: Duration = .seconds(30)
+    /// The experiments on for this Mac's runner, from its hello.
+    var experiments: Set<String> = []
+    /// The Move sheet, while it's open.
+    var moveRequest: MoveRequest?
     /// Other runners, from this one (docs/protocol.md, "Other runners'
-    /// threads"): their names, icons, whether they're online and how to
-    /// reach them. Their threads are in `threads`, marked with `runnerId`
+    /// threads"): their names, icons and whether they're online. Their
+    /// threads are in `threads`, marked with `runnerId`
     /// (RemoteRunners.swift).
     var remoteRunners: [RemoteRunner] = []
+    /// Mike's runner order (`remoteIndex.order`, backend API 58), or the
+    /// one just dragged to until the runner's list comes back in it, so a
+    /// heartbeat in between doesn't snap the rows back. Nil with none to give.
+    var runnerOrder: [String]?
+    @ObservationIgnored var pendingRunnerOrder: [String]?
+    /// Screenshots only: holds the top runner mid-drag by this much, as a
+    /// script can't hold a real drag still to photograph it.
+    @ObservationIgnored var runnerDragPreview: CGSize?
+    /// The same for the Runners panel's top card. Watched, as the panel stays
+    /// put while it's hidden, so it never appears afresh to pick it up.
+    var runnerPanelDragPreview: CGSize?
     /// Each runner's machine figures by runner id (`runners.stats`), asked
     /// every 10 s while a runner's details are open in the Runners panel.
     var runnerStats: [String: RunnerMachineStats] = [:]
     /// The runner has answered `runners.stats` at least once since then.
     var runnerStatsAsked = false
-    /// The last `remoteThreads` list, kept to put the sidebar table's rows
-    /// back once a runner's own connection closes.
+    /// The last `remoteThreads` list.
     @ObservationIgnored var remoteIndex = RemoteThreads()
-    /// Other runners' threads whose summary came from their own runner's
-    /// connection, which is fuller and fresher than the sidebar table's
-    /// row, until that connection closes.
-    @ObservationIgnored var liveRemote: Set<String> = []
     /// Threads made on another runner through Convex that the sidebar table
-    /// doesn't list yet: kept until it does.
+    /// doesn't list yet, and threads whose old runner let them go during a
+    /// move that where they're going hasn't listed yet (movedAway): kept
+    /// until it does.
     @ObservationIgnored var madeRemote: Set<String> = []
-    /// One connection per other runner, made when one of its threads is
-    /// opened.
-    @ObservationIgnored var remoteClients = RemoteClients(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
-    @ObservationIgnored var remoteTidy: Task<Void, Never>?
-    /// This Mac's copies of files in other runners' threads
-    /// (`remoteFiles`, RemoteFiles.swift), made on first use.
-    @ObservationIgnored var remoteFileStore: RemoteFileStore?
+    /// Threads being stored as this Mac's because its own list has them,
+    /// having moved here: `threads`' didSet lets their old runner go.
+    @ObservationIgnored var arrivedHere: Set<String> = []
+    /// The thread a transcript link is being followed in, while a click on
+    /// it is handled (TranscriptTextView.forItsThread): a thread open in a
+    /// panel isn't the selected one, and another Mac's paths mustn't be
+    /// read as this Mac's (Daybreak, 7 Nov). Nil means the selected thread.
+    @ObservationIgnored var linkThreadId: String?
     /// Every project, archived ones too, in the runner's order (newest
     /// activity first). Replaced whole by `projects.updated`.
     var projects: [Project] = [] {
         didSet { projectsVersion &+= 1 }
     }
+    @ObservationIgnored let projectFilePicker = ProjectFilePicker()
     /// The runner knows about projects: an older one answers
     /// `projects.list` with -32601, and then the activity bar has no
     /// Projects or Librarian button and threads show no project chips.
@@ -435,6 +559,8 @@ final class AppModel {
     /// The runner's settings for the Settings window: nil until
     /// `settings.get` answers, then replaced whole by `settings.updated`.
     var runnerSettings: RunnerSettings?
+    /// His standing instructions for every session; nil: no box (InstructionsModel.swift).
+    var standingInstructions: StandingInstructions?
     /// The runner is from before settings (it answers -32601).
     var settingsUnsupported = false
     /// Why the last change in the Settings window didn't take, shown there.
@@ -448,6 +574,13 @@ final class AppModel {
     /// website's root, or why nothing can pair. Never a token.
     var devices: [Device] = []
     var devicesSite: String?
+    /// The backend can't send phone notifications (a self-hosted one), from
+    /// runner.status, so Phone & browser says so.
+    var pushOff = false
+    /// The backend is on this Mac only (runner.status's sync.url on
+    /// 127.0.0.1): no phone can pair, and the website and share links only
+    /// open here.
+    var localOnly = false
     var devicesReason: String?
     var devicesError: String?
     var devicesUnsupported = false
@@ -455,6 +588,8 @@ final class AppModel {
     var devicesLoading = false
     /// Bumped by the automation to show the pairing code, for screenshots.
     var pairRequest = 0
+    /// Bumped by the automation to close it again, as its Done does.
+    var pairDoneRequest = 0
     /// The schedule editor sheet, when it's open (ScheduleEditor).
     var scheduleEditor: ScheduleEditorState?
     /// A sidebar row drawn as if the pointer were over it, so the screenshot
@@ -493,6 +628,26 @@ final class AppModel {
             }
         }
     }
+    /// The Threads panel folded away with ⌘/ (Wayne, 8 Nov). Unlike Hide
+    /// Threads it stays in the dock layout, only unavailable (DockContent),
+    /// so it comes back where it was, as wide as it was, and the main panel
+    /// takes its room meanwhile. Remembered across launches.
+    var threadsCollapsed: Bool = UserDefaults.standard.bool(forKey: AppModel.threadsCollapsedKey) {
+        didSet { UserDefaults.standard.set(threadsCollapsed, forKey: Self.threadsCollapsedKey) }
+    }
+    static let threadsCollapsedKey = "threadsCollapsed"
+    /// The sidebar's Projects view, folded to a row a project (the
+    /// projectDecisions experiment): the ones Mike has opened, by project id
+    /// (ProjectFolds.unfiledId for Not in a project). Folded by default;
+    /// remembered across launches (Mike, 11 Nov).
+    var openProjectRows: Set<String> = Set(UserDefaults.standard.stringArray(forKey: AppModel.openProjectRowsKey) ?? []) {
+        didSet { UserDefaults.standard.set(openProjectRows.sorted(), forKey: Self.openProjectRowsKey) }
+    }
+    static let openProjectRowsKey = "projectsList.openRows"
+
+    func toggleProjectRow(_ id: String) {
+        if openProjectRows.remove(id) == nil { openProjectRows.insert(id) }
+    }
     /// Inbox sections folded away under their heading, remembered across
     /// launches (Mike asked 27 Oct). Hibernating and Archive start folded.
     var collapsedSections: Set<InboxSection> = AppModel.storedCollapsedSections() {
@@ -515,6 +670,24 @@ final class AppModel {
     }
     /// A thread's chosen pane section, as `PaneSection.id`.
     var panelChoice: [String: String] = [:]
+    /// Each thread's slash commands once `threads.commands` has answered
+    /// (SlashPalette.swift), for the composer's palette.
+    var slashCommands: [String: [SlashCommand]] = [:]
+    @ObservationIgnored var slashFetches: [String: Task<Void, Never>] = [:]
+    /// Each thread's last `threads.contextUsage` answer, for the context
+    /// ring's popover, and the threads it's being asked for (its refresh
+    /// button spins meanwhile).
+    var contextUsage: [String: ContextUsageAnswer] = [:]
+    var contextUsageLoading: Set<String> = []
+    /// The sizes Mike dragged the palette and its columns to, kept for
+    /// next time.
+    var slashPaletteLayout: SlashPalette.Layout = (UserDefaults.standard.data(forKey: "slashPaletteLayout")).flatMap { try? JSONDecoder().decode(SlashPalette.Layout.self, from: $0) } ?? SlashPalette.Layout() {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(slashPaletteLayout), forKey: "slashPaletteLayout") }
+    }
+    /// The commands picked from the palette lately, newest first.
+    var recentSlashCommands: [String] = UserDefaults.standard.stringArray(forKey: "recentSlashCommands") ?? [] {
+        didSet { UserDefaults.standard.set(recentSlashCommands, forKey: "recentSlashCommands") }
+    }
     /// Each thread's highlights once `threads.highlights` has answered
     /// (PaneModel.swift). Only threads Mike has opened this session.
     var highlights: [String: ThreadHighlights] = [:]
@@ -530,9 +703,16 @@ final class AppModel {
     /// Bumped by each request for a thread's highlights, so a change that
     /// lands while a fetch is out gets fetched again after it.
     @ObservationIgnored var highlightWanted: [String: Int] = [:]
-    @ObservationIgnored var highlightAutoShow = HighlightAutoShow()
     /// The agents' show_panel requests shown this run (PanelRequestModel).
     @ObservationIgnored var panelRequestGate = PanelRequestGate()
+    /// What's waiting on the runner, by `BusyKey`, with how many of each
+    /// (AppModel+Busy.swift).
+    var busyKeys: [String: Int] = [:]
+    /// What those are doing, in words, for the ones clicked somewhere that
+    /// can't show a spinner: the newest shows in the banner.
+    var busyNotes: [BusyNote] = []
+    /// A moment's "that's done", in the same place.
+    var doneNote: String?
     /// Actions whose command is running, as "<threadId>/<actionId>", so
     /// the chip shows it and a second click doesn't start another.
     var runningActions: Set<String> = []
@@ -545,6 +725,11 @@ final class AppModel {
     /// A runner restart that's waiting for threads to finish or under way,
     /// for the quiet banner (see `banner`).
     var restart = RunnerRestart()
+    /// Requests a restart turned away, going again on the new runner, and
+    /// any made while they wait, each behind the one before
+    /// (`inRestartOrder`), with how many are in it.
+    @ObservationIgnored var restartQueue: Task<Void, Never>?
+    @ObservationIgnored var restartQueued = 0
     /// The website's root, from runner.status (nil while sync is off).
     var websiteURL: URL?
     /// The runner's own update (protocol "Runner updates"), for the rail's
@@ -595,7 +780,8 @@ final class AppModel {
     /// came along is still remembered; other providers add ".<provider>".
     static let lastModelKey = "lastModel"
     static let lastEffortKey = "lastEffort"
-    static let memoryProviders = ["claude", "codex"]
+    static let lastPermissionKey = "lastPermissionMode"
+    static let memoryProviders = ["claude", "codex", "cursor", "opencode"]
     static let collapsedSectionsKey = "collapsedSections"
     /// Set once Hibernating and Archive have been folded the first time.
     /// They came after collapsedSections did, so a saved list without them
@@ -635,7 +821,6 @@ final class AppModel {
             save?(layout)
             self?.dockChanged(layout)
         }
-        wireRemoteClients()
         clockTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -657,6 +842,7 @@ final class AppModel {
     }
     @ObservationIgnored private var sectionsMemo: (key: DerivedKey, value: ThreadSections)?
     @ObservationIgnored private var projectSectionsMemo: (key: DerivedKey, value: ProjectSections)?
+    @ObservationIgnored private var panelOwnersMemo: (version: Int, value: [String: String])?
 
     // MARK: Derived
 
@@ -684,6 +870,23 @@ final class AppModel {
         projectSectionsMemo = (key, built)
         return built
     }
+    /// Any thread with a panel by this id, for a tab whose panel stays in the
+    /// layout when Mike moves to a thread without it. Every tab asks several
+    /// times on every thread update, mostly for panels nobody has (Threads,
+    /// the transcript), which walked every thread each time; so the answers
+    /// are kept until the threads change.
+    func threadOwning(panel: String) -> ThreadSummary? {
+        let threads = threads
+        if panelOwnersMemo?.version != threadsVersion {
+            var owners: [String: String] = [:]
+            for thread in threads.values where !thread.panels.isEmpty {
+                for panel in thread.panels where owners[panel.id] == nil { owners[panel.id] = thread.id }
+            }
+            panelOwnersMemo = (threadsVersion, owners)
+        }
+        return panelOwnersMemo?.value[panel].flatMap { threads[$0] }
+    }
+
     /// The schedule due to message each thread soonest, for the rows under
     /// Hibernating that are waiting on one.
     var wakes: [String: Schedule] { ThreadSections.wakes(schedules) }
@@ -714,14 +917,14 @@ final class AppModel {
     }
 
     /// The logins a new thread's pickers offer and it starts on: this
-    /// Mac's, or the chosen runner's once its connection has said hello
-    /// (nil until then).
+    /// Mac's, or the chosen runner's once Convex has given them (nil until
+    /// then).
     var newThreadLogins: RunnerLogins? {
         guard let runnerId = newThreadRunnerId else { return RunnerLogins(accounts: accounts, pools: pools, defaults: defaults) }
         return remoteLogins[runnerId]
     }
 
-    /// The same, with none for a runner that hasn't said hello yet.
+    /// The same, with none for a runner whose logins haven't come yet.
     var draftLogins: RunnerLogins {
         newThreadLogins ?? RunnerLogins(accounts: [], pools: [], defaults: RunnerDefaults(cwd: "", accountId: ""))
     }
@@ -757,6 +960,10 @@ final class AppModel {
         provider == "claude" || provider.isEmpty ? base : base + "." + provider
     }
 
+    private static func loadLastPermission() -> PermissionMode? {
+        UserDefaults.standard.string(forKey: lastPermissionKey).flatMap(PermissionMode.init(rawValue:)).flatMap { [.full, .ask, .auto].contains($0) ? $0 : nil }
+    }
+
     private static func loadMemory(_ base: String) -> [String: String] {
         var memory: [String: String] = [:]
         for provider in memoryProviders {
@@ -782,6 +989,14 @@ struct ArchivedNote: Equatable, Identifiable {
     let title: String
     /// It was the open thread, so Undo opens it again.
     let wasOpen: Bool
+}
+
+/// What `InboxEndToast` shows.
+struct InboxEndNote: Equatable, Identifiable {
+    let id = UUID()
+    /// The Inbox had nothing in it at all, rather than nothing after the
+    /// open thread.
+    let empty: Bool
 }
 
 /// What `ConnectionBanner` shows.

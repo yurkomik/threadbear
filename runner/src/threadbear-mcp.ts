@@ -10,28 +10,44 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { Runner } from './runner.ts';
-import type { Account, EffortLevel, PersistedEvent, Project, Schedule, ThreadSummary } from './protocol.ts';
+import type { Account, EffortLevel, PermissionMode, PersistedEvent, Project, Schedule, ThreadSummary } from './protocol.ts';
+import type { ToolApprovalAnswer } from './adapters/types.ts';
+import { cardInput, tooLongForCard } from './tools.ts';
 import { usageLine } from './usage.ts';
 import { findPool, poolLine } from './pools.ts';
-import { AGENT_MESSAGE_PREFIX, EFFORT_LEVELS, MOVE_MESSAGE_PREFIX, sentByAgent } from './protocol.ts';
+import { AGENT_MESSAGE_PREFIX, EFFORT_LEVELS, ErrorCode, MOVE_MESSAGE_PREFIX, RpcError, sentByAgent } from './protocol.ts';
 import type { Scheduler } from './schedules.ts';
+import { MAX_CHECK_TIMEOUT_SECS } from './schedule-check.ts';
+import { checkDigest, type CheckCard } from './patch-trust.ts';
 import type { Projects } from './projects.ts';
 import { parseWhen, relativeFuture, relativeTime } from './when.ts';
 import { SAID_MAX } from './wake-when.ts';
 
 export { parseWhen, relativeFuture, relativeTime };
 import { RUNNER_VERSION, expandHome } from './config.ts';
-import { ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, offersToTakeItBack, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, turnReply, type TurnReply } from './needs.ts';
+import { droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, offersToTakeItBack, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, turnReply, unreadMessageRefusal, type TurnReply } from './needs.ts';
+
+// end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
+// 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
+// a repo where merging needed Mike's OK, and he nearly archived it
+// (loose-ends.ts has the check that backs this up).
+const WHOLE_JOB = "Done is the whole job, not this step: if the next step to finish it is theirs (a merge, a deploy), it's an ask.";
 import { asksForAppRestart, type AppRestarts } from './app-restarts.ts';
 import { PANEL_PLACES } from './panel-requests.ts';
 import { nudgedThisTurn, signInNudge, turnSignIns, uncovered, type ConnectorService } from './connectors.ts';
 import type { PanelPlace } from './protocol.ts';
+import { providerInfo, providerName } from './providers.ts';
 import { readRelease, type ReleaseJson } from './release.ts';
 import { userLine } from './user-name.ts';
 import type { ConvexSync } from './sync.ts';
+import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import { POCKET_ICONS } from './pocket-icons.ts';
 import type { SecretAnswer, SecretRequest } from './runner/approvals.ts';
+import type { StartRequest } from './cross-runner.ts';
 import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN } from './secrets.ts';
+import { cutSafely, firstLineSafely } from './safe-cut.ts';
+import { pickRunner } from './moves.ts';
+import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, refusalsThisTurn } from './runner/lab-review.ts';
 
 // What the tools drive: the Runner itself, or during a handover
 // (docs/protocol.md) a ThreadRouter (handover.ts) that reaches threads on
@@ -41,11 +57,36 @@ type Async<T, K extends keyof T> = { [P in K]: T[P] extends (...a: infer A) => i
 export type ThreadControl = {
   hello: Runner['hello'];
   createReview?: (...args: Parameters<Runner['createReview']>) => Aw<ReturnType<Runner['createReview']>>;
+  createButton?: (...args: Parameters<Runner['createButton']>) => Aw<ReturnType<Runner['createButton']>>;
   pin?: (...args: Parameters<Runner['pin']>) => Aw<ReturnType<Runner['pin']>>;
   unpin?: (...args: Parameters<Runner['unpin']>) => Aw<ReturnType<Runner['unpin']>>;
   showPanel?: (threadId: string, ask: Parameters<Runner['showPanel']>[1]) => ReturnType<Runner['showPanel']>;
   endTurnNudged?: (threadId: string) => boolean;
+  // The Stop hook sent the turn back for a card its reply asked for, after an
+  // end_turn it took (needs.ts, REPLY_ASKS): the next one isn't a repeat.
+  cardReopened?: (threadId: string) => boolean;
+  // A message the agent can't have read when it wrote this end_turn
+  // (needs.ts, UNREAD_MESSAGE). Asking counts as a refusal for it.
+  unreadMessage?: (threadId: string) => boolean;
+  // What this thread's subagents are parked on (approvals.ts).
+  openSubagentCards?: (threadId: string) => string[];
+  // What end_turn owes a review by another lab (runner/lab-review.ts).
+  reviewOwes?: (threadId: string) => ReturnType<Runner['reviewOwes']>;
   requestSecret?: (threadId: string, req: SecretRequest) => Promise<SecretAnswer>;
+  // A card a threadbear tool puts up itself, with no "Always allow": for a
+  // call from a thread not in full mode that would raise access (below).
+  requestAgentApproval?: (threadId: string, req: AgentApprovalRequest) => Promise<ToolApprovalAnswer>;
+  // The most access a thread's agent has now (Runner.accessOf).
+  accessOf?: (threadId: string) => Aw<PermissionMode>;
+  // Whether a thread's CLI runs in a sandbox (sandbox.ts, Runner.confinedOf),
+  // and whether a new Claude thread in a folder would.
+  confinedOf?: (threadId: string) => Aw<boolean>;
+  sandboxed?: (cwd: string) => boolean;
+  // cross-runner.ts: a new thread on another runner (undefined: it's this one).
+  startOn?: (threadId: string, req: StartRequest) => Promise<string | undefined>;
+  // list, but failing when the other runner of a handover can't be asked
+  // rather than leaving its threads out (handover.ts, ThreadRouter).
+  listEverywhere?: (include: ('inbox' | 'snoozed' | 'archived')[]) => Promise<ThreadSummary[]>;
 } & Async<Runner, 'list' | 'search' | 'get' | 'events' | 'create' | 'send' | 'update' | 'interrupt' | 'delete'>;
 
 // Messages a thread when the Mac app restarts onto a new build (app-restarts.ts).
@@ -53,6 +94,25 @@ export type AppRestartControl = Pick<AppRestarts, 'watch' | 'isWatching'>;
 
 // The phone's Pocket, in the Convex backend (sync.ts).
 export type PocketControl = Pick<ConvexSync, 'savePocketCard' | 'removePocketCard' | 'pocketCards'>;
+
+// Other runners' threads, through the backend (relay.ts, docs/protocol.md
+// "Other runners' threads through the backend"): the Mac's sidebar lists
+// them, so an agent's list_threads, read_thread and send_message reach them
+// too. `list` is the sidebar's list (empty on a runner key, which the
+// backend won't show the others' threads); `call` is a thread method
+// answered from the backend, as the app's are.
+export type RemoteControl = {
+  list: () => Promise<RemoteThreads>;
+  call: (threadId: string, method: string, params: Record<string, unknown>) => Promise<unknown>;
+  // move_thread with a runner: the whole thread to another machine, asked
+  // of the main Mac's runner (threads.move). `runners` names the runners
+  // to pick from (moves.ts pickRunner), so the card shows the one picked,
+  // by name and id, and `move` goes to that id: it checks again that the
+  // runner is still there under the name the card showed. Answers what to
+  // tell the agent.
+  runners?: () => Promise<{ id: string; name: string }[]>;
+  move?: (p: { threadId: string; runnerId: string; runnerName: string; cwd?: string; accountId?: string }) => Promise<string>;
+};
 
 export type ScheduleControl = Async<Scheduler, 'create' | 'list' | 'find' | 'update' | 'delete'>;
 
@@ -62,9 +122,51 @@ export type ProjectControl = Async<Projects, 'list' | 'get' | 'find' | 'create' 
   Partial<Async<Projects, 'chooseIcon' | 'addLinks' | 'removeLinks'>>;
 
 export const SERVER_NAME = 'threadbear';
+
+export type AgentApprovalRequest = { name: string; title: string; input: Record<string, unknown>; signal?: AbortSignal };
+
+// Permission modes by how much an agent may do in them without asking.
+// Plan first ranks with ask: its agent changes nothing, and only Mike's
+// approval takes it out of plan mode.
+const ACCESS: Record<PermissionMode, number> = { ask: 0, plan: 0, auto: 1, full: 2 };
+export const MODE_NAMES: Record<PermissionMode, string> = { full: 'Full access', auto: 'Auto', ask: 'Ask before edits', plan: 'Plan first' };
+export const raises = (to: PermissionMode, from: PermissionMode): boolean => ACCESS[to] > ACCESS[from];
+// What a thread's agent can do: its mode, and whether its CLI is shut in a
+// sandbox (sandbox.ts), where even Full access reaches only its folder.
+export type Authority = { mode: PermissionMode; confined: boolean };
+// More than the caller has: a higher mode, or out of the caller's sandbox.
+export const above = (t: Authority, caller: Authority): boolean => raises(t.mode, caller.mode) || (caller.confined && !t.confined);
+// A new_thread schedule's mode for the access checks: its own, or what it
+// inherits (Schedule.defaultMode). One whose inherited mode isn't known here
+// (another runner's default) counts as the least for raising it and the most
+// for what its runs reach, so neither check is passed by guessing.
+export function scheduleModes(sc: Pick<Schedule, 'permissionMode' | 'defaultMode'>): { floor: PermissionMode; ceiling: PermissionMode } {
+  const known = sc.permissionMode ?? sc.defaultMode;
+  return known ? { floor: known, ceiling: known } : { floor: 'ask', ceiling: 'full' };
+}
+const accessName = (t: Authority, caller: Authority): string => `${MODE_NAMES[t.mode]}${caller.confined && !t.confined ? ' outside the sandbox' : ''}`;
 // Asked about every time, even in a thread with full access: deleting is
 // the one thing here that's hard to take back.
 export const ALWAYS_ASK_TOOLS = new Set([`mcp__${SERVER_NAME}__delete_thread`]);
+// Never asked about, whatever the mode: they read, end the turn, take a
+// pin out of this thread's Highlights, ask Mike for a secret (his
+// typing it is the yes), or make a reply button (his press is the yes, and
+// the runner keeps it within this thread's access: runner/buttons.ts). "Ask before edits" asking for end_turn held every
+// turn on an Allow card with no reply under it yet (6 Nov 2026). The rest
+// still ask outside full access, as they change something or act
+// elsewhere: other threads, schedules, projects, this thread's own mode,
+// and also pin, show_options and show_panel (they can open a URL the agent
+// picked, or a panel that runs commands), pocket (it can take out or
+// replace another thread's card) and wait_for_app_restart (its text comes
+// back later as a turn of its own). Codex's own review of the first list
+// found those (6 Nov). end_turn's own waitFor, snooze, archive and
+// Restart to Update asks only wake or file this thread, with the runner's
+// words, and the turn they start runs in its mode then, so they stay in.
+export const NEVER_ASK_TOOLS = new Set(
+  ['end_turn', 'list_threads', 'read_thread', 'list_accounts', 'list_schedules', 'list_projects', 'read_project', 'unpin', 'ask_secret', 'add_button'].map(
+    (n) => `mcp__${SERVER_NAME}__${n}`,
+  ),
+);
 
 type Result = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
@@ -72,15 +174,16 @@ type Result = { content: { type: 'text'; text: string }[]; isError?: boolean };
 // model doesn't offer, with a note.
 const effortEnum = z.enum(EFFORT_LEVELS as unknown as [EffortLevel, ...EffortLevel[]]);
 
-const providerName = (a: Pick<Account, 'provider'>): string => (a.provider === 'codex' ? 'Codex' : 'Claude');
-
 const ok = (text: string): Result => ({ content: [{ type: 'text', text }] });
 const fail = (text: string): Result => ({ content: [{ type: 'text', text }], isError: true });
 
-function handle<A>(fn: (args: A) => string | Promise<string>): (args: A) => Promise<Result> {
-  return async (args) => {
+// extra is the SDK's (or CodexTools') second argument: its signal ends a
+// card the call put up when the call itself is cancelled.
+function handle<A>(fn: (args: A, extra?: { signal?: AbortSignal }) => string | Promise<string>): (args: A, extra?: unknown) => Promise<Result> {
+  return async (args, extra) => {
+    const signal = (extra as { signal?: unknown } | undefined)?.signal;
     try {
-      return ok(await fn(args));
+      return ok(await fn(args, signal instanceof AbortSignal ? { signal } : undefined));
     } catch (e) {
       return fail((e as Error).message ?? String(e));
     }
@@ -112,6 +215,27 @@ export function approvalTitle(name: string, input: Record<string, unknown>, find
 export const LAND_WAIT_MS = 1000;
 const LAND_POLL_MS = 50;
 
+// Looking a thread id up during a handover (find, below): tries a second
+// apart, each waiting at most ID_LIST_TIMEOUT_MS for the other runner, so
+// a lookup that fails says so within seconds.
+const ID_LIST_TRIES = 3;
+const ID_LIST_RETRY_MS = 1000;
+const ID_LIST_TIMEOUT_MS = 2000;
+// Other Macs' threads come from the backend, which can take longer.
+const ID_REMOTE_TIMEOUT_MS = 5000;
+
+// A promise that fails with `why` if it hasn't settled within `ms`. What it
+// waits on isn't stopped: a request to a runner stays pending until that
+// connection answers or closes (RunnerClient.call has no time limit).
+function inTime<T>(p: Promise<T>, ms: number, why: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(why)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
 export function buildThreadbearTools(
   control: ThreadControl,
   selfId: string,
@@ -138,26 +262,35 @@ export function buildThreadbearTools(
     pocket?: () => PocketControl | undefined;
     gateway?: () => string | undefined;
     gatewayHealth?: () => Promise<ConnectorService[] | undefined>;
-    // The scheduleChecks experiment (schedule-check.ts): the schedule
-    // tools take a `check` only while it's on, so agents elsewhere aren't
-    // handed an argument that does nothing.
-    scheduleChecks?: () => boolean;
+    remote?: () => RemoteControl | undefined;
   } = {},
 ) {
   const codex = opts.provider === 'codex';
-  const checks = opts.scheduleChecks?.() === true;
-  const checkArg = (update: boolean): Record<string, z.ZodOptional<z.ZodTypeAny>> =>
-    checks
-      ? {
+  // A schedule's check (schedule-check.ts).
+  const checkArg = (update: boolean): Record<string, z.ZodOptional<z.ZodTypeAny>> => ({
           check: (update ? z.string().nullable() : z.string())
             .optional()
-            .describe(`A shell command run first, in its folder, before each run${update ? ' (null takes it off)' : ''}. If it prints nothing the run is skipped and no agent starts; what it prints is added to the message. For pollers: check for something new cheaply here. $THREADBEAR_CHECK_STATE is a file it can keep state in.`),
-        }
-      : {};
+            .describe(`Shell command run in its folder before each run${update ? ' (null removes it)' : ''}. Prints nothing: the run is skipped and no agent starts; its output is added to the message. Use it to poll cheaply. $THREADBEAR_CHECK_STATE is a file for its state. After its scripts change it won't run until you pass the same check again.`),
+          checkTimeoutSecs: (update ? z.number().int().min(1).max(MAX_CHECK_TIMEOUT_SECS).nullable() : z.number().int().min(1).max(MAX_CHECK_TIMEOUT_SECS))
+            .optional()
+            .describe(`Seconds the check may take before it counts as failed. Default 60${update ? ' (null)' : ''}.`),
+  });
   const bulletReplies = () => opts.bulletReplies?.() !== false;
   const oneReply = opts.oneReply?.() === true;
   const all = async (): Promise<ThreadSummary[]> => control.list(['inbox', 'snoozed', 'archived']);
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+
+  // Every thread here, for matching a short id: one try. In a handover the
+  // list comes partly from the other runner, and a plain list leaves its
+  // threads out when it can't be asked. A turn kept on a draining runner
+  // sent to df5c7153 half a minute into a handover, before the new runner's
+  // link answered, and was told "No thread" for a thread that was there
+  // (12 Nov). So this one fails instead, and doesn't wait on a link that
+  // never answers (RunnerClient.call has no time limit of its own).
+  const listForIds = async (): Promise<ThreadSummary[]> => {
+    if (!control.listEverywhere) return all();
+    return inTime(control.listEverywhere(['inbox', 'snoozed', 'archived']), ID_LIST_TIMEOUT_MS, "the other runner didn't answer");
+  };
 
   // The current turn's events, oldest first: back a page at a time until
   // its turn.started.
@@ -188,13 +321,77 @@ export function buildThreadbearTools(
     return r.landed ? r : { landed: false, replied: true };
   };
 
-  // Full ids, or any unique prefix of one (the list shows 8 characters).
+  // Other runners' threads, as the sidebar has them (RemoteControl). A
+  // failure there leaves them out rather than failing the local list.
+  const others = async (): Promise<RemoteThreads> => {
+    const r = opts.remote?.();
+    if (!r) return { runners: [], threads: [] };
+    try {
+      return await r.list();
+    } catch {
+      return { runners: [], threads: [] };
+    }
+  };
+  const runnerName = (rt: RemoteThreads, id: string): string => rt.runners.find((r) => r.id === id)?.name ?? 'another runner';
+
+  // Full ids, or any unique prefix of one (the list shows 8 characters),
+  // here or on another runner. `other` is set for another runner's thread.
+  const find = async (id: string): Promise<{ id: string; other?: { t: RemoteThread; runner: string } }> => {
+    // A whole id is looked up by itself. Listing every thread for it cost a
+    // draining runner 2.8 MB from the primary per call, and parallel calls
+    // piled up until the primary closed its link (THREADBEAR-F, 7 Nov).
+    // One that isn't here can only be another runner's (no id is longer than
+    // a whole one), so this runner's list isn't fetched for it either: on a
+    // draining runner that's the same list from the primary, per call.
+    const whole = id.length >= 36;
+    // In a handover a thread can be in neither runner's list for a few
+    // seconds (the other runner's link not answering yet, or a thread a
+    // draining runner left that isn't taken in yet), so a miss or a failed
+    // list is tried again, a second apart, before it's said.
+    const again = Boolean(control.listEverywhere);
+    for (let tries = 1; ; tries++) {
+      const last = !again || tries >= ID_LIST_TRIES;
+      if (whole) {
+        // In an async function so a get that throws rather than rejects is caught
+        // too. Only "not found" means look elsewhere: anything else (the
+        // primary's link failing) says so, rather than "No thread".
+        const t = await (async () => control.get(id))().catch((e: unknown) => {
+          if (e instanceof RpcError && e.code === ErrorCode.threadNotFound) return undefined;
+          throw e;
+        });
+        if (t?.id === id) return { id };
+      }
+      let hits: ThreadSummary[] = [];
+      if (!whole) {
+        try {
+          hits = (await listForIds()).filter((t) => t.id === id || t.id.startsWith(id));
+        } catch (e) {
+          if (last) throw new Error(`Couldn't look ${id} up just now (${e instanceof Error ? e.message : String(e)}). Try again in a moment, or use the whole id.`);
+          await sleep(ID_LIST_RETRY_MS);
+          continue;
+        }
+      }
+      // A whole id here needs nothing from the backend.
+      if (hits.some((t) => t.id === id)) return { id };
+      // Other Macs' threads, given a few seconds: on a draining runner this
+      // goes through the new runner too, and could wait on it forever.
+      const rt = await inTime(others(), ID_REMOTE_TIMEOUT_MS, '').catch((): RemoteThreads => ({ runners: [], threads: [] }));
+      const far = rt.threads.filter((t) => (t.threadId === id || t.threadId.startsWith(id)) && !hits.some((h) => h.id === t.threadId));
+      if (hits.length + far.length > 1) throw new Error(`${id} matches ${hits.length + far.length} threads; use more of the id.`);
+      if (hits.length === 1) return { id: hits[0].id };
+      if (far.length === 1) return { id: far[0].threadId, other: { t: far[0], runner: runnerName(rt, far[0].runnerId) } };
+      if (last) throw new Error(`No thread with id ${id}. list_threads shows them.`);
+      await sleep(ID_LIST_RETRY_MS);
+    }
+  };
+
+  // This runner's threads only: the tools that change a thread's settings,
+  // folder or account can't reach another runner's.
   const resolve = async (id: string | undefined): Promise<string> => {
     if (!id) return selfId;
-    const hits = (await all()).filter((t) => t.id === id || t.id.startsWith(id));
-    if (hits.length === 1) return hits[0].id;
-    if (hits.length === 0) throw new Error(`No thread with id ${id}. list_threads shows them.`);
-    throw new Error(`${id} matches ${hits.length} threads; use more of the id.`);
+    const hit = await find(id);
+    if (hit.other) throw new Error(`"${hit.other.t.title}" runs on ${hit.other.runner}, so this can't change it from here. read_thread, send_message, interrupt_thread and update_thread's snooze and archive reach it; do the rest in a thread on ${hit.other.runner}.`);
+    return hit.id;
   };
 
   const resolveOther = async (id: string | undefined): Promise<string> => {
@@ -229,10 +426,131 @@ export function buildThreadbearTools(
     return hit.id;
   };
 
-  const folder = async (f: string): Promise<string> => {
+  const lexicalFolder = async (f: string): Promise<string> => {
     const base = (await control.get(selfId)).cwd;
     return path.resolve(base, expandHome(f.trim()));
   };
+  // A folder the agent names. From a restricted caller (below), as the disk
+  // has it, every link on the way followed: the card shows where the thread
+  // would really run, and that's where it runs, not wherever a link there
+  // points by the time it starts (Daybreak, 7 Nov 2026). Full access callers
+  // keep the path as they wrote it. One that isn't there is left as
+  // written, and whatever makes the thread says so.
+  const folder = async (f: string): Promise<string> => {
+    const p = await lexicalFolder(f);
+    if (!(await restricted())) return p;
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  // After a card: the folder it showed must still be where the name leads.
+  const sameFolder = async (f: string, shown: string): Promise<void> => {
+    if ((await folder(f)) !== shown) throw new Error(`${f} leads somewhere else now than when the user was asked (${shown}), so nothing changed. Ask again.`);
+  };
+
+  // Raising access (Claude Security scan, 6 Nov 2026, F7 and F14). An agent
+  // in a thread that isn't in full mode can't, without the user's OK on a
+  // card for that one call, make anything run with more access than it
+  // had: raise its own or another thread's mode, start a thread or
+  // schedule above it, message a thread above it (whose agent would do
+  // what it's told), change a schedule whose runs are above it, or add a
+  // schedule check (a shell command the runner runs as the user). Lowering
+  // is free. The card comes from the handler itself and has no "Always
+  // allow", so no tool-wide rule (Claude's allowedTools, Codex's) and no
+  // Auto classifier stands in for it. A thread in full mode can already run
+  // anything as the user, so it isn't asked.
+  //
+  // A thread whose CLI runs in a sandbox (sandbox.ts) counts as restricted
+  // too, even on Full access: inside it the agent can only touch its own
+  // folder, so a thread, message or schedule that would run outside it
+  // (anything not in a sandbox, another runner's thread, a schedule, a
+  // check) is more than it has, and asks (Daybreak, 7 Nov 2026).
+  const restricted = async (): Promise<Authority | undefined> => {
+    const m = (await control.get(selfId)).permissionMode ?? 'ask';
+    const confined = Boolean(await control.confinedOf?.(selfId));
+    return m === 'full' && !confined ? undefined : { mode: m, confined };
+  };
+  // A thread's saved mode, for a change to it. A thread this runner can't
+  // read (gone, or on a runner it can't reach) counts as full.
+  const modeOf = async (id: string): Promise<{ mode: PermissionMode; title: string }> => {
+    try {
+      const t = await control.get(id);
+      return { mode: t.permissionMode ?? 'full', title: t.title };
+    } catch {
+      return { mode: 'full', title: id.slice(0, 8) };
+    }
+  };
+  // The access its agent has now, for anything that reaches it (a message,
+  // a move, a project's brief): more than its mode while a turn that had
+  // more is still running, as a Codex turn keeps the mode it started with.
+  const accessOf = async (id: string): Promise<{ mode: PermissionMode; confined: boolean; title: string }> => {
+    const t = await modeOf(id);
+    try {
+      return { mode: control.accessOf ? await control.accessOf(id) : 'full', confined: Boolean(await control.confinedOf?.(id)), title: t.title };
+    } catch {
+      return { mode: 'full', confined: false, title: t.title };
+    }
+  };
+  const confirm = async (tool: string, reasons: string[], input: Record<string, unknown>, signal?: AbortSignal): Promise<void> => {
+    if (!reasons.length) return;
+    const ask = control.requestAgentApproval?.bind(control);
+    if (!ask) throw new Error(`${reasons.join('; ')}: that needs the user's OK, which this runner can't ask for here. Nothing changed; ask them to do it in the app.`);
+    // All of what it allows, uncut: the card's words are what the call
+    // then does with them, and one too long to show whole is refused
+    // (tools.ts, cardInput; Daybreak, 7 Nov 2026).
+    const card = cardInput(input, 'all');
+    if (card.tooLong) throw new Error(`${reasons.join('; ')}: that needs the user's OK. ${tooLongForCard(card.tooLong)}`);
+    const a = await ask(selfId, { name: `mcp__${SERVER_NAME}__${tool}`, title: reasons.join('; '), input: card.input, ...(signal ? { signal } : {}) });
+    if (a.decision === 'allow' || a.decision === 'allowAlways') return;
+    if (a.decision === 'expired') throw new Error(`No answer from the user${a.message ? ` (${a.message})` : ''}, so nothing changed.`);
+    throw new Error(`The user said no${a.message ? `: ${a.message}` : ''}. Nothing changed; ask them how to proceed.`);
+  };
+  const threadName = (id: string, title: string): string => (id === selfId ? 'this thread' : `"${title}"`);
+  // From a sandboxed thread on Full access, the tools that have the Mac app
+  // open something (a file, a link, a panel whose patch runs commands) act
+  // outside the sandbox, so they ask, as they do at the CLI in Ask mode.
+  const confinedReason = async (what: string): Promise<string[]> => ((await restricted())?.confined ? [`${what}, outside the sandbox`] : []);
+  // A message to a thread with more access than the caller.
+  const sendReason = async (id: string, caller: Authority | undefined, verb = 'Send a message to'): Promise<string[]> => {
+    if (!caller || id === selfId) return [];
+    const t = await accessOf(id);
+    return above(t, caller) ? [`${verb} "${t.title}", which has ${accessName(t, caller)}`] : [];
+  };
+  // What a card for a schedule's check approves, from a thread that asks
+  // first: a check runs by itself from then on, bound to what it runs (the
+  // answer goes to the Scheduler, which binds it as it saves, or refuses if
+  // what it runs or its folder moved on while the card was up: a card
+  // mustn't approve bytes nobody was shown). One whose scripts can't all be
+  // followed is refused before any card, as it couldn't vouch for them. With
+  // no folder here to look in, there's nothing to compare: a schedule that
+  // turns out to be another runner's is held there until it's approved there
+  // (schedules.ts, heldCheck), and one that turns out to be this runner's is
+  // refused. A thread with full access isn't asked, and its check is bound
+  // to as much as can be followed.
+  const checkGuard = (check: string | null | undefined, cwd: string | undefined, caller: Authority | undefined): { checkCard?: CheckCard } => {
+    const command = check?.trim() ? check : undefined;
+    if (!caller || !command) return {};
+    if (!cwd || !fs.existsSync(cwd)) return { checkCard: {} };
+    const seen = checkDigest(command, cwd);
+    if (seen.problem) throw new Error(`A schedule's check runs by itself, so what it runs must be something Threadbear can hash, and it can't follow this: ${seen.problem} Nothing changed. Put it in a shell script or JavaScript it can follow.`);
+    // Its real path: a link in the path retargeted while the card is up
+    // would mean somewhere else by then.
+    return { checkCard: { hash: seen.hash, folder: fs.realpathSync(cwd) } };
+  };
+  // The folder a thread's schedule's check runs in, when it's a thread here.
+  const threadFolder = async (id: string | undefined): Promise<string | undefined> => {
+    if (!id) return undefined;
+    try {
+      return (await control.get(id)).cwd;
+    } catch {
+      return undefined;
+    }
+  };
+  // The card says the whole command (cardInput shows it in full below).
+  const checkReason = (check: string | null | undefined, caller: Authority | undefined): string[] =>
+    caller && check?.trim() ? [`Run a shell command as you before each run${caller.confined ? ', outside the sandbox' : ''}: ${check.trim().split('\n')[0].slice(0, 120)}`] : [];
 
   // Who put it away, and the user's verdict when they gave one from the
   // done card, so a sweep can tell a thread they confirmed from one an
@@ -250,18 +568,41 @@ export function buildThreadbearTools(
     return `${t.id.slice(0, 8)}  ${t.title}  [${flags}]  ${t.cwd}  ${t.accountId}  ${relativeTime(t.lastActivityAt, now())}`;
   };
 
+  const remoteWhere = (t: RemoteThread): string =>
+    t.archivedAt ? 'archived' : t.snoozedUntil && Date.parse(t.snoozedUntil) > now() ? 'snoozed' : 'inbox';
+  const remoteLine = (t: RemoteThread, runner: string): string => {
+    const where = remoteWhere(t) === 'snoozed' ? `snoozed until ${t.snoozedUntil}` : remoteWhere(t);
+    const flags = [t.status, where, t.needsYou ? 'needs the user' : '', `on ${runner}`].filter(Boolean).join(', ');
+    return `${t.threadId.slice(0, 8)}  ${t.title}  [${flags}]  ${t.cwd}  ${t.accountId}  ${relativeTime(t.lastActivityAt, now())}`;
+  };
+  const describeRemote = (t: RemoteThread, runner: string): string =>
+    [
+      `id: ${t.threadId}`,
+      `title: ${t.title}`,
+      `runner: ${runner} (read through Convex: messages and one line per tool call; tool output stays on that runner)`,
+      `status: ${t.status}${t.needsYou ? ' (needs the user)' : ''}`,
+      `folder: ${t.cwd} (on ${runner})`,
+      `account: ${t.accountId} (${providerName(t.provider)})`,
+      `model: ${t.model ?? 'default'}`,
+      t.snoozedUntil ? `snoozed until: ${t.snoozedUntil}` : '',
+      t.archivedAt ? `archived: ${t.archivedAt}` : '',
+      `last activity: ${relativeTime(t.lastActivityAt, now())}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
   const describe = (t: ThreadSummary): string =>
     [
       `id: ${t.id}`,
       `title: ${t.title}`,
       `status: ${t.status}${t.needsYou ? ' (needs the user)' : ''}`,
       `folder: ${t.cwd}`,
-      `account: ${t.accountId} (${providerName(t)})`,
+      `account: ${t.accountId} (${providerName(t.provider)})`,
       `pool: ${t.poolId ?? 'none (pinned to its account)'}`,
       t.waitingForRoom ? `waiting for room until: ${t.waitingForRoom.until}` : '',
       `model: ${t.model ?? 'default'}${t.modelInUse ? ` (running as ${t.modelInUse})` : ''}`,
       `effort: ${t.effort ?? 'default'}${t.effortInUse ? ` (${t.effortInUse} last turn)` : ''}`,
-      `permissions: ${t.permissionMode === 'full' ? 'full access' : t.permissionMode === 'auto' ? 'auto (a classifier checks each action)' : 'ask before edits'}`,
+      `permissions: ${t.permissionMode === 'full' ? 'full access' : t.permissionMode === 'auto' ? 'auto (a classifier checks each action)' : t.permissionMode === 'plan' ? 'plan first (changes nothing until the user approves its plan)' : 'ask before edits'}`,
       t.snoozedUntil ? `snoozed until: ${snoozeEnd(t)}` : '',
       t.archivedAt ? `archived: ${t.archivedAt}${archivedHow(t)}` : '',
       `last activity: ${relativeTime(t.lastActivityAt, now())}`,
@@ -272,7 +613,9 @@ export function buildThreadbearTools(
 
   // Messages an agent sends say where they came from, so whoever reads the
   // other thread (Mike or its agent) knows it wasn't Mike typing.
-  const from = async (): Promise<string> => `${AGENT_MESSAGE_PREFIX}"${(await control.get(selfId)).title}" (${selfId.slice(0, 8)})]\n\n`;
+  // One line whatever the title (an agent can rename its thread), and read
+  // once, before any card, which shows it: what goes is what was allowed.
+  const from = async (): Promise<string> => `${AGENT_MESSAGE_PREFIX}"${(await control.get(selfId)).title.replace(/\s+/g, ' ').trim()}" (${selfId.slice(0, 8)})]\n\n`;
 
 
   const titleOf = async (id: string): Promise<string> => {
@@ -289,7 +632,7 @@ export function buildThreadbearTools(
     const on = [sc.accountId, sc.poolId && `${sc.poolId} pool`, sc.model, sc.effort, sc.permissionMode && sc.permissionMode !== 'full' ? sc.permissionMode : undefined].filter(Boolean).join(', ');
     const target = sc.threadId ? (sc.threadId === selfId ? 'this thread' : `thread ${sc.threadId.slice(0, 8)} ${await titleOf(sc.threadId)}`) : `a new thread in ${sc.cwd ?? 'its default folder'}${on ? ` (${on})` : ''}`;
     const last = sc.lastRun && sc.lastRun.outcome !== 'sent' ? `; last run ${sc.lastRun.outcome}: ${sc.lastRun.note ?? ''}` : '';
-    const checked = sc.check ? `; check: ${sc.check.length > 80 ? sc.check.slice(0, 80) + '…' : sc.check}` : '';
+    const checked = sc.check ? `; check: ${sc.check.length > 80 ? sc.check.slice(0, 80) + '…' : sc.check}${sc.checkTimeoutSecs ? ` (up to ${sc.checkTimeoutSecs} s)` : ''}` : '';
     const where = sc.runnerName ? ` on ${sc.runnerName}` : '';
     return `${sc.id.slice(0, 8)}  ${sc.title}  [${sc.whenText}; ${state}${last}${checked}]  to ${target}${where}`;
   };
@@ -302,30 +645,88 @@ export function buildThreadbearTools(
   const reviewTools = [
     tool(
       'show_options',
-      'Shows the user design options (mockups, wireframes, screenshots of variants) in a review window to choose between, instead of pinning them, listing them or reading every image into the transcript. Give an option\u2019s other screens or states as its shots, never as options of their own. The window steps through every shot in order, then shows the options side by side; the user can pick any number or none, and reply. Returns a review ID promptly; finish your turn and the answer arrives later as a message. A reference option (today\u2019s version, say) can\u2019t be picked.',
+      'Shows the user design options (mockups, wireframes, screenshots, videos or HTML pages of variants) in a review window to choose between, instead of pinning them, listing them or reading every image into the transcript. Give an option\u2019s other screens or states as its shots, never as options of their own. The window steps through every shot in order, then shows the options side by side; the user can pick any number or none, and reply. Returns a review ID promptly; finish your turn and the answer arrives later as a message. A reference option (today\u2019s version, say) can\u2019t be picked.',
       {
         title: z.string().min(1).max(200).describe('What the user is reviewing.'),
-        note: z.string().max(4000).optional().describe('A short explanation or question for the whole review.'),
+        note: z.string().max(4000).optional().describe('A short lead, markdown: **bold** what matters.'),
+        recommended: z.string().max(200).optional().describe('Id of the option you would pick (why goes in its note).'),
         options: z.array(z.object({
           id: z.string().min(1).max(200).describe('Stable option ID, such as A or B.'),
           title: z.string().min(1).max(200),
-          path: z.string().min(1).optional().describe('Image path, absolute or relative to this thread\u2019s folder. Or give shots.'),
+          path: z.string().min(1).optional().describe('Image, video (MP4, MOV) or HTML page path, absolute or relative to this thread\u2019s folder; videos play, pages show with scripts off. Or give shots.'),
           shots: z.array(z.object({
             path: z.string().min(1),
             title: z.string().max(200).optional().describe('What it shows: "Mid-drag". The same across options.'),
-          })).max(8).optional().describe('More images of this option, after path.'),
+          })).max(8).optional().describe('More images, videos or pages of this option, after path.'),
           url: z.string().max(2000).optional().describe('Where it runs live, http(s).'),
           note: z.string().max(4000).optional(),
           reference: z.boolean().optional().describe('Context to compare against, not to pick.'),
         })).min(1).max(12),
       },
-      handle(async (input) => {
+      handle(async (input, extra) => {
         if (!control.createReview) throw new Error('This runner does not support image reviews yet.');
+        await confirm('show_options', await confinedReason(`Open "${input.title}" for the user to review`), input as Record<string, unknown>, extra?.signal);
         const { review } = await control.createReview(selfId, input);
         return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.`;
       }),
     ),
   ];
+
+  // docs/protocol.md, "Reply buttons".
+  const buttonTools = control.createButton
+    ? [
+        tool(
+          'add_button',
+          "Makes a button the user can press while reading your reply: it starts a new thread with your brief (start) or messages another thread (send), once, only when pressed. Put the [title](button:<id>) it returns on the line it belongs to. Only for a clear next job they'd otherwise type out.",
+          {
+            title: z.string().min(1).max(60).describe('What the button says, a few words starting with a verb: "Fill in the form".'),
+            start: z.object({
+              text: z.string().min(1).max(20000).describe('The brief: complete, since the new thread knows nothing else.'),
+              title: z.string().optional().describe("The new thread's title. Default: the button's."),
+              folder: z.string().optional().describe("Default: this thread's, which relative paths start from."),
+              account: z.string().optional().describe('Account id or email. Default: a pool picks.'),
+              pool: z.string().optional(),
+              model: z.string().optional(),
+              effort: effortEnum.optional(),
+              permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe("Default: this thread's."),
+              why: z.string().optional().describe('About 6 words on why it exists, for the sidebar.'),
+            }).optional(),
+            send: z.object({
+              threadId: z.string().min(1).describe('Thread id or a unique prefix, on this machine.'),
+              text: z.string().min(1).max(20000),
+            }).optional(),
+          },
+          handle(async ({ title, start, send }, extra) => {
+            if (!control.createButton) throw new Error("This runner can't make buttons.");
+            // What it starts or messages at Mike's press runs outside a
+            // sandboxed caller's sandbox, so it's asked about here, whole.
+            await confirm('add_button', await confinedReason(`Make the button "${title}"`), { title, ...(start ? { start } : {}), ...(send ? { send } : {}) }, extra?.signal);
+            const input: Parameters<Runner['createButton']>[1] = { title };
+            if (start) {
+              input.start = {
+                text: start.text,
+                ...(start.title ? { title: start.title } : {}),
+                cwd: await folder(start.folder ?? '.'),
+                ...(start.account ? { accountId: await account(start.account) } : {}),
+                ...(start.pool && !start.account ? { poolId: pool(start.pool) } : {}),
+                ...(start.model ? { model: start.model } : {}),
+                ...(start.effort ? { effort: start.effort } : {}),
+                ...(start.permissionMode ? { permissionMode: start.permissionMode } : {}),
+                ...(start.why ? { why: start.why } : {}),
+              };
+            }
+            if (send) {
+              const hit = await find(send.threadId);
+              if (hit.other) throw new Error(`"${hit.other.t.title}" runs on ${hit.other.runner}; a button here can only message this machine's threads. Use send_message.`);
+              input.send = { threadId: hit.id, text: send.text };
+            }
+            const { button } = await control.createButton(selfId, input);
+            const what = button.start ? `starts a thread in ${button.start.cwd}` : `messages "${button.send!.threadTitle}"`;
+            return `Made button:${button.id}, which ${what} when pressed. Put [${button.title}](button:${button.id}) in your reply where it belongs; a button the reply doesn't link isn't shown.`;
+          }),
+        ),
+      ]
+    : [];
 
   // One tool for filing, replacing, removing and listing, as Mike wants the
   // agents' tool list kept short (29 Oct). Titles are the ids, so a thread
@@ -337,7 +738,7 @@ export function buildThreadbearTools(
           'pocket',
           "Keeps a short card in the Pocket on the user's iPhone, a deck that opens instantly and works with no signal, for when they're out. File one when they say they're heading somewhere or will need a fact away from their Mac: the address to write on a parcel and what to bring, booking codes for a trip. Write what they'd read at a counter, not an explanation. The same title replaces a card; when it's done with, remove it. With no title, lists the cards.",
           {
-            title: z.string().trim().min(1).max(60).optional().describe('Short name for the card, like "Post to Corby".'),
+            title: z.string().trim().min(1).max(60).optional().describe('Short name for the card, like "Parcel for Mum".'),
             text: z.string().trim().min(1).max(2000).optional().describe('What goes on the card, plain text, with line breaks where it should break.'),
             place: z.string().trim().min(1).max(100).optional().describe('Where it applies, as you would search a map: "post office", "Bunnings". The phone marks the card "here" and brings it to the front there.'),
             icon: z.enum(POCKET_ICONS).optional().describe("The picture and colour on the card, so they can spot it in the deck. Choose the closest; leave it out if none fits. Filing a card again without one keeps its icon."),
@@ -407,13 +808,16 @@ export function buildThreadbearTools(
         note: z.string().max(500).optional().describe('One line on why the user should look at it.'),
         show: z.boolean().optional().describe('Open it in the side pane now.'),
       },
-      handle(async (input) => {
+      handle(async (input, extra) => {
         if (!control.pin) throw new Error("This runner doesn't keep highlights yet.");
-        const { id, scriptsOff } = await control.pin(selfId, input);
-        const pinned = `Pinned (${id})${input.show ? ', and shown in the side pane' : ''}.`;
+        await confirm('pin', await confinedReason(`Pin ${input.path ?? input.url ?? 'something'} for the user to open`), input, extra?.signal);
+        const { id, scriptsOff, shown } = await control.pin(selfId, input);
+        // Older runners (a handover) don't say whether it showed.
+        const where = !input.show ? '' : shown === false ? ". It opens in the side pane when the user next looks at this thread in the Mac app; they aren't right now (it waits until then, or until their next message)" : ', and open in the side pane in front of the user now';
+        const pinned = `Pinned (${id})${where}.`;
         // Older runners (a handover) don't say; then nothing's added.
         return scriptsOff
-          ? `${pinned} The side pane shows local pages with their scripts off, so anything this page draws with JavaScript will be blank there. If it needs them, copy the page and only the files it uses into a new empty folder, serve that on 127.0.0.1 and pin the URL. Never serve the folder it's in: its scripts could then read anything there, like a .env.`
+          ? `${pinned} This page has scripts. The side pane opens it with them off, and the user has to choose Run them there before anything it draws with JavaScript shows (and again whenever the file changes), so mention that.`
           : pinned;
       }),
     ),
@@ -438,9 +842,11 @@ export function buildThreadbearTools(
           .enum(PANEL_PLACES as [PanelPlace, ...PanelPlace[]])
           .optional()
           .describe('Where a closed panel opens: tab (beside the thread, closing when the user moves on), left, right, top or bottom (along that side of the window), or window (its own). Default: its usual place.'),
+        reload: z.boolean().optional().describe("Load a web panel's page afresh, after you've changed it."),
       },
-      handle(async (input) => {
+      handle(async (input, extra) => {
         if (!control.showPanel) throw new Error("This runner can't show panels yet.");
+        await confirm('show_panel', await confinedReason(`Open the panel ${input.panel}`), input, extra?.signal);
         const { request, shown } = await control.showPanel(selfId, input);
         return shown
           ? `${request.title} is open in front of the user now.`
@@ -473,25 +879,44 @@ export function buildThreadbearTools(
           .describe("With new_thread: the runner (machine) it runs on, by name, e.g. studio-mac. Default: this thread's runner. Only when the user asks for another machine; the folder and account are then that machine's (a path there, or left out for its default)."),
         ...checkArg(false),
       },
-      handle(async ({ text, when, cron, timezone, title, threadId, id: alias, new_thread, folder: f, account: acc, pool: pl, model, effort, permissionMode, runner, ...rest }) => {
-        const check = (rest as { check?: string }).check;
+      handle(async ({ text, when, cron, timezone, title, threadId, id: alias, new_thread, folder: f, account: acc, pool: pl, model, effort, permissionMode, runner, ...rest }, extra) => {
+        const { check, checkTimeoutSecs } = rest as { check?: string; checkTimeoutSecs?: number };
         if ((when === undefined) === (cron === undefined)) throw new Error('Give exactly one of when (once) and cron (repeating).');
         if (runner && !new_thread) throw new Error("runner is for new_thread schedules; one that sends to a thread runs on that thread's runner.");
+        if (!new_thread && (f || acc || pl || model || effort || permissionMode)) throw new Error('folder, account, pool, model, effort and permissionMode are for new_thread schedules; a thread keeps its own.');
+        // From a thread not in full mode, new threads get its mode unless
+        // the call says otherwise, and anything above it asks (raising access).
+        const caller = await restricted();
+        const mode = new_thread ? (permissionMode ?? caller?.mode) : undefined;
+        const toThread = !new_thread ? await resolve(threadId ?? alias) : undefined;
+        // Where its threads would run, as the card says it. A schedule's runs
+        // are started by the runner, not in this thread's sandbox, so from a
+        // sandboxed thread they're always outside it.
+        const where = new_thread && !runner ? await folder(f ?? '.') : f;
+        const reasons = [
+          ...(caller && mode && above({ mode, confined: false }, caller) ? [`Schedule new threads with ${accessName({ mode, confined: false }, caller)}${where ? ` in ${where}` : ''}${runner ? ` on ${runner}` : ''}`] : []),
+          ...(toThread ? await sendReason(toThread, caller, 'Schedule a message to') : []),
+          ...checkReason(check, caller),
+        ];
+        const card = checkGuard(check, toThread ? await threadFolder(toThread) : runner ? (f ? path.resolve(expandHome(f)) : undefined) : where, caller);
+        // Its title goes into the message each run, so it's on the card too.
+        await confirm('schedule_message', reasons, { text, ...(title ? { title } : {}), ...(when ? { when } : { cron }), ...(toThread ? { threadId: toThread } : { new_thread, folder: where, permissionMode: mode ?? 'full', ...(runner ? { runner } : {}), ...(acc ? { account: acc } : {}), ...(pl ? { pool: pl } : {}) }), ...(check ? { check } : {}) }, extra?.signal);
+        if (reasons.length && new_thread && !runner) await sameFolder(f ?? '.', where!);
         // On another runner the folder and account are that machine's, so
         // they go as given and are checked there when it runs.
-        const target = !new_thread
-          ? { threadId: await resolve(threadId ?? alias) }
+        const target = toThread
+          ? { threadId: toThread }
           : runner
-            ? { cwd: f, accountId: acc, poolId: pl, model, effort, permissionMode, runnerId: runner }
-            : { cwd: await folder(f ?? '.'), accountId: await account(acc), poolId: pl === undefined ? undefined : pool(pl), model, effort, permissionMode };
-        if (!new_thread && (f || acc || pl || model || effort || permissionMode)) throw new Error('folder, account, pool, model, effort and permissionMode are for new_thread schedules; a thread keeps its own.');
+            ? { cwd: f, accountId: acc, poolId: pl, model, effort, permissionMode: mode, runnerId: runner }
+            : { cwd: where, accountId: await account(acc), poolId: pl === undefined ? undefined : pool(pl), model, effort, permissionMode: mode };
         const sc = await mustSchedules().create({
           text,
           title,
           ...(when !== undefined ? { at: parseWhen(when, now()) } : { cron }),
           timezone,
           ...target,
-          ...(check?.trim() ? { check } : {}),
+          ...(check?.trim() ? { check, ...card } : {}),
+          ...(checkTimeoutSecs !== undefined ? { checkTimeoutSecs } : {}),
           createdBy: selfId,
         });
         return `Scheduled ${sc.id.slice(0, 8)}: ${await scheduleLine(sc)}`;
@@ -526,10 +951,54 @@ export function buildThreadbearTools(
         permissionMode: z.enum(['full', 'ask', 'auto']).optional(),
         ...checkArg(true),
       },
-      handle(async ({ scheduleId, text, title, when, cron, timezone, paused, folder: f, account: acc, pool: pl, model, effort, permissionMode, ...rest }) => {
-        const check = (rest as { check?: string | null }).check;
+      handle(async ({ scheduleId, text, title, when, cron, timezone, paused, folder: f, account: acc, pool: pl, model, effort, permissionMode, ...rest }, extra) => {
+        const { check, checkTimeoutSecs } = rest as { check?: string | null; checkTimeoutSecs?: number | null };
         const s = mustSchedules();
         const current = await s.find(scheduleId);
+        // Raising access (above): from a thread not in full mode, raising a
+        // schedule's mode, changing one whose runs have more access than
+        // this thread or that has a check, or adding a check, asks.
+        // Renaming and pausing never do.
+        const caller = await restricted();
+        const newFolder = f === undefined ? undefined : await folder(f);
+        // The check a new folder takes along (Scheduler.update approves
+        // nothing for a folder alone).
+        const carried = check === undefined && newFolder !== undefined && current.check && !current.threadId ? current.check : undefined;
+        let card: { checkCard?: CheckCard } = {};
+        if (caller) {
+          // What its runs reach: the thread it sends to, or new threads the
+          // runner starts (outside any sandbox this caller is in).
+          const modes = scheduleModes(current);
+          const was: Authority = current.threadId ? await accessOf(current.threadId) : { mode: modes.ceiling, confined: false };
+          const raised = !current.threadId && permissionMode !== undefined && raises(permissionMode, modes.floor);
+          const will: Authority = raised ? { mode: permissionMode!, confined: false } : was;
+          // What it sends (its title goes into the message too), where, or
+          // that it runs again; not its login, model or zone, and not pausing it.
+          // From a sandboxed caller its login too: a login's config folder
+          // is mounted into the sandbox, so moving a schedule's runs onto one
+          // the sandbox can write to is reaching outside it (Codex review).
+          const changes = [text, title, when, cron, f, ...(caller.confined ? [acc, pl, model, effort] : [])].some((x) => x !== undefined) || (paused === false && current.paused);
+          const reasons = [
+            ...(raised ? [`Switch the schedule "${current.title}" to ${MODE_NAMES[permissionMode!]}`] : changes && above(will, caller) ? [`Change the schedule "${current.title}", whose runs have ${accessName(will, caller)}${newFolder ? `, to run in ${newFolder}` : ''}`] : []),
+            ...(changes && current.check && check === undefined ? [`Change the schedule "${current.title}", which runs a shell command as you first`] : []),
+            // Longer to run is more that command can do (Codex review, 6 Nov).
+            ...(checkTimeoutSecs !== undefined && current.check && check === undefined && !changes ? [`Change how long the schedule "${current.title}"'s shell command may run`] : []),
+            ...checkReason(check, caller),
+            // A new folder takes the check along (below), approved there as
+            // the card shows it: so the card says what it runs, and where.
+            ...(check === undefined && carried ? checkReason(carried, caller).map((r) => `${r}, in ${newFolder}`) : []),
+          ];
+          // Setting the mode it already has is left out, so a write that
+          // lands after someone else lowers it can't raise it back.
+          // Only a mode it has itself: one it inherits is set, so the runs keep
+          // it if the default changes.
+          if (permissionMode !== undefined && !current.threadId && permissionMode === current.permissionMode) permissionMode = undefined;
+          // Moving it re-approves its check there too (passed along below).
+          const checkNow = typeof check === 'string' ? check : newFolder !== undefined ? current.check : undefined;
+          card = checkGuard(checkNow, current.threadId ? await threadFolder(current.threadId) : (newFolder ?? (current.cwd ? path.resolve(expandHome(current.cwd)) : undefined)), caller);
+          await confirm('update_schedule', reasons, { scheduleId: current.id, ...Object.fromEntries(Object.entries({ text, title, when, cron, timezone, paused, folder: newFolder, account: acc, pool: pl, model, effort, permissionMode, check: check ?? carried, checkTimeoutSecs }).filter(([, v]) => v !== undefined)) }, extra?.signal);
+          if (reasons.length && f !== undefined) await sameFolder(f, newFolder!);
+        }
         // A schedule on another runner checks its account and pool there, so
         // a login or pool this Mac doesn't have goes as given. (In the backend every
         // schedule has a runnerId; the Scheduler still checks this
@@ -551,13 +1020,22 @@ export function buildThreadbearTools(
           cron,
           timezone,
           paused,
-          cwd: f === undefined ? undefined : await folder(f),
+          cwd: newFolder,
           accountId,
           poolId,
           model,
           effort,
           permissionMode,
-          ...(check !== undefined ? { check } : {}),
+          // Moving it to another folder takes its check along, approved
+          // there as this call's card showed it (from a thread that asks
+          // first) or as it is (Full): the Scheduler approves nothing for a
+          // folder alone, so an app's save can't (security review, 11 Nov
+          // 2026, finding 89).
+          // It must still be the schedule's as this saves (ifCheck): one
+          // changed or taken off while the card was up isn't put back.
+          ...(check !== undefined ? { check } : carried ? { check: carried, ifCheck: carried } : {}),
+          ...card,
+          ...(checkTimeoutSecs !== undefined ? { checkTimeoutSecs } : {}),
         });
         return await scheduleLine(sc);
       }),
@@ -584,11 +1062,65 @@ export function buildThreadbearTools(
     if (!p) throw new Error(`No project ${q}. list_projects shows them.`);
     return p;
   };
+  // What a thread put in a project is told of it (projects.ts brief) and
+  // reads of it (read_project), for join_project's card.
+  const briefShown = (p: Project): Record<string, unknown> => ({
+    title: p.title,
+    // Where each really leads (its patches come from there), so a link
+    // retargeted while the card waits changes what's compared.
+    ...(p.folders.length ? { folders: p.folders.map(realOr) } : {}),
+    ...(p.goals ? { goals: p.goals } : {}),
+    ...(p.state ? { state: p.state } : {}),
+    ...(p.notes ? { notes: p.notes } : {}),
+    ...(p.notion ? { notion: p.notion } : {}),
+    // read_project lists them, titles and all (Codex review).
+    ...(p.links?.length ? { links: p.links } : {}),
+    // Every field of each, as read_project prints them (Codex review).
+    ...(p.tasks?.items.length ? { tasks: p.tasks.items } : {}),
+  });
+  // The brief a thread in `p` is told, with what it gets from a parent
+  // (its title and goals) and its parts' names (docs/protocol.md, Projects,
+  // "Parts"), for an approval to show and hold fixed (Codex review: the
+  // parent's goals came along unseen).
+  const fullBriefShown = async (p: Project): Promise<Record<string, unknown>> => {
+    const every = await mustProjects().list({ archived: true });
+    const parent = p.parentId ? every.find((x) => x.id === p.parentId) : undefined;
+    const parts = every.filter((x) => x.parentId === p.id && !x.archived).map((x) => x.title);
+    return {
+      ...briefShown(p),
+      ...(parent ? { partOf: { title: parent.title, ...(parent.goals ? { goals: parent.goals } : {}) } } : {}),
+      ...(parts.length ? { parts } : {}),
+    };
+  };
+  // The thread most above `caller` among those told about any of these
+  // projects (in its own list, or saying it's in it, so a thread still on a
+  // draining runner counts), or undefined when none is.
+  const topTold = async (projectIds: string[], caller: Authority): Promise<{ mode: PermissionMode; confined: boolean; title: string } | undefined> => {
+    const pc = mustProjects();
+    const listed = (await Promise.all(projectIds.map(async (id) => (await pc.get(id)).threadIds))).flat();
+    const threadIds = [...new Set([...listed, ...(await all()).filter((t) => t.projects?.some((m) => projectIds.includes(m.id))).map((t) => t.id)])];
+    let top: { mode: PermissionMode; confined: boolean; title: string } | undefined;
+    for (const id of threadIds) {
+      if (id === selfId) continue;
+      const t = await accessOf(id);
+      if (above(t, caller) && (!top || raises(t.mode, top.mode))) top = t;
+    }
+    return top;
+  };
+  const realOr = (f: string): string => {
+    try {
+      return fs.realpathSync.native(f);
+    } catch {
+      return f;
+    }
+  };
   const home = process.env.HOME ?? '';
   const tilde = (p: string) => (home && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
-  const projectFolder = (f: string): Promise<string> => folder(f);
+  // As stored, for taking one off; one added goes through folder().
+  const projectFolder = (f: string): Promise<string> => lexicalFolder(f);
 
   const linksArg = z.array(z.object({ title: z.string().optional(), url: z.string() }));
+  const PARENT_HELP = 'Makes it a part of that project (id, prefix or title).';
   const LINKS_HELP =
     'The few places the user goes for this project, at most 8: its live site, admin page, dashboard, store listing, repo. Short titles ("Live site", "Admin"). Not one-off pages, PRs or docs.';
 
@@ -601,14 +1133,19 @@ export function buildThreadbearTools(
         const mine = new Set(((await control.get(selfId)).projects ?? []).map((m) => m.id));
         const list = await mustProjects().list({ archived });
         if (!list.length) return 'No projects yet. create_project makes one.';
+        const line = (p: (typeof list)[number]) => {
+          const bits = [`${p.id} "${p.title}"${mine.has(p.id) ? ' (this thread is in it)' : ''}${p.archived ? ' (archived)' : ''}`, `${p.threadCount} thread${p.threadCount === 1 ? '' : 's'}`];
+          if (p.folders.length) bits.push(`folders ${p.folders.map(tilde).join(', ')}`);
+          const state = p.state.split('\n')[0];
+          if (state) bits.push(`state: ${clip(state, 160)}`);
+          return bits.join(' · ');
+        };
+        // Parts under their parent, indented (one listed without its parent,
+        // archived say, stands on its own).
+        const ids = new Set(list.map((p) => p.id));
         return list
-          .map((p) => {
-            const bits = [`${p.id} "${p.title}"${mine.has(p.id) ? ' (this thread is in it)' : ''}${p.archived ? ' (archived)' : ''}`, `${p.threadCount} thread${p.threadCount === 1 ? '' : 's'}`];
-            if (p.folders.length) bits.push(`folders ${p.folders.map(tilde).join(', ')}`);
-            const state = p.state.split('\n')[0];
-            if (state) bits.push(`state: ${clip(state, 160)}`);
-            return bits.join(' · ');
-          })
+          .filter((p) => !p.parentId || !ids.has(p.parentId))
+          .flatMap((p) => [line(p), ...list.filter((x) => x.parentId === p.id).map((x) => `  part: ${line(x)}`)])
           .join('\n');
       }),
     ),
@@ -623,8 +1160,13 @@ export function buildThreadbearTools(
           const t = await Promise.resolve(control.get(id)).catch(() => undefined);
           threads.push(`- ${id.slice(0, 8)} "${t?.title ?? '?'}"${id === selfId ? ' (this thread)' : ''}`);
         }
+        const everyProject = await mustProjects().list({ archived: true });
+        const parent = p.parentId ? everyProject.find((x) => x.id === p.parentId) : undefined;
+        const parts = everyProject.filter((x) => x.parentId === p.id);
         return [
           `${p.title} (${p.id})${p.archived ? ', archived' : ''}`,
+          ...(parent ? [`Part of: ${parent.title} (${parent.id})`] : []),
+          ...(parts.length ? [`Parts: ${parts.map((x) => `${x.title} (${x.id})`).join(', ')}`] : []),
           `Folders: ${p.folders.map(tilde).join(', ') || 'none'}`,
           `Goals: ${p.goals || '(none yet)'}`,
           `State: ${p.state || '(none yet)'}`,
@@ -651,11 +1193,23 @@ export function buildThreadbearTools(
         notes: z.string().optional().describe('Markdown: decisions, gotchas, commands, links.'),
         links: linksArg.optional().describe(LINKS_HELP),
         join: z.boolean().optional().describe('Put this thread in it. Default true.'),
+        parent: z.string().optional().describe(PARENT_HELP),
       },
-      handle(async ({ title, folders, goals, state, notes, links, join }) => {
+      handle(async ({ title, folders, goals, state, notes, links, join, parent }, extra) => {
+        // A part's name goes into its parent's brief (Projects, "Parts"), so
+        // making one asks first when that parent's threads have more access
+        // than this one, as changing the parent's title would (Codex review).
+        const caller = parent?.trim() ? await restricted() : undefined;
+        if (caller) {
+          const into = await project(parent!);
+          const top = await topTold([into.id], caller);
+          if (top) {
+            await confirm('create_project', [`Name a new part "${title}" in the brief of the project "${into.title}", which "${top.title}" (${accessName(top, caller)}) is told`], { title, parent: `${into.title} (${into.id})` }, extra?.signal);
+          }
+        }
         const p = await mustProjects().create({
           title,
-          folders: await Promise.all((folders ?? []).map(projectFolder)),
+          folders: await Promise.all((folders ?? []).map(folder)),
           goals,
           state,
           notes,
@@ -663,8 +1217,10 @@ export function buildThreadbearTools(
           by: 'agent',
           byThread: selfId,
           threadIds: join === false ? [] : [selfId],
+          ...(parent?.trim() ? { parent } : {}),
         });
-        return `Made the project "${p.title}" (${p.id})${join === false ? '' : ' and put this thread in it'}.`;
+        const above = p.parentId ? (await mustProjects().get(p.parentId)).project.title : undefined;
+        return `Made the project "${p.title}" (${p.id})${above ? `, a part of "${above}"` : ''}${join === false ? '' : ' and put this thread in it'}.`;
       }),
     ),
     tool(
@@ -693,17 +1249,49 @@ export function buildThreadbearTools(
           .describe(
             "A Notion page (or database) with the project's task board on it: a database with a Status column (To do, Doing, Waiting, Done), Who, Due and Thread (the thread id working on it). The project page shows the board, read every few minutes. Empty takes it off.",
           ),
+        parent: z.string().optional().describe(PARENT_HELP + ' Empty undoes it.'),
       },
-      handle(async ({ project: q, title, mikeAsked, goals, state, notes, appendNote, links, addLinks, removeLinks, addFolders, removeFolders, icon, notion }) => {
+      handle(async ({ project: q, title, mikeAsked, goals, state, notes, appendNote, links, addLinks, removeLinks, addFolders, removeFolders, icon, notion, parent }, extra) => {
         const pc = mustProjects();
         const p = await project(q);
+        // Raising access (above): the brief its threads are told (title,
+        // goals, state, notes, folders) is a message to each of them. Its
+        // threads are the project's own list and every thread that says it's
+        // in it, so a thread still on a draining runner counts too.
+        // The Notion board too: its cards are listed to those threads, and
+        // the brief tells them to keep it moving.
+        const caller = await restricted();
+        const added = addFolders?.length ? await Promise.all(addFolders.map(folder)) : undefined;
+        // Parts (docs/protocol.md, Projects, "Parts") widen who's told: a
+        // parent's title and goals go to its parts' threads, a part's name
+        // to its parent's, and a new parent's goals to this one's threads.
+        // So every one of those counts (Codex review), and the card shows
+        // the goals a new parent brings.
+        const newParent = parent?.trim() ? (await pc.get((await project(parent)).id)).project : undefined;
+        if (caller && ([title, goals, state, notes, appendNote, notion, links, parent].some((x) => x !== undefined) || addFolders?.length || addLinks?.length)) {
+          const parts = (await pc.list({ archived: true })).filter((x) => x.parentId === p.id).map((x) => x.id);
+          const told = [p.id, ...parts, ...(newParent ? [newParent.id] : []), ...(p.parentId ? [p.parentId] : [])];
+          const top = await topTold(told, caller);
+          if (top) {
+            const parentShown = newParent ? { title: newParent.title, id: newParent.id, ...(newParent.goals ? { goals: newParent.goals } : {}) } : parent;
+            const fields = Object.fromEntries(Object.entries({ title, goals, state, notes, appendNote, addFolders: added, notion, links, addLinks, parent: parentShown }).filter(([, v]) => v !== undefined));
+            await confirm('update_project', [`Change the brief of the project "${p.title}", which "${top.title}" (${accessName(top, caller)}) is told`], { project: p.id, ...fields }, extra?.signal);
+            if (addFolders?.length) for (const [i, f] of addFolders.entries()) await sameFolder(f, added![i]!);
+            // The title and goals shown are what it gets: a parent changed
+            // while the card waited is refused.
+            const nowParent = newParent ? (await pc.get(newParent.id)).project : undefined;
+            if (newParent && (nowParent!.goals !== newParent.goals || nowParent!.title !== newParent.title)) {
+              throw new Error(`"${newParent.title}" changed while the user was being asked, so "${p.title}" wasn't made a part of it. Ask again.`);
+            }
+          }
+        }
         let folders: string[] | undefined;
         if (addFolders?.length || removeFolders?.length) {
           const drop = new Set(await Promise.all((removeFolders ?? []).map(projectFolder)));
-          const add = await Promise.all((addFolders ?? []).map(projectFolder));
+          const add = added ?? [];
           folders = [...p.folders.filter((f) => !drop.has(f)), ...add.filter((f) => !p.folders.includes(f))];
         }
-        let out = await pc.update(p.id, { title, goals, state, notes, links, folders, notion, by: mikeAsked ? 'mike' : 'agent' });
+        let out = await pc.update(p.id, { title, goals, state, notes, links, folders, notion, ...(parent !== undefined ? { parent: newParent?.id ?? '' } : {}), by: mikeAsked ? 'mike' : 'agent' });
         if (appendNote?.trim()) out = await pc.appendNote(p.id, appendNote);
         if (addLinks?.length || removeLinks?.length) {
           if (!pc.addLinks || !pc.removeLinks) throw new Error("This runner can't change project links yet.");
@@ -723,9 +1311,27 @@ export function buildThreadbearTools(
       'join_project',
       "Puts a thread (this one by default) in a project, so it gets the project's brief and the patches from its folders. Pinned: the librarian won't take it out.",
       { project: z.string().describe('Project id, id prefix or title.'), ...thisOrOther },
-      handle(async ({ project: q, threadId, id: alias }) => {
+      handle(async ({ project: q, threadId, id: alias }, extra) => {
         const id = await resolve(threadId ?? alias);
         const p = await project(q);
+        // Its brief goes to the thread (raising access, above), so the card
+        // shows the brief, all of it: what the thread will be told and what
+        // read_project gives it (Daybreak, 7 Nov 2026: the card named only
+        // the project). And it's that brief it gets: one changed while the
+        // card was up (an update_project before this thread is in it asks
+        // nothing) is refused.
+        const reasons = await sendReason(id, await restricted(), `Put the project "${p.title}" and its brief into`);
+        const current = (await mustProjects().get(p.id)).project;
+        // A folder that's a link keeps leading wherever it's pointed after
+        // the card (the project holds the name, and its patches load from
+        // there), so a card can't speak for it. The user can join it themselves.
+        const linked = reasons.length ? current.folders.find((f) => realOr(f) !== f) : undefined;
+        if (linked) throw new Error(`${linked} in the project "${p.title}" is a link (to ${realOr(linked)}), so "${p.title}" can't be put into a thread with more access from here. Ask the user to do it.`);
+        const shown = await fullBriefShown(current);
+        await confirm('join_project', reasons, { project: p.id, threadId: id, ...shown }, extra?.signal);
+        if (reasons.length && JSON.stringify(await fullBriefShown((await mustProjects().get(p.id)).project)) !== JSON.stringify(shown)) {
+          throw new Error(`The project "${p.title}" changed while the user was being asked, so the thread wasn't put in it. Ask again.`);
+        }
         await mustProjects().changeMembership(id, { add: [p.id], by: 'agent' });
         return `${id === selfId ? 'This thread is' : `"${(await control.get(id)).title}" is`} in "${p.title}" now.`;
       }),
@@ -747,9 +1353,28 @@ export function buildThreadbearTools(
   // archive gets through, as it's the one thing nothing else can do from
   // inside a turn (update_thread refuses). Not for a card waiting on Mike,
   // which archiving would hide. Undefined when this isn't a repeat.
+  // An accepted end_turn says what its subagents are parked on: the agent
+  // can't see their cards, and on 7 Nov 2026 one told Mike two were still
+  // working when they had been waiting on him for half an hour (7a98a6fd).
+  const sayingOpenCards = <A>(fn: (args: A) => Promise<string>) => async (args: A): Promise<string> => {
+    const text = await fn(args);
+    return endTurnTaken({ ok: true, text }) ? text + openCardsNote(control.openSubagentCards?.(selfId) ?? []) : text;
+  };
+
+  // A call written before the agent could read a message sent into the turn
+  // (needs.ts, UNREAD_MESSAGE). Only the thread's own call, which is in its
+  // events by now: a sub-agent's never is, and asking for it would use up
+  // the refusal its parent's call needs (from Codex's review).
+  const refuseUnread = async (): Promise<void> => {
+    if (codex || !control.unreadMessage) return;
+    if ((await replied()).landed && control.unreadMessage(selfId)) throw new Error(unreadMessageRefusal());
+  };
+
   const repeatEndTurn = (events: PersistedEvent[], input: { needs?: unknown; archive?: unknown; snooze?: unknown }): string | undefined => {
     const taken = takenEndTurn(events, SERVER_NAME);
     if (!taken) return undefined;
+    // Sent back for a card its reply asked for: this call is that card.
+    if (control.cardReopened?.(selfId)) return undefined;
     const waiting = input.needs === 'you' || needsFromTool(taken)?.needs === 'you';
     if (input.archive === true && !waiting) return ARCHIVE_ADDED;
     // So does snooze, for the same reason (needs.ts, snoozeFromTool).
@@ -778,6 +1403,21 @@ export function buildThreadbearTools(
     }
   };
 
+  // Review by another lab (runner/lab-review.ts): a review thread's
+  // end_turn gives its verdict, and the thread it reviewed answers each
+  // finding, before either can end. Refused at most FINDINGS_REFUSALS
+  // times a turn, then taken as it is: a session that kept end_turn's
+  // older form can't send findings.
+  const checkFindings = (input: Record<string, unknown>, needs: string, events: PersistedEvent[]): void => {
+    const problem = findingsProblem(control.reviewOwes?.(selfId), input, needs);
+    if (problem && refusalsThisTurn(events, FINDINGS_REFUSED) < FINDINGS_REFUSALS) throw new Error(problem);
+  };
+  const findingsArg = z
+    .array(z.record(z.string(), z.unknown()))
+    .max(MAX_FINDINGS)
+    .optional()
+    .describe('Only when a code review asks, in the shape its message gives.');
+
   const waitForArg = z
     .array(z.union([z.string(), z.object({ thread: z.string(), until: z.string().max(MAX_UNTIL) })]))
     .max(MAX_WAIT_FOR)
@@ -794,11 +1434,11 @@ export function buildThreadbearTools(
       endTurnDescription(codex ? 'codex' : 'claude', bulletReplies(), true),
       {
         headline: z.string().optional().describe('One line, at most 80 characters, for the sidebar and notifications: the result, or what you need from them.'),
-        needs: z.enum(['you', 'nothing']).optional().describe('"you" when the user has to do something before this can go on (an approval, a decision, a key, something to look at); "nothing" when it is done or still going by itself. Left out, it follows the asks.'),
+        needs: z.enum(['you', 'nothing']).optional().describe(`"you" when the user has to do something before this can go on (an approval, a decision, a key, something to look at, or trying what you made when only they can tell whether it works); "nothing" when it is done or still going by itself. ${WHOLE_JOB} Left out, it follows the asks.`),
         asks: z
           .array(
             z.object({
-              question: z.string().min(1).describe('One sentence, at most 160 characters: the question, or the step for them to take, naming the thing ("Deploy the walkies-api fix to production?"). It shows right under your reply, so no background.'),
+              question: z.string().min(1).describe('One sentence, at most 160 characters: the question, or the step for them to take, naming the thing ("Deploy the billing-api fix to production?"). It shows right under your reply, so no background.'),
               options: z
                 .array(
                   z.object({
@@ -841,18 +1481,23 @@ export function buildThreadbearTools(
         snooze: z
           .string()
           .optional()
-          .describe('Hibernates this thread once the turn is over, until 2h, 1d, tomorrow, an ISO time with its offset, "restart" (the runner next starting), "release" (it starting on a new release) or words saying when ("when the phone arrives"), with needs "nothing": when the user asked for that, or when the rest waits on a message (one wakes it), until it should have come. Asked after you called end_turn? Call it again with this.'),
+          .describe('Hibernates this thread once the turn is over, until 2h, 1d, tomorrow, an ISO time with its offset, "restart" (the runner next starting), "release" (it starting on a new release) or words saying when ("when the phone arrives"), with needs "nothing": when the user asked for that, or when the rest waits on a message (one wakes it), until it should have come. It only brings the thread back, it doesn\'t run you: for a step of your own later, use schedule_message. Except words for something to happen ("until X ships"): those wake you with a turn to check. Asked after you called end_turn? Call it again with this.'),
         waitFor: waitForArg,
+        findings: findingsArg,
       },
-      handle(async (input) => {
+      handle(sayingOpenCards(async (input) => {
         checkSnooze(input.snooze);
         const parsed = needsFromTool(input);
         const needs = parsed?.needs ?? 'nothing';
         await checkWaitFor(input.waitFor, needs);
         const asks = parsed?.asks ?? [];
         const events = await turnEvents();
+        // Before anything that could take the call: a refusal of any kind
+        // hands the message over, so only an accepted one needs this.
+        await refuseUnread();
         const repeat = repeatEndTurn(events, input);
         if (repeat) return repeat;
+        checkFindings(input, needs, events);
         const missing = uncovered(await turnSignIns(events, opts.gateway?.(), opts.gatewayHealth), needs === 'you' ? asks : []);
         if (missing.length && !nudgedThisTurn(events)) throw new Error(signInNudge(missing));
         if (needs === 'you' && offersToTakeItBack(asks) && !triedFirstNudged(events)) throw new Error(tryFirstNudge());
@@ -876,8 +1521,11 @@ export function buildThreadbearTools(
         // line it would only write again. A call that never landed is taken
         // as having written nothing: its turn can't be read.
         const before = codex ? undefined : await replied();
-        return oneReplyAccepted(needs === 'you', restart, Boolean(before?.landed && before.replied));
-      }),
+        // A turn sent back for a card (needs.ts, REPLY_ASKS) that has worked
+        // since its reply, after a refusal: the reply it writes now takes the
+        // first one's place, so it's asked for whole (from Codex's review).
+        return oneReplyAccepted(needs === 'you', restart, Boolean(before?.landed && before.replied) || control.cardReopened?.(selfId) === true);
+      })),
     );
 
   // Says what the turn needs from Mike. The runner reads it from the
@@ -888,7 +1536,7 @@ export function buildThreadbearTools(
       END_TURN_TOOL,
       endTurnDescription(codex ? 'codex' : 'claude', bulletReplies()),
       {
-        needs: z.enum(['you', 'nothing']).optional().describe('"you" when the user has to do something before this can go on; "nothing" when it is done. Left out, it follows the asks.'),
+        needs: z.enum(['you', 'nothing']).optional().describe(`"you" when the user has to do something before this can go on; "nothing" when it is done. ${WHOLE_JOB} Left out, it follows the asks.`),
         summary: z
           .array(z.string())
           .max(8)
@@ -913,7 +1561,7 @@ export function buildThreadbearTools(
                 )
                 .max(3)
                 .optional()
-                .describe('Where to go to do it or judge it: the page, the Slack message\'s permalink, the PR, the preview, the file or screenshot, or the project to open (a path opens in its own app, e.g. a .tandem file in Tandem). Give one whenever there is somewhere to go.'),
+                .describe('Where to go to do it or judge it: the page, the Slack message\'s permalink, the PR, the preview, the file or screenshot, or the project to open (a path opens in its own app, e.g. a .key file in Keynote). Give one whenever there is somewhere to go.'),
             }),
           )
           .max(10)
@@ -935,10 +1583,11 @@ export function buildThreadbearTools(
         snooze: z
           .string()
           .optional()
-          .describe('Hibernate this thread once the turn is over, until 30m, 2h, 1d, tomorrow, an ISO time with its offset, "restart" (until the runner next starts), "release" (until it starts on a new release), or words saying when ("when the phone arrives"). Only with needs "nothing": when the user has asked for this thread to be snoozed or hibernated, or when the rest waits on a message (one wakes it), until it should have come. If they ask after you have called end_turn, call it again with this.'),
+          .describe('Hibernate this thread once the turn is over, until 30m, 2h, 1d, tomorrow, an ISO time with its offset, "restart" (until the runner next starts), "release" (until it starts on a new release), or words saying when ("when the phone arrives"). Only with needs "nothing": when the user has asked for this thread to be snoozed or hibernated, or when the rest waits on a message (one wakes it), until it should have come. It only brings the thread back, it doesn\'t run you: for a step of your own later, use schedule_message. Except words for something to happen ("until X ships"): those wake you with a turn to check. If they ask after you have called end_turn, call it again with this.'),
         waitFor: waitForArg,
+        findings: findingsArg,
       },
-      handle(async (args) => {
+      handle(sayingOpenCards(async (args) => {
         checkSnooze(args.snooze);
         await checkWaitFor(args.waitFor, needsFromTool(args)?.needs ?? 'nothing');
         // Archive wins over snooze in the runner, so only one is said.
@@ -966,6 +1615,7 @@ export function buildThreadbearTools(
         // runner knows, so it keeps a message that follows anyway
         // (needs.ts, BULLETS_ONLY).
         const owed = Boolean(!needsMessage && reply && (!reply.replied || reply.narrationOnly));
+        await refuseUnread();
         const repeat = repeatEndTurn(await turnEvents(), { ...args, needs });
         if (repeat) return repeat;
         // A connector that needs Mike to sign in again (a gateway service
@@ -974,6 +1624,7 @@ export function buildThreadbearTools(
         // and where, so Mike gets an ask with the page to do it on rather
         // than an error buried in a work group (connectors.ts).
         const events = await turnEvents();
+        checkFindings(args, needs, events);
         const missing = uncovered(await turnSignIns(events, opts.gateway?.(), opts.gatewayHealth), needs === 'you' ? asks : []);
         if (missing.length && !nudgedThisTurn(events)) throw new Error(signInNudge(missing));
         if (needs === 'you' && offersToTakeItBack(asks ?? []) && !triedFirstNudged(events)) throw new Error(tryFirstNudge());
@@ -1013,7 +1664,7 @@ export function buildThreadbearTools(
         return needs === 'you'
           ? `${ENDED} will wait in Needs you${archive ? ', and stays in the inbox, as it needs something from the user' : ''}.${restart} Stop here, with no more text: the user has your reply, the asks go in a card under it, and nothing written now reaches them.`
           : `${ENDED} is done${archive ? `, and will be ${away} once the turn is over` : ''}. Stop here, with no more text: the user has your reply, and nothing written now reaches them.`;
-      }),
+      })),
     );
 
   // The form today's setting picks, which a new thread is shown. A thread
@@ -1032,7 +1683,14 @@ export function buildThreadbearTools(
       const form = endTurnForm(args);
       return Boolean(form) && (form === 'oneReply') !== oneReply;
     };
-    if (codex) return Object.assign(today, { formFor: (args: unknown) => (otherForm(args) ? other : today) });
+    // A session from before 13 Nov 2026 still sends `open` (needs.ts,
+    // droppedOpenLines). No schema has it now, so it's gone by the time a
+    // handler runs: what the call is told is added here, from the call as
+    // it came, and only to a done turn that was taken.
+    const openGone = (r: Result): Result => (!r.isError && r.content[0]?.text.startsWith(`${ENDED} is done`) ? ok(r.content.map((c) => c.text).join('\n') + OPEN_GONE) : r);
+    const sayingOpenGone = (t: typeof today, args: unknown): typeof today =>
+      droppedOpenLines(args) ? ({ ...t, handler: (async (a: unknown, extra: unknown) => openGone(await (t.handler as (a: unknown, extra: unknown) => Promise<Result>)(a, extra))) as never }) : t;
+    if (codex) return Object.assign(today, { formFor: (args: unknown) => sayingOpenGone(otherForm(args) ? other : today, args) });
     // Unlike Codex, which runs the other form's handler, Claude's goes by
     // how its CLI was started: it ends the turn at an accepted end_turn only
     // with bullets (adapter.ts, terminalMcpTools), so only today's handler
@@ -1049,7 +1707,9 @@ export function buildThreadbearTools(
       inputSchema: z.looseObject(published) as never,
       handler: (async (args: unknown, extra: unknown) => {
         const fits = z.object((otherForm(args) ? shapes.other : shapes.today) as z.ZodRawShape).safeParse(args);
-        return fits.success ? run(fits.data, extra) : fail(endTurnMisfit(z.prettifyError(fits.error), oneReply));
+        if (!fits.success) return fail(endTurnMisfit(z.prettifyError(fits.error), oneReply));
+        const r = await run(fits.data, extra);
+        return droppedOpenLines(args) ? openGone(r) : r;
       }) as never,
     });
   };
@@ -1063,13 +1723,14 @@ export function buildThreadbearTools(
             "Sends you a message in this thread when the user's Threadbear Mac app next restarts onto a new build: after you've landed an app change and asked them to Restart to Update (in the Threadbear menu), so you can check it in the running app. An end_turn ask that mentions Restart to Update does this by itself. `text` is what to send then; by default a line saying it restarted. One per thread: asking again replaces it.",
             { text: z.string().max(4000).optional().describe('What to send when it restarts, e.g. what to check.') },
             handle(async ({ text }) => {
-              const { build } = appRestarts.watch(selfId, text);
-              return `You'll get a message here when the app restarts onto a build other than the one running now${build ? ` (${build.short})` : ''}. End your turn when you've nothing else to do.`;
+              const { running } = appRestarts.watch(selfId, text);
+              return `You'll get a message here when the app restarts onto a build other than the one running now${running ? ` (${running})` : ''}. End your turn when you've nothing else to do.`;
             }),
           ),
         ]
       : []),
     ...reviewTools,
+    ...buttonTools,
     ...highlightTools,
     ...secretTools,
     ...pocketTools,
@@ -1077,15 +1738,29 @@ export function buildThreadbearTools(
     ...(projects ? projectTools : []),
     tool(
       'list_threads',
-      "Lists Threadbear threads, newest activity first: short id, title, status, folder, account. By default the inbox; include snoozed and archived ones to see everything. With a query, searches titles and previews across all threads.",
+      "Lists Threadbear threads, newest activity first: short id, title, status, folder, account; another runner's say which. By default the inbox; include snoozed and archived ones to see everything. With a query, searches titles and previews across all threads.",
       {
         include: z.array(z.enum(['inbox', 'snoozed', 'archived'])).optional().describe('Which lists to include. Default ["inbox"].'),
         query: z.string().optional().describe('Words to search for in titles and previews, across every list.'),
         limit: z.number().int().min(1).max(200).optional().describe('Most threads to return. Default 30.'),
       },
       handle(async ({ include, query, limit }) => {
-        const threads = query ? await control.search(query, limit ?? 30) : (await control.list(include ?? ['inbox'])).slice(0, limit ?? 30);
-        return threads.length ? threads.map(line).join('\n') : 'No threads.';
+        const max = limit ?? 30;
+        const here = query ? await control.search(query, max) : await control.list(include ?? ['inbox']);
+        // Another runner's, matched as the runner's own search and lists
+        // match (runner.ts search, bucket), merged in by last activity.
+        const rt = await others();
+        const words = (query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const want = new Set(include ?? ['inbox']);
+        const known = new Set(here.map((t) => t.id));
+        const far = rt.threads.filter((t) => !known.has(t.threadId) && (query ? words.every((w) => `${t.title}\n${t.preview}\n${t.keywords ?? ''}`.toLowerCase().includes(w)) : want.has(remoteWhere(t))));
+        const rows = [
+          ...here.map((t) => ({ at: t.lastActivityAt, text: line(t) })),
+          ...far.map((t) => ({ at: t.lastActivityAt, text: remoteLine(t, runnerName(rt, t.runnerId)) })),
+        ]
+          .sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0))
+          .slice(0, max);
+        return rows.length ? rows.map((r) => r.text).join('\n') : 'No threads.';
       }),
     ),
     tool(
@@ -1096,8 +1771,22 @@ export function buildThreadbearTools(
         messages: z.number().int().min(1).max(100).optional().describe('How many recent messages. Default 10.'),
       },
       handle(async ({ threadId, id: alias, messages }) => {
-        const id = await resolve(threadId ?? alias);
-        const t = await control.get(id);
+        const asked = threadId ?? alias;
+        const hit = asked ? await find(asked) : { id: selfId };
+        const id = hit.id;
+        const far = hit.other;
+        const remote = opts.remote?.();
+        // Another runner's thread pages through the backend, in relay seqs
+        // (relay.ts), and says when there's nothing older.
+        const pageOf = async (beforeSeq: number | undefined): Promise<{ events: PersistedEvent[]; firstSeq: number; atStart: boolean }> => {
+          if (far && remote) {
+            const p = (await remote.call(id, 'threads.events', { ...(beforeSeq !== undefined ? { beforeSeq } : {}), limit: 500 })) as { events: PersistedEvent[]; firstSeq: number; relay?: { atStart?: boolean } };
+            return { events: p.events, firstSeq: p.firstSeq, atStart: p.relay?.atStart === true };
+          }
+          const p = await control.events(id, { beforeSeq, limit: 500 });
+          return { events: p.events as PersistedEvent[], firstSeq: p.firstSeq, atStart: p.firstSeq <= 1 };
+        };
+        const head = far ? describeRemote(far.t, far.runner) : describe(await control.get(id));
         const want = messages ?? 10;
         const picked: string[] = [];
         // What edits cut out (docs/protocol.md, "Editing a message"). Each
@@ -1110,8 +1799,8 @@ export function buildThreadbearTools(
         const texts = new Set<string>();
         // Walk back a page at a time until there are enough messages.
         for (let pages = 0; pages < 20 && picked.length < want; pages++) {
-          const page = await control.events(id, { beforeSeq: before, limit: 500 });
-          const evs = page.events as PersistedEvent[];
+          const page = await pageOf(before);
+          const evs = page.events;
           for (const e of [...evs].reverse()) {
             if (picked.length >= want) break;
             if (e.type === 'thread.rewound') cuts.push({ from: e.fromSeq, to: e.toSeq });
@@ -1125,10 +1814,10 @@ export function buildThreadbearTools(
               picked.push(`Agent (${e.ts}):\n${clip(e.text)}`);
             }
           }
-          if (!evs.length || page.firstSeq <= 1) break;
+          if (!evs.length || page.atStart || (before !== undefined && page.firstSeq >= before)) break;
           before = page.firstSeq;
         }
-        return `${describe(t)}\n\n${picked.reverse().join('\n\n') || '(no messages yet)'}`;
+        return `${head}\n\n${picked.reverse().join('\n\n') || '(no messages yet)'}`;
       }),
       { annotations: { readOnlyHint: true } },
     ),
@@ -1139,7 +1828,7 @@ export function buildThreadbearTools(
       handle(async () => {
         const h = control.hello();
         const rows = h.accounts.map((a) => {
-          const bits = [providerName(a), a.note ?? '', usageLine(a.usage, now()), a.id === h.defaults.accountId ? 'default for new threads' : ''].filter(Boolean);
+          const bits = [providerName(a.provider), a.note ?? '', usageLine(a.usage, now()), a.id === h.defaults.accountId ? 'default for new threads' : ''].filter(Boolean);
           const head = `${a.id}  ${a.title}  [${bits.join('; ')}]`;
           const models = a.models?.length ? `\n    models: ${a.models.map((m) => (m.model === a.defaultModel || m.id === a.defaultModel ? `${m.id} (default)` : m.id)).join(', ')}` : '';
           return head + models;
@@ -1166,21 +1855,68 @@ export function buildThreadbearTools(
         effort: effortEnum.optional().describe("Reasoning effort (ultra is Codex only). Default: the model's own level."),
         permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe('"full" (default), "ask" before edits and commands, or "auto": a classifier approves or blocks each action and asks only when it can\'t decide, for work on untrusted text (Claude only; on Codex it acts like ask).'),
         why: z.string().optional().describe('A few plain words on why this thread exists, about 6 ("fixing a hook it hit"). The sidebar shows them when the user hovers the mark on its row, as they have none of your context for it.'),
+        runner: z.string().optional().describe('Another of the user\'s machines to start it on: its name, or "main". folder is a path there (~ for its home). Where this machine can\'t, it asks the user first and waits.'),
+        nested: z.boolean().optional().describe("false when the new thread isn't part of this thread's work (the user asked for one about something else), so it doesn't sit under this one."),
       },
-      handle(async ({ text, title, folder: f, pool: p, account: acc, model, effort, permissionMode, why }) => {
+      handle(async ({ text, title, folder: f, pool: p, account: acc, model, effort, permissionMode: asked, why, runner, nested }, extra) => {
+        // From a thread not in full mode, the new thread gets its mode
+        // unless the call says otherwise, and anything above it asks
+        // (raising access, above). On another machine too.
+        const caller = await restricted();
+        const permissionMode = asked ?? caller?.mode;
+        const elsewhere = Boolean(runner?.trim() && control.startOn);
+        // Where it would run, as the card says it (the real folder here; a
+        // path on another machine as given), and whether in a sandbox: from
+        // a sandboxed thread one that isn't is more than it has, whatever
+        // the mode. One in a sandbox folder stays shut in it (confined).
+        const head = await from();
+        const ask = async (there: boolean): Promise<{ cwd?: string; confined: boolean }> => {
+          const cwd = there ? f?.trim() : await folder(f ?? '.');
+          const confined = Boolean(caller?.confined && !there && cwd && control.sandboxed?.(cwd));
+          const target: Authority = { mode: permissionMode ?? 'full', confined };
+          if (caller && above(target, caller)) {
+            await confirm('create_thread', [`Start a thread with ${accessName(target, caller)}${cwd ? ` in ${cwd}` : ''}${there ? ` on ${runner!.trim()}` : ''}`], { from: head.trim(), text, ...(title?.trim() ? { title: title.trim() } : {}), folder: cwd, permissionMode: target.mode, ...(there ? { runner } : {}) }, extra?.signal);
+            if (!there) await sameFolder(f ?? '.', cwd!);
+          }
+          return { cwd, confined };
+        };
+        let { cwd, confined } = await ask(elsewhere);
+        if (runner?.trim() && control.startOn) {
+          const cleanWhy = why?.trim() ? cutSafely(why.replace(/\s+/g, ' ').trim(), MAX_BYLINE) : undefined;
+          const there = await control.startOn(selfId, {
+            runner: runner.trim(),
+            text,
+            ...(title?.trim() ? { title: title.trim() } : {}),
+            ...(f?.trim() ? { cwd: f.trim() } : {}),
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(permissionMode ? { permissionMode } : {}),
+            ...(cleanWhy ? { why: cleanWhy } : {}),
+          });
+          if (there !== undefined) return there;
+          // That runner is this one: asked again for here, as the card said there.
+          ({ cwd, confined } = await ask(false));
+        }
         const r = await control.create({
-          text: (await from()) + text,
-          title: title?.trim() || text.split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 200),
-          cwd: await folder(f ?? '.'),
+          text: head + text,
+          title: title?.trim() || firstLineSafely(text, 200) || undefined,
+          cwd: cwd!,
+          // From a sandboxed thread: shut in, or out with the user's yes on
+          // the card above (ask() asks whenever it wouldn't be shut in).
+          ...(confined ? { confined } : caller?.confined ? { unconfine: true } : {}),
           accountId: await account(acc),
           ...(p !== undefined && !acc ? { poolId: pool(p) } : {}),
           model,
           effort,
           permissionMode,
-          startedBy: { kind: 'thread', label: 'Agent', threadId: selfId, ...(why?.trim() ? { why: why.replace(/\s+/g, ' ').trim().slice(0, MAX_BYLINE) } : {}) },
+          startedBy: { kind: 'thread', label: 'Agent', threadId: selfId, ...(why?.trim() ? { why: cutSafely(why.replace(/\s+/g, ' ').trim(), MAX_BYLINE) } : {}) },
+          // Not part of this thread's work: it keeps a row of its own
+          // (docs/protocol.md, "Nested threads").
+          ...(nested === false ? { detached: true as const } : {}),
         });
         const where = r.thread.poolId ? ` It's in the ${r.thread.poolId} pool, so it moves to another login if this one runs dry.` : '';
-        return `Started thread ${r.thread.id} "${r.thread.title}" in ${r.thread.cwd} on ${r.thread.accountId}${r.thread.model ? ` (${r.thread.model})` : ''}.${where}`;
+        const inherited = caller && asked === undefined ? ` It's in ${MODE_NAMES[caller.mode]}, as this thread is${confined ? ', in the sandbox' : ''}.` : '';
+        return `Started thread ${r.thread.id} "${r.thread.title}" in ${r.thread.cwd} on ${r.thread.accountId}${r.thread.model ? ` (${r.thread.model})` : ''}.${where}${inherited}`;
       }),
     ),
     tool(
@@ -1190,10 +1926,27 @@ export function buildThreadbearTools(
         ...other,
         text: z.string().min(1),
       },
-      handle(async ({ threadId, id: alias, text }) => {
-        const id = await resolveOther(threadId ?? alias);
+      handle(async ({ threadId, id: alias, text }, extra) => {
+        const asked = threadId ?? alias;
+        if (!asked) throw new Error('threadId is required. list_threads shows the ids.');
+        const hit = await find(asked);
+        const id = hit.id;
         if (id === selfId) throw new Error("That's this thread. Just carry on here.");
-        await control.send(id, (await from()) + text);
+        // Another runner's thread counts as full access (modeOf), so a
+        // restricted caller is asked first there too.
+        const head = await from();
+        await confirm('send_message', await sendReason(id, await restricted()), { threadId: id, from: head.trim(), text }, extra?.signal);
+        const remote = opts.remote?.();
+        if (hit.other && remote) {
+          // A send command for that runner, as the Mac app's (relay.ts).
+          const r = (await remote.call(id, 'threads.send', { threadId: id, text: head + text })) as { queued?: boolean } | undefined;
+          if (r?.queued) return `Queued for ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.`;
+          return `Sent to ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}.`;
+        }
+        const sent = (await control.send(id, head + text)) as { turnId: string; held?: boolean };
+        // A report to the thread that started this one, kept until its
+        // other threads finish (docs/protocol.md, "Nested threads").
+        if (sent.held) return `Held for ${id.slice(0, 8)} "${(await control.get(id)).title}": it gets this with the other reports once the threads it started have finished, so there's no need to send it again.`;
         return `Sent to ${id.slice(0, 8)} "${(await control.get(id)).title}".`;
       }),
     ),
@@ -1211,11 +1964,35 @@ export function buildThreadbearTools(
         snooze: z.string().optional().describe('Snooze until: 30m, 2h, 1d, tomorrow, an ISO time, "restart" (until the runner next starts), "release" (until it starts on a new release), or "off" to wake it.'),
         archived: z.boolean().optional().describe('true to archive, false to bring back to the inbox.'),
       },
-      handle(async ({ threadId, id: alias, title, mikeAsked, model, effort, pool: p, permissionMode, snooze, archived }) => {
-        const id = await resolve(threadId ?? alias);
+      handle(async ({ threadId, id: alias, title, mikeAsked, model, effort, pool: p, permissionMode, snooze, archived }, extra) => {
+        const asked = threadId ?? alias;
+        const hit = asked ? await find(asked) : { id: selfId };
+        const remote = opts.remote?.();
+        if (hit.other && remote) {
+          // Another runner's thread, through the backend (relay.ts): only
+          // what the Mac app's sidebar can do there. A title stays with
+          // that runner, which alone knows whether the user named it.
+          const { t, runner } = hit.other;
+          if ([title, model, effort, p, permissionMode].some((x) => x !== undefined)) throw new Error(`"${t.title}" runs on ${runner}: only snooze and archive change it from here. Do the rest in a thread on ${runner}.`);
+          if (snooze === undefined && archived === undefined) throw new Error('Nothing to change: pass snooze or archived.');
+          const change: Record<string, unknown> = {};
+          if (archived !== undefined) {
+            change.archived = archived;
+            if (archived) change.archivedBy = 'agent';
+          }
+          if (snooze !== undefined) {
+            const word = snooze.trim().toLowerCase();
+            if (word === 'release') throw new Error(`${runner} can't be asked to wake it on its next release from here; use a time, or "restart".`);
+            change.snoozedUntil = word === 'off' ? null : word === 'restart' ? 'restart' : parseWhen(snooze, now());
+          }
+          await remote.call(hit.id, 'threads.update', { threadId: hit.id, ...change });
+          const did = [archived === true ? 'archived' : archived === false ? 'back in the inbox' : '', snooze !== undefined ? (change.snoozedUntil === null ? 'awake' : `snoozed until ${change.snoozedUntil === 'restart' ? 'its runner restarts' : change.snoozedUntil}`) : ''].filter(Boolean).join(' and ');
+          return `"${t.title}" on ${runner} is ${did}.`;
+        }
+        const id = await resolve(asked);
         const stops = (snooze !== undefined && snooze.trim().toLowerCase() !== 'off') || archived === true;
         if (id === selfId && stops) throw new Error("Can't snooze or archive this thread from inside its own turn. Do it once the turn is over by calling end_turn with needs \"nothing\" and archive: true, or snooze: and when to wake (the times this takes, or words like \"when the phone arrives\"), again if you already have.");
-        const upd: Parameters<ThreadControl['update']>[0] = { threadId: id };
+        const upd: Parameters<ThreadControl['update']>[0] = { threadId: id, byAgent: true };
         if (title !== undefined) {
           upd.title = title;
           upd.titleBy = mikeAsked ? 'mike' : 'agent';
@@ -1230,22 +2007,98 @@ export function buildThreadbearTools(
         }
         if (archived !== undefined) upd.archived = archived;
         if (archived === true) upd.archivedBy = 'agent';
+        // Raising access (above): a mode above the thread's own asks, from a
+        // thread not in full mode; lowering doesn't.
+        // A sandboxed thread's agent counts as restricted here too, and
+        // moving a thread outside its sandbox onto another login (its pool)
+        // is reaching outside (as update_schedule's login, above).
+        const by = await restricted();
+        // A title is the renaming agent's own words, and a thread's title
+        // reaches its agent and others' (list_threads, a new thread's
+        // same-work note), so renaming a thread with more access is a
+        // message to it (Codex's review of Daybreak finding 111, 13 Nov 2026).
+        if (title !== undefined) await confirm('update_thread', await sendReason(id, by, 'Rename'), { threadId: id, title }, extra?.signal);
+        if (by?.confined && p !== undefined && id !== selfId) {
+          const t = await accessOf(id);
+          if (above(t, by)) await confirm('update_thread', [`Change the logins of "${t.title}", which has ${accessName(t, by)}`], { threadId: id, pool: p }, extra?.signal);
+        }
+        if (permissionMode !== undefined && by) {
+          const t = await modeOf(id);
+          // The card shows a title set in the same call: allowed, it lands
+          // under the raised mode (Codex's second review, finding 111).
+          if (raises(permissionMode, t.mode)) await confirm('update_thread', [`Switch ${threadName(id, t.title)} to ${MODE_NAMES[permissionMode]}`], { threadId: id, permissionMode, ...(title !== undefined ? { title } : {}) }, extra?.signal);
+          // The mode it has already is left out, so this write landing after
+          // someone else lowers it (a handover's round trip) can't raise it back.
+          else if (permissionMode === t.mode) delete upd.permissionMode;
+        }
+        // From Mike's level (Full outside any sandbox) a login change may
+        // take a sandboxed thread out of it, as move_thread's may.
+        if (p !== undefined && !by) upd.unconfine = true;
         return describe((await control.update(upd)).thread);
       }),
     ),
     tool(
       'move_thread',
-      "Moves a thread to another working folder (and optionally another account). For this thread the move happens when the current turn ends: the next message starts the CLI in the new folder and, on the same account, resumes the whole conversation there; on a new account it starts fresh with a short summary. Pass `then` to have this thread carry on by itself straight after the move, with that text as its next message; without it, the thread waits for the user.",
+      "Moves a thread to another working folder (and optionally another account). For this thread the move happens when the current turn ends: the next message starts the CLI in the new folder and, on the same account, resumes the whole conversation there; on a new account it starts fresh with a short summary. Pass `then` to have this thread carry on by itself straight after the move, with that text as its next message; without it, the thread waits for the user. With `runner`, the whole thread moves to another of the user's machines instead (folder and account then name ones there, and default to that machine's guess).",
       {
-        folder: z.string().describe("The new folder. ~ works; relative paths are from this thread's current folder."),
+        folder: z.string().optional().describe("The new folder. ~ works; relative paths are from this thread's current folder. Needed unless `runner` is given."),
+        runner: z.string().optional().describe("Another machine's runner (name or id, as list_threads shows them): moves the thread there whole, once its turn ends."),
         ...thisOrOther,
         account: z.string().optional().describe('Also move to this account (id or email), Claude or Codex. Another provider starts fresh with a summary, on that provider\'s default model.'),
         then: z.string().optional().describe('For this thread: what to do next once moved, sent as the next message.'),
       },
-      handle(async ({ folder: f, threadId, id: alias, account: acc, then }) => {
+      handle(async ({ folder: f, runner: to, threadId, id: alias, account: acc, then }, extra) => {
         const id = await resolve(threadId ?? alias);
+        if (to?.trim()) {
+          const remote = opts.remote?.();
+          const mover = remote?.move;
+          if (!mover || !remote.runners) throw new Error("Moving a thread to another machine needs the main Mac's runner, connected to Threadbear's backend.");
+          if (then?.trim()) throw new Error('`then` only goes with a folder move. Send the message after: it waits and moves with the thread.');
+          // The runner is picked now, before any card, and the move goes to
+          // that one by id: a name is another Mac's own word and can change
+          // while the card is up.
+          const dest = pickRunner(to, await remote.runners());
+          if ('problem' in dest) throw new Error(dest.problem);
+          // It runs on another machine from then on: always the user's call
+          // from a thread with less than full access.
+          const caller = await restricted();
+          if (caller) {
+            const t = id === selfId ? undefined : await accessOf(id);
+            const name = threadName(id, t?.title ?? '');
+            await confirm('move_thread', [`Move ${name} to the runner ${dest.name} (${dest.id}): it carries on there, on that machine`], { threadId: id, runner: dest.id, runnerName: dest.name, ...(f ? { folder: f } : {}), ...(acc ? { account: acc } : {}) }, extra?.signal);
+          }
+          return mover({ threadId: id, runnerId: dest.id, runnerName: dest.name, ...(f?.trim() ? { cwd: f.trim() } : {}), ...(acc?.trim() ? { accountId: acc.trim() } : {}) });
+        }
+        if (!f?.trim()) throw new Error('folder is required (or runner, to move it to another machine).');
+        // Raising access (above). A thread with more access than this one
+        // reads the new folder's instructions from its next turn, `then` is
+        // a message to it, and a schedule's check that sends to it runs in
+        // its folder.
+        const caller = await restricted();
         const cwd = await folder(f);
-        const t = (await control.update({ threadId: id, cwd, accountId: await account(acc) })).thread;
+        const accountId = await account(acc);
+        // Out of a sandbox: a folder that isn't in one, or a login that
+        // can't run in one (sandbox.ts).
+        // Only a full access caller outside any sandbox (Mike's own level)
+        // moves one out unasked; any other asks first.
+        const provider = accountId ? control.hello().accounts.find((a) => a.id === accountId)?.provider : undefined;
+        const shutIn = id === selfId ? Boolean(caller?.confined) : Boolean(await control.confinedOf?.(id));
+        const noSandbox = provider !== undefined && !providerInfo(provider).sandbox;
+        const leaves = shutIn && (!control.sandboxed?.(cwd) || noSandbox);
+        if (caller) {
+          const t = id === selfId ? undefined : await accessOf(id);
+          const checks = schedules ? (await schedules.list(id)).filter((sc) => sc.threadId === id && sc.check?.trim()) : [];
+          const name = threadName(id, t?.title ?? '');
+          const reasons = [
+            ...(t && above(t, caller) ? [`Move "${t.title}", which has ${accessName(t, caller)}, to ${cwd}${then?.trim() ? ' and send it a message' : ''}`] : []),
+            ...(leaves ? [`Move ${name} out of the sandbox to ${cwd}${noSandbox ? ` on a ${providerName(provider)} login` : ''}: from its next turn it runs on this machine with ${MODE_NAMES[(await modeOf(id)).mode]}`] : []),
+            ...(checks.length ? [`Move ${name} to ${cwd}, where ${checks.length === 1 ? `the schedule "${checks[0].title}" runs its shell check` : `${checks.length} schedules run their shell checks`} as you`] : []),
+          ];
+          await confirm('move_thread', reasons, { threadId: id, folder: cwd, ...(acc ? { account: accountId } : {}), ...(then ? { then } : {}) }, extra?.signal);
+          if (reasons.length) await sameFolder(f, cwd);
+        }
+        // Allowed (or never shut in): it may leave the sandbox now.
+        const t = (await control.update({ threadId: id, cwd, accountId, byAgent: true, ...(leaves ? { unconfine: true } : {}) })).thread;
         const self = id === selfId;
         if (then?.trim()) {
           await control.send(id, `${MOVE_MESSAGE_PREFIX}${t.cwd}]\n\n${then.trim()}`);
@@ -1260,7 +2113,16 @@ export function buildThreadbearTools(
       'Stops the turn another thread is running, like pressing Stop in the app.',
       other,
       handle(async ({ threadId, id: alias }) => {
-        const id = await resolveOther(threadId ?? alias);
+        const asked = threadId ?? alias;
+        if (!asked) throw new Error('threadId is required. list_threads shows the ids.');
+        const hit = await find(asked);
+        const remote = opts.remote?.();
+        if (hit.other && remote) {
+          // A Stop for that runner, as the Mac app's (relay.ts).
+          await remote.call(hit.id, 'threads.interrupt', { threadId: hit.id });
+          return `Asked ${hit.other.runner} to stop "${hit.other.t.title}".`;
+        }
+        const id = await resolveOther(asked);
         if (id === selfId) throw new Error("That's this thread. Just end the turn.");
         await control.interrupt(id);
         return `Interrupted ${id.slice(0, 8)} "${(await control.get(id)).title}".`;
@@ -1308,6 +2170,14 @@ export const SHOWING_THE_USER =
   "For a single file or link they should look at (a doc, a screenshot, a preview URL, a PR), use pin, with show: true to open it in Threadbear's side pane rather than running `open`. " +
   "To put one of Threadbear's own panels in front of them (this thread's Highlights, a patch panel such as the Convex dashboard, Usage), use show_panel.";
 
+// The Mac and iPhone apps draw these fences as what they show, in a box
+// with a switch to the source (Ayush's bearfooding notes, 6 Nov). Agents
+// don't reach for a diagram unless they know it'll be drawn. An experiment
+// until 10 Nov; made standard after the one diagram an agent drew was one
+// Mike wanted bigger.
+export const RICH_BLOCKS_LINE =
+  'Threadbear draws a ```mermaid block in your reply as a diagram, and a ```html block as a small static page (no scripts or network: inline CSS, SVG and data: images only), each with a switch to its source. Use one when a picture explains better than words.';
+
 // Only for a thread that has the pocket tool: the Pocket lives in the Convex
 // backend, so with phone sync off there's no tool to tell it about.
 export const POCKET_LINE =
@@ -1335,14 +2205,16 @@ export function guidePath(release: Pick<ReleaseJson, 'checkout'> | undefined = R
 
 // Also in the instructions. A new user's first thread asked "tell me about
 // how this app works", and with nothing to read the agent searched the
-// disk for threadbear*, which set off macOS's Dropbox and Desktop prompts.
+// disk for threadbear*, which set off macOS's Dropbox and Desktop prompts. (The
+// line says "folder permission prompts" without "macOS's", since a runner on
+// Windows or Linux says it to its agents too.)
 // Left out when the guide isn't there (a release from before it, a moved
 // checkout), rather than sending the agent to a file that's missing.
 export function guideLine(file = guidePath(), exists: (p: string) => boolean = fs.existsSync): string {
   if (!exists(file)) return '';
   return (
     `For questions about how Threadbear works or how to use it, read its guide, ${file}; the rest of its docs and its code are in ${path.dirname(path.dirname(file))}. ` +
-    "Don't search the filesystem for Threadbear's files: that sets off macOS's folder permission prompts."
+    "Don't search the filesystem for Threadbear's files: that can set off folder permission prompts."
   );
 }
 
@@ -1356,7 +2228,7 @@ export function patchesLine(guide = guidePath(), exists: (p: string) => boolean 
   return (
     'When the user asks for a button above the message box (one that runs a command or sends you a message) or a panel beside the thread (a web page, or a list of rows), for this folder or a project, make it a Threadbear patch: a `.threadbear/patches/<name>.ts` file in that folder, as "Patches" in ' +
     `${protocol} describes (actions with run, prompt or url, panels with a url or an items function). ` +
-    'Write it with Edit or Write, so it is trusted as you left it, then check it loaded in Patches with show_panel. Not a Claude Code plugin, hook, mod or slash command, and not a pin.'
+    'Write it with Edit or Write, so on Full access it is trusted as you left it, then check it loaded in Patches with show_panel. Not a Claude Code plugin, hook, mod or slash command, and not a pin.'
   );
 }
 
@@ -1374,6 +2246,7 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
     'These tools manage Threadbear itself: list and read threads, start new ones, message them, rename, snooze, archive, move and delete them, schedule messages for later (once or on a cron), and keep the user\'s projects (groupings above folders with goals, state and notes) up to date. ' +
     'Use move_thread when the work belongs in another folder (for example a repo), so this thread runs there from the next turn. ' +
     `${SHOWING_THE_USER} ` +
+    `${RICH_BLOCKS_LINE} ` +
     (o.pocket ? `${POCKET_LINE} ` : '') +
     (o.projects ? `${FILING_PROJECTS} ` : '') +
     (o.one
@@ -1384,13 +2257,13 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
   );
 }
 
-export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, pocket?: () => PocketControl | undefined, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, scheduleChecks?: () => boolean): McpSdkServerConfigWithInstance {
+export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, pocket?: () => PocketControl | undefined, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined): McpSdkServerConfigWithInstance {
   const one = oneReply();
   const server = createSdkMcpServer({
     name: SERVER_NAME,
     version: RUNNER_VERSION,
     instructions: serverInstructions(selfId, { one, bulletReplies: bulletReplies(), pocket: Boolean(pocket?.()), projects: Boolean(projects) }),
-    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, pocket, oneReply: () => one, gateway, gatewayHealth, scheduleChecks }),
+    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, pocket, oneReply: () => one, gateway, gatewayHealth, remote }),
   });
   server.tools = [...ALWAYS_ASK_TOOLS].map((name) => ({ name: name.split('__').at(-1)!, permission_policy: 'always_ask' as const }));
   return server;

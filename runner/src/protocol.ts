@@ -4,8 +4,25 @@
 
 export const PROTOCOL_VERSION = 1;
 
-export type Provider = 'claude' | 'codex';
-export const PROVIDERS: readonly Provider[] = ['claude', 'codex'];
+// cursor, opencode and grok run over ACP (adapters/acp/); each turns up as a
+// login only where its CLI is installed and logged in (adapters/acp/agents.ts).
+export type Provider = 'claude' | 'codex' | 'cursor' | 'opencode' | 'grok';
+export const PROVIDERS: readonly Provider[] = ['claude', 'codex', 'cursor', 'opencode', 'grok'];
+
+// What a provider is called and can do (providers.ts holds the table). `id`
+// is a plain string as a client can be sent one it has never heard of.
+export type ProviderInfo = {
+  id: string;
+  name: string;
+  cliName: string;
+  loginCommand: string;
+  effort: 'claude' | 'codex' | 'none';
+  autoMode: 'classifier' | 'asks';
+  sandbox: boolean;
+  rewind: boolean;
+  smallJobs: boolean;
+  usageReadings: boolean;
+};
 
 export function isProvider(v: unknown): v is Provider {
   return typeof v === 'string' && (PROVIDERS as readonly string[]).includes(v);
@@ -13,8 +30,40 @@ export function isProvider(v: unknown): v is Provider {
 
 // auto is Claude Code's auto mode: a separate classifier model approves or
 // blocks each action, and asks only when it can't decide. Codex has no such
-// thing, so there it behaves like ask.
-export type PermissionMode = 'full' | 'ask' | 'auto';
+// thing, so there it behaves like ask. plan is "Plan first": the agent
+// reads and plans but changes nothing until Mike approves its plan
+// (docs/protocol.md, "Plan first").
+export type PermissionMode = 'full' | 'ask' | 'auto' | 'plan';
+export const PERMISSION_MODES: readonly PermissionMode[] = ['full', 'ask', 'auto', 'plan'];
+
+// Every place a mode crosses from one process to another checks it with
+// this, so a mode added later can't be dropped by one hop's own list and
+// leave the thread on the full-access default (Daybreak, 7 Nov 2026: Plan
+// first sent to another Mac arrived as Full access).
+export function isPermissionMode(v: unknown): v is PermissionMode {
+  return typeof v === 'string' && (PERMISSION_MODES as readonly string[]).includes(v);
+}
+
+// A new thread's mode in a `create` command another runner takes through
+// the backend (docs/protocol.md, "Other runners' threads through the
+// backend"). Plan first goes as Ask with `plan: true`: a runner or backend
+// from before it knew Plan first drops the flag and starts the thread on
+// Ask, never on the full access a missing mode means. Unknown modes are
+// refused, not dropped.
+export function remoteCreateMode(mode: unknown): Record<string, unknown> {
+  if (mode === undefined || mode === null) return {};
+  if (!isPermissionMode(mode)) throw new RpcError(ErrorCode.badParams, `permissionMode must be one of ${PERMISSION_MODES.join(', ')}`);
+  return mode === 'plan' ? { permissionMode: 'ask', plan: true } : { permissionMode: mode };
+}
+
+// What the runner taking a `create` command starts the thread on: undefined
+// (the default) only when the command names no mode at all.
+export function remoteCreateModeOf(a: { permissionMode?: unknown; plan?: unknown }): PermissionMode | undefined {
+  if (a.plan === true) return 'plan';
+  if (a.permissionMode === undefined || a.permissionMode === null) return undefined;
+  if (!isPermissionMode(a.permissionMode)) throw new Error(`Unknown permission mode ${JSON.stringify(a.permissionMode)}: the thread wasn't started.`);
+  return a.permissionMode;
+}
 // 'ultra' is Codex's multi-agent level; Claude never offers it.
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -90,6 +139,9 @@ export type CliStatus = {
   policy: CliPolicy;
   inUse: { version: string; threadIds: string[] }[];
   previousVersion?: string; // Codex: the kept version "Go back" returns to
+  // An agent with no version feed to compare against: its row offers an
+  // update on demand (ACP agents).
+  canUpdateNow?: boolean;
   checkedAt?: string;
   hold?: { version: string; reason: string; missing?: string[] };
   update?: {
@@ -129,6 +181,9 @@ export type RunnerDefaults = {
   model?: string;
   models?: Partial<Record<Provider, string>>;
   efforts?: Partial<Record<Provider, EffortLevel>>;
+  // The mode a threads.create with none starts on (runner.json's
+  // defaults.permissionMode). Absent: full.
+  permissionMode?: Exclude<PermissionMode, 'plan'>;
 };
 
 export type ThreadStatus = 'idle' | 'starting' | 'running' | 'waiting' | 'error' | 'stopped';
@@ -138,6 +193,20 @@ export type ArchivedBy = 'mike' | 'agent' | 'threadbear';
 export type ArchiveVerdict = 'worked' | 'didntWork' | 'notNeeded';
 export const ARCHIVE_VERDICTS: readonly ArchiveVerdict[] = ['worked', 'didntWork', 'notNeeded'];
 
+// What fills a thread's context, in Claude's own words (threads.contextUsage,
+// docs/protocol.md "Context breakdown"). Rows are the CLI's /context rows:
+// `id` names a row (absent from a CLI that predates it, and a later CLI may
+// add ids), `kind` says whether it counts: 'used' is in the window, 'buffer'
+// the autocompact reserve, 'free' the rest, 'deferred' tool schemas kept out
+// of the window until loaded.
+export type ContextUsage = {
+  at: string; // when Claude answered
+  model?: string;
+  totalTokens: number; // in the window now
+  maxTokens: number; // the window it's measured against
+  categories: { id?: string; name: string; tokens: number; kind: string }[];
+};
+
 export type ThreadSummary = {
   id: string;
   title: string;
@@ -145,6 +214,9 @@ export type ThreadSummary = {
   accountId: string;
   poolId?: string; // absent: pinned to accountId
   waitingForRoom?: WaitingForRoom;
+  // Off: a turn that hits its login's limit doesn't wait for room and
+  // carry on by itself (Mike turned it off on the limit box). Absent: on.
+  carryOnAtReset?: false;
   // Its last turn couldn't reach the API; it carries on by itself once
   // the runner reaches it again (Runner.onNetworkLost).
   waitingForNetwork?: { since: string };
@@ -214,9 +286,15 @@ export type ThreadSummary = {
   // Who started it, when that wasn't Mike (docs/protocol.md, "Who started
   // a thread"). Absent for his own threads.
   startedBy?: ThreadStartedBy;
+  // Started by another thread but kept out from under it in the sidebar
+  // (docs/protocol.md, "Nested threads").
+  detached?: true;
   // Mike's last message to it, one line, for the sidebar's "You: ..."
   // (docs/protocol.md, "What Mike last asked"). Absent until he's sent one.
   asked?: string;
+  // The librarian's search words for it, space-separated (docs/protocol.md,
+  // "Search"): searches match them as well as the title and preview.
+  keywords?: string;
   // A panel the agent asked to show Mike (show_panel), waiting for him to
   // look at the thread (docs/protocol.md, "Showing panels").
   panelRequest?: PanelRequest;
@@ -224,8 +302,26 @@ export type ThreadSummary = {
   // (docs/protocol.md, "Sharing"). Absent until it's first shared; "off"
   // keeps the link for when it's shared again.
   share?: ThreadShare;
+  // Moving to another runner (docs/protocol.md, "Moving a thread to another
+  // runner"): while it goes, and for a minute after it fails, with why.
+  moving?: { moveId: string; to: string; toName: string; state: string; note?: string };
   sample?: true; // one of the tour's sample threads (threads.samples): made up, never sent to
+  // What's still open on the done card of its last turn (experiment
+  // looseEnds; docs/protocol.md, "Loose ends"): seq is that card's
+  // turn.completed. ends empty: checked, and nothing's left. Absent: not
+  // checked (the experiment's off, the last turn needs Mike, or it's
+  // still being checked).
+  looseEnds?: { seq: number; ends: LooseEnd[]; at: string };
 };
+
+// unlanded: commits on its branch that main lacks. uncommitted: files in
+// its worktree. thread: one it started, still working or waiting on Mike.
+// unmerged: work it pushed to a branch (an open PR) that isn't on the
+// remote's default branch. scheduled: a schedule that will message it
+// again (at: when), which doesn't stop an archive. Clients show any other
+// kind as its text.
+export type LooseEndKind = 'unlanded' | 'uncommitted' | 'unpushed' | 'unmerged' | 'thread' | 'running' | 'scheduled';
+export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string };
 
 export type ShareAccess = 'off' | 'link';
 
@@ -241,8 +337,14 @@ export type PanelPlace = 'tab' | 'left' | 'right' | 'top' | 'bottom' | 'window';
 export type PanelRequest = {
   id: string;
   panel: string; // "highlights", "patches", "usage", "updates", "connectors", or one of the thread's panels' ids
-  title: string; // "Highlights", "Convex"
+  title: string; // "Highlights", "Convex"; with highlight, the pin's title
   where?: PanelPlace;
+  // pin with show: the highlight to open in the pane, over Highlights. An
+  // app that doesn't know this opens Highlights.
+  highlight?: string;
+  // A web panel's page is loaded afresh as it's shown (show_panel's reload).
+  // An app that doesn't know this just shows it.
+  reload?: true;
   at: string;
 };
 
@@ -299,6 +401,9 @@ export type Project = {
   // the board as last read (see "Project tasks").
   notion?: string;
   tasks?: ProjectTasks;
+  // The project it's a part of (docs/protocol.md, Projects, "Parts"). One
+  // level: a part has no parts.
+  parentId?: string;
   threadCount: number;
   lastActivityAt?: string;
 };
@@ -369,6 +474,10 @@ export type LibrarianEntry = {
   outcome: LibrarianOutcome;
   text: string;
   projectIds?: string[];
+  // Why it joined each project, by id, and the look's line overall. Only on
+  // a look that filed the thread somewhere.
+  reasons?: Record<string, string>;
+  why?: string;
   costUsd?: number;
 };
 
@@ -396,6 +505,8 @@ export type Subagent = {
   parentId?: string; // the sub-agent that started this one
   description: string;
   agentType?: string;
+  model?: string; // the model it runs on, from its own messages: "claude-opus-5-5"
+  effort?: string; // its effort level, once its transcript has been read
   status: SubagentStatus;
   background: boolean;
   activity?: string; // while running: what it's doing now
@@ -462,6 +573,11 @@ export type PatchInfo = {
   error?: string; // set when the file couldn't be loaded; it then gives nothing
   matched?: string[]; // a tool patch (appliesTo): the paths that made it apply
   liveError?: string; // a when or badge function that threw or took too long
+  // A patch that loads without a hash (home's) runs something Threadbear
+  // can't follow, so threads that ask first ask before every file edit:
+  // what, where, and what to change (docs/protocol.md, "Agent writes that
+  // run as code").
+  editsAsk?: string;
   // A project's patch file that isn't trusted yet, so wasn't loaded and
   // gives nothing (docs/protocol.md, "Trusting a folder's patches"): "new"
   // when nothing from its folder is trusted, "changed" when an earlier
@@ -469,6 +585,7 @@ export type PatchInfo = {
   untrusted?: 'new' | 'changed';
   hash?: string;
   helpers?: string[]; // with untrusted: the local files it imports, which the hash covers too
+  grants?: string[]; // with untrusted, a folder's Claude settings in a thread that asks first: what they'd let run without asking, in words
   icon?: string; // the patch file's icon, an SF Symbol
   iconFile?: string; // or its picture (absolute path: an image or a .app)
 };
@@ -561,6 +678,11 @@ export type PlanEntry = { text: string; status: 'pending' | 'in_progress' | 'com
 export type ApprovalOption = 'allow' | 'allowAlways' | 'deny';
 export type ApprovalDecision = 'allow' | 'allowAlways' | 'deny' | 'answered' | 'expired';
 
+// A call waiting behind an approval card, as its own card would show it.
+export type QueuedCall = { itemId: string; name: string; title: string; input: Record<string, unknown> };
+// How Mike answered each queued call, by itemId.
+export type QueuedAnswers = Record<string, 'allow' | 'deny'>;
+
 export type Question = {
   question: string;
   header?: string;
@@ -575,6 +697,28 @@ export type TurnOutcome = 'completed' | 'interrupted' | 'failed';
 // network: the API couldn't be reached (DNS, no route, a dropped or refused
 // connection), so the runner carries the turn on once it's back.
 export type TurnErrorKind = 'usageLimit' | 'contextWindow' | 'auth' | 'network';
+
+// Review by another lab's ledger (runner/lab-review.ts). Each finding has
+// an id that stays the same across rounds; outcome is the reviewed
+// agent's answer (end_turn's findings), absent until it gives one.
+export type ReviewSeverity = 'high' | 'medium' | 'low';
+export type ReviewOutcome = 'fixed' | 'disputed' | 'left';
+export type ReviewFinding = { id: number; round: number; severity: ReviewSeverity; claim: string; where?: string; case?: string; outcome?: ReviewOutcome; note?: string };
+export type LabReviewLedger = {
+  reviewer: string; // "Codex (codex-1)"
+  independent: boolean; // another lab, not a fresh session of the same one
+  rounds: number;
+  threadId: string; // the latest round's review thread
+  // The latest round found nothing that holds up.
+  passed: boolean;
+  // A round whose reviewer gave no verdict in end_turn: its reply is all
+  // there is, so it has no findings here.
+  unstructured?: true;
+  // Fixes made since the latest round that no review has looked at: the
+  // rounds ran out.
+  unchecked?: true;
+  findings: ReviewFinding[];
+};
 
 // turn.completed's `usage`, per provider.
 export type ClaudeTurnUsage = { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
@@ -592,12 +736,16 @@ export type CodexTurnUsage = {
 export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; none?: true };
 
 // One picture of an option: its first, or another screen or state of it.
-export type ReviewShot = { title?: string; image: ImageRef };
+// media: a video (video/mp4, video/quicktime) or page (text/html) the
+// window plays or shows in place of image, which is then its still.
+export type ReviewShot = { title?: string; image: ImageRef; media?: ImageRef };
 
 export type DesignReview = {
   id: string;
   title: string;
   note?: string;
+  // The option id the agent would pick, marked with a star and "Recommended" in the window.
+  recommended?: string;
   // image is the option's first shot, kept for clients that only show one.
   // shots, when given, is every shot in order, image included. url: the
   // option running live, to open beside the pictures.
@@ -611,9 +759,36 @@ export type DesignReview = {
   replyTurnId?: string;
 };
 
+// A button an agent put in its reply (docs/protocol.md, "Reply buttons"):
+// pressing it starts a thread with the brief, or sends a message to a
+// thread. Exactly one of start and send.
+export type ReplyButtonStart = {
+  text: string;
+  title?: string;
+  cwd: string;
+  accountId?: string;
+  poolId?: string;
+  model?: string;
+  effort?: EffortLevel;
+  permissionMode: PermissionMode;
+  why?: string;
+};
+export type ReplyButtonSend = { threadId: string; threadTitle: string; text: string };
+export type ReplyButton = {
+  id: string;
+  title: string;
+  createdAt: string;
+  turnId?: string;
+  start?: ReplyButtonStart;
+  send?: ReplyButtonSend;
+  pressed?: { at: string; threadId: string };
+  failed?: { at: string; error: string };
+};
+
 // Persisted event bodies, without the envelope.
 export type EventBody =
   | { type: 'review.updated'; review: DesignReview }
+  | { type: 'button.updated'; button: ReplyButton }
   // origin is set only on messages the runner sent by itself (the resume
   // after a restart).
   | { type: 'user.message'; text: string; images: ImageRef[]; origin?: MessageOrigin; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number }
@@ -646,12 +821,21 @@ export type EventBody =
       title: string;
       input: Record<string, unknown>;
       options: ApprovalOption[];
+      // Why it's asking (Auto's safety check, a rule, a hook), when the CLI says.
+      reason?: string;
     }
+  // The agent's other calls from the same reply, waiting behind this card
+  // (docs/protocol.md, "Queued calls"). A later one replaces the list.
+  | { type: 'approval.queued'; approvalId: string; calls: QueuedCall[] }
   | { type: 'question.requested'; approvalId: string; itemId?: string; questions: Question[] }
   // An agent's ask_secret (docs/protocol.md, "Secrets"): never the value.
   | { type: 'secret.requested'; approvalId: string; itemId?: string; label: string; reason: string; placeholder?: string }
   | { type: 'approval.resolved'; approvalId: string; decision: ApprovalDecision; message?: string }
   | { type: 'plan.updated'; entries: PlanEntry[] }
+  // "Plan first" (docs/protocol.md): the agent's plan, waiting for Mike,
+  // and what became of it.
+  | { type: 'plan.proposed'; itemId: string; text: string }
+  | { type: 'plan.resolved'; itemId: string; decision: 'go' | 'revise' }
   // wokeBy: the background work that finished and started this turn (docs/protocol.md)
   | { type: 'turn.started'; turnId: string; wokeBy?: { kind: BackgroundKind; description: string }[] }
   | {
@@ -668,10 +852,21 @@ export type EventBody =
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
       needsFrom?: 'tool' | 'text';
+      // Review by another lab: what the reviewer found so far and what the
+      // agent did about each, on the turn that answered them
+      // (runner/lab-review.ts; docs/protocol.md, "Review by another lab").
+      review?: LabReviewLedger;
     }
   // The ticks on a card of asks, the whole set each time. Outside any turn.
   | { type: 'asks.ticked'; asksSeq: number; ticked: number[] }
-  | { type: 'system.note'; text: string }
+  // wake: a background task's notification that went into the running
+  // turn, which opens a turn that's had its end_turn again (needs.ts,
+  // takenEndTurn).
+  // login: the thread's login ran out and it moved, is waiting for room,
+  // or was told not to wait (runner/pools.ts). The only notes the backend
+  // gets (sync.ts toMessageDoc), so another Mac can say a thread changed
+  // login by itself.
+  | { type: 'system.note'; text: string; wake?: true; login?: true; savedMessage?: true; supersededReminder?: string }
   | { type: 'error'; message: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
@@ -686,7 +881,7 @@ export type EventBody =
       text: string;
       truncated: boolean;
       durationMs: number;
-      trigger?: HookTrigger | 'worktree.setup'; // set when a hook or a new worktree's setup ran it, absent for a chip or tb run
+      trigger?: HookTrigger | 'worktree.setup' | 'worktree.teardown'; // set when a hook, a new worktree's setup or an archived one's teardown ran it, absent for a chip or tb run
     }
   // Mike edited the message at fromSeq (docs/protocol.md, "Editing a
   // message"): fromSeq..toSeq are gone from the conversation. Outside any turn.
@@ -731,6 +926,7 @@ export type AnyEvent = PersistedEvent | TransientEvent;
 
 export const PERSISTED_TYPES = new Set<string>([
   'review.updated',
+  'button.updated',
   'user.message',
   'assistant.text',
   'reasoning',
@@ -738,10 +934,13 @@ export const PERSISTED_TYPES = new Set<string>([
   'tool.result',
   'edit.diff',
   'approval.requested',
+  'approval.queued',
   'question.requested',
   'secret.requested',
   'approval.resolved',
   'plan.updated',
+  'plan.proposed',
+  'plan.resolved',
   'turn.started',
   'turn.completed',
   'asks.ticked',
@@ -775,9 +974,17 @@ export type Schedule = {
   model?: string;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
+  // Set by the runner when there's no permissionMode: the mode its runs start
+  // with, this runner's default (runner.json's defaults.permissionMode, else
+  // full). Absent for another runner's schedule, whose default isn't known
+  // here. Raising a schedule's mode is checked against it (threadbear-mcp.ts,
+  // scheduleModes); never stored.
+  defaultMode?: PermissionMode;
   // A shell command run first, in its folder; a run whose check prints
-  // nothing is skipped (experiment scheduleChecks, schedule-check.ts).
+  // nothing is skipped (schedule-check.ts).
   check?: string;
+  // How long the check may take, in seconds (at most 300); absent, 60.
+  checkTimeoutSecs?: number;
   paused: boolean;
   createdAt: string;
   updatedAt: string;
@@ -822,9 +1029,11 @@ export const ErrorCode = {
   accountNotFound: -32010,
   busy: -32020,
   moved: -32030, // a draining runner has handed the thread over (Handovers)
+  notShownThere: -32031, // threads.send or threads.edit with a runnerId the thread isn't on
   convexSignedOut: -32040, // the runner's Convex CLI isn't signed in ("The Convex panel")
   convexNoAccess: -32041, // its Convex login can't reach the deployment
   backgroundRunning: -32050, // threads.edit without stopBackground while background work runs
+  notAllowed: -32060, // the calling thread doesn't have the access for this (A thread's own key)
   other: -32000,
 } as const;
 

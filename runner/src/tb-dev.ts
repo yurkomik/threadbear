@@ -6,12 +6,16 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { defaultHome, readToken, runnerUrl, type Config } from './config.ts';
+import { defaultHome, runnerUrl, type Config } from './config.ts';
+import { newTbClient } from './tb-connect.ts';
 import { RunnerClient, RpcClientError } from './client.ts';
 import { ErrorCode, type Account, type ImageRef, type PersistedEvent, type RunnerDefaults, type ThreadSummary } from './protocol.ts';
+import { providerName } from './providers.ts';
 import { pushFailingText } from './push-failing.ts';
 import type { RestartResult, RunnerStatus } from './restart.ts';
 import type { UpstreamStatus } from './upstream.ts';
+import { forTerminal } from './terminal-text.ts';
+import { localOnly } from './convex-admin.ts';
 
 export const DEV_HELP = `Working on Threadbear itself:
   tb status [--json]              the runner: version, live CLIs, busy threads, a pending restart
@@ -74,7 +78,7 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
         const lines = [`Runner ${hello.runnerVersion}`, busy.length ? `Busy threads: ${busy.length}` : 'Busy threads: none'];
         for (const id of busy) lines.push(`  ${threadLine(id, threads, env.THREADBEAR_THREAD_ID)}`);
         lines.push("This runner predates runner.status and picks it up on its next restart. Don't restart it yourself.");
-        process.stdout.write(lines.join('\n') + '\n');
+        process.stdout.write(forTerminal(lines.join('\n') + '\n'));
         return 0;
       }
       if (f.json) return printJson(s);
@@ -268,8 +272,10 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
       // The same guards tb approve, delete and interrupt apply: a thread's
       // own cards are Mike's to answer, and it can't stop itself.
       const own = env.THREADBEAR_THREAD_ID && (params as { threadId?: unknown }).threadId === env.THREADBEAR_THREAD_ID;
-      if (own && ['approvals.respond', 'threads.delete', 'threads.interrupt'].includes(args[0])) {
-        console.error(args[0] === 'approvals.respond' ? "That's this thread's own card; the user answers it." : `Not on the thread this runs in (${args[0]}).`);
+      // A plan's Go ahead is one of its cards too: approving its own plan
+      // would take the thread out of Plan first by itself.
+      if (own && ['approvals.respond', 'plans.approve', 'threads.delete', 'threads.interrupt'].includes(args[0])) {
+        console.error(args[0] === 'approvals.respond' || args[0] === 'plans.approve' ? "That's this thread's own card; the user answers it." : `Not on the thread this runs in (${args[0]}).`);
         return 1;
       }
       // Snoozing or archiving releases the CLI, ending this turn: tb snooze
@@ -443,18 +449,30 @@ export function formatStatus(s: RunnerStatus, threads: ThreadSummary[], now: num
     if (p.reason) lines.push(`  Reason: ${p.reason}`);
     if (p.resumeThreadId) lines.push(`  Then carries on: ${threadLine(p.resumeThreadId, threads, self)}`);
   }
+  if (s.webRuntimeProblem) lines.push(s.webRuntimeProblem);
   const u = s.update;
   if (u) lines.push(formatUpdate(u, now));
+  // Said on its own line: it's the thing that sat unnoticed for three days.
+  if (u?.followProblem) lines.push(`Not following GitHub's main properly: ${u.followProblem}`);
+  // One line each: another runner's heartbeat can't add lines that read as this runner's.
+  for (const r of s.behindRunners ?? []) lines.push(`${oneLineOf(r.name)} isn't following GitHub's main properly: ${oneLineOf(r.problem)}`);
   if (s.upstream && (s.upstream.state !== 'off' || s.upstream.published)) lines.push(formatUpstream(s.upstream, now).split('\n')[0]);
+  // A held release is the one thing here that wants doing something about.
+  if (s.upstream?.held) lines.push(heldLine(s.upstream.held));
   if (s.sync) lines.push(formatSync(s.sync, now));
   if (s.sync?.scrub) lines.push(...formatSecrets(s.sync.scrub, s.secretCheck, now, s.sync.full));
   // Releases never touch the LaunchAgent (launch.mjs, the plist, Threadbear
   // Runner.app); only Mike's install-runner.sh does.
-  if (u?.launcherChanged) lines.push(`${u.launcherReason ?? 'launch.mjs on main differs from the installed one.'} The user runs ${u.checkout ? `${u.checkout}/runner/` : 'runner/'}scripts/install-runner.sh once nothing is busy.`);
+  if (u?.launcherChanged) lines.push(`${u.launcherReason ?? 'launch.mjs on main differs from the installed one.'} Update it in the app's Updates panel stages it for the next login (or the runner does by itself, with the selfReinstall experiment).`);
   if (s.macScreen?.fullDiskAccess === false) lines.push('Threadbear Runner has no Full Disk Access here, so macOS can stop and wait for someone to answer a prompt. System Settings > Privacy & Security > Full Disk Access turns it on.');
   if (s.macScreen?.dialogs) lines.push(`${plural(s.macScreen.dialogs, 'dialog', 'dialogs')} waiting on this Mac's screen${s.macScreen.dialogsSince ? `, for ${duration(now - Date.parse(s.macScreen.dialogsSince))}` : ''}. A privacy prompt can hold up other apps until someone answers it.`);
-  return lines.join('\n') + '\n';
+  // Other runners' names and problems (their own heartbeats), thread titles
+  // and reasons are written by others: none of it reaches the terminal as
+  // escape sequences (Daybreak, 10 Nov).
+  return forTerminal(lines.join('\n') + '\n');
 }
+
+const oneLineOf = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
 // The Convex mirror (src/sync.ts), one line.
 function formatSync(y: NonNullable<RunnerStatus['sync']>, now: number): string {
@@ -466,14 +484,33 @@ function formatSync(y: NonNullable<RunnerStatus['sync']>, now: number): string {
   const behind = y.backend && y.backend.apiVersion < y.backend.expected ? `; its backend is older than this runner (API ${y.backend.apiVersion}, wants ${y.backend.expected}): deploy it with runner/scripts/deploy-backend.mjs` : '';
   const held = y.schedulesHeld ? `; ${y.schedulesHeld} schedule${y.schedulesHeld === 1 ? '' : 's'} too big (or taken) for this runner's key, so its schedules stay in schedules.json on this Mac (tb logs says which)` : '';
   const rotating = y.ownerKeyRotating ? '; RUNNER_KEY_NEXT is still set, so two main keys work: finish with tb runner rotate-owner --finish' : '';
-  const push = y.pushFailing ? `\n${pushFailingText(y.pushFailing)}` : '';
+  // A self-hosted backend can't send phone notifications (docs/self-hosting.md).
+  // A backend on 127.0.0.1 (setup --self-hosted --local): what that leaves out.
+  const local = localOnly(y.url) ? "\nOn this Mac only: the backend listens on 127.0.0.1, so no phone or other Mac can reach it, and the website and share links only open on this Mac (docs/self-hosting.md)." : '';
+  const push = y.pushOff ? "\nPhone notifications: off, as this backend can't send them (a self-hosted backend can't use the push relay)." : y.pushFailing ? `\n${pushFailingText(y.pushFailing)}` : '';
   const f = y.full;
   const full = f
     ? f.backendTooOld
       ? '\nFull sync: on, but the backend is too old to take tool output yet.'
       : `\nFull sync: on: ${plural(f.bodies, 'tool', 'tools')} (${Math.round(f.bytes / 1024)} KB) sent since this runner started, ${f.withheld} held back as they can hold secrets${f.unsent ? `, ${f.unsent} not sent` : ''}${f.pending ? `, ${f.pending} waiting` : ''}.`
     : '';
-  return `Convex mirror: on${where} as ${y.name ?? y.runnerId ?? 'this runner'}${last}${pending}${behind}${held}${rotating}${push}${full}`;
+  // An estimate from what this runner sent (convex-use.ts): a runner can't read
+  // its team's real usage, and the Free plan's limits are the team's.
+  const u = y.use;
+  const use = u
+    ? u.warning
+      ? `\n${u.warning}`
+      : now - Date.parse(u.since) < 86_400_000
+        // Its first day counts as a whole one (convex-use.ts), so a monthly
+        // figure from a few minutes reads far too low: say what's been sent.
+        ? `\nConvex use, from this runner: ${mbText(u.sent)} sent since ${new Date(u.since).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}; a monthly estimate comes after its first day.`
+        : `\nConvex use, estimated from this runner: about ${mbText(u.io)} of I/O a month and ${mbText(u.storage)} of stored tool output (Free has 1 GB and 0.5 GB).`
+    : '';
+  return `Convex mirror: on${where} as ${y.name ?? y.runnerId ?? 'this runner'}${last}${pending}${behind}${held}${rotating}${local}${push}${full}${use}`;
+}
+
+function mbText(bytes: number): string {
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 }
 
 // What stands between this runner's threads and the Convex deployment
@@ -500,31 +537,38 @@ export function formatSecrets(y: NonNullable<NonNullable<RunnerStatus['sync']>['
 
 // The runner following main by itself (src/update.ts), one line.
 function formatUpdate(u: NonNullable<RunnerStatus['update']>, now: number): string {
+  const label = u.followsOrigin ? "Following GitHub's main" : 'Following main';
   const checked = u.checkedAt ? `, checked ${duration(now - Date.parse(u.checkedAt))} ago` : '';
   const at = u.commit ? ` at ${u.commit.slice(0, 7)}` : '';
   switch (u.state) {
     case 'off':
-      return `Following main: off${u.reason ? ` (${u.reason})` : ''}`;
+      return `${label}: off${u.reason ? ` (${u.reason})` : ''}`;
     case 'checking':
-      return `Following main: checking it now`;
+      return `${label}: checking it now`;
     case 'available':
-      return `Following main: main${at}${u.subject ? ` (${u.subject})` : ''} is waiting for Install (askBeforeUpdating); \`tb rpc runner.installUpdate\` installs it`;
+      return `${label}: main${at}${u.subject ? ` (${u.subject})` : ''} is waiting for Install (askBeforeUpdating)`;
     case 'building':
-      return `Following main: building a release of main${at}`;
+      return `${label}: building a release of main${at}`;
     case 'waiting':
-      return `Following main: release ${u.release ?? '?'} of main${at} is built and starts on the pending restart`;
+      return `${label}: release ${u.release ?? '?'} of main${at} is built and starts on the pending restart`;
     case 'failed':
-      return `Following main: the build of main${at} failed${checked}: ${u.reason ?? 'unknown error'}${u.logFile ? ` (output in ${u.logFile})` : ''}`;
+      return `${label}: the build of main${at} failed${checked}: ${u.reason ?? 'unknown error'}${u.logFile ? ` (output in ${u.logFile})` : ''}`;
     default:
-      return `Following main: up to date${at}${checked}`;
+      return `${label}: up to date${at}${checked}`;
   }
+}
+
+// Mike's runner, when GitHub's checks keep main's tip from being today's
+// release (upstream.ts ciVerdict).
+function heldLine(h: { commit: string; why: string }): string {
+  return `Today's release is waiting: ${h.why} (${h.commit.slice(0, 8)})`;
 }
 
 // Mike's releases (src/upstream.ts): a line, then what's in a release
 // main doesn't have yet.
 export function formatUpstream(u: UpstreamStatus, now: number): string {
   const checked = u.checkedAt ? `, checked ${duration(now - Date.parse(u.checkedAt))} ago` : '';
-  const published = u.published ? `\nLast release tagged here: ${u.published.tag}` : '';
+  const published = (u.published ? `\nLast release tagged here: ${u.published.tag}` : '') + (u.held ? `\n${heldLine(u.held)}` : '');
   const r = u.release;
   switch (u.state) {
     case 'off':
@@ -538,8 +582,11 @@ export function formatUpstream(u: UpstreamStatus, now: number): string {
       const more = r.changes > r.subjects.length ? `\n  … and ${r.changes - r.subjects.length} more` : '';
       return [
         `Mike's releases: ${r.tag} has ${r.changes} change${r.changes === 1 ? '' : 's'} this copy's main doesn't${checked}`,
+        // Mike's plain-words notes first, when his runner wrote some.
+        ...(r.notes ?? []).flatMap((n) => [`  What changed in ${n.tag}:`, ...n.lines.map((l) => `    ${l}`)]),
+        ...(r.notes?.length ? ['  Every change:'] : []),
         ...r.subjects.map((x) => `  ${x}`),
-      ].join('\n') + more + `\nTo bring it in, follow docs/bringing-in-updates.md (or Bring them in, in the app's Updates panel).`;
+      ].join('\n') + more + `\nIts commit, signed with the pinned key: ${r.commit}. To bring it in, follow docs/bringing-in-updates.md and merge that commit (git merge ${r.commit}), or use Bring them in, in the app's Updates panel.`;
     }
     default:
       return `Mike's releases: up to date${r ? ` with ${r.tag}` : ''}${u.reason ? ` (${u.reason})` : ''}${checked}${published}`;
@@ -547,13 +594,13 @@ export function formatUpstream(u: UpstreamStatus, now: number): string {
 }
 
 function access(t: ThreadSummary): string {
-  return t.permissionMode === 'ask' ? 'asks before edits' : t.permissionMode === 'auto' ? 'auto' : 'full access';
+  return t.permissionMode === 'ask' ? 'asks before edits' : t.permissionMode === 'auto' ? 'auto' : t.permissionMode === 'plan' ? 'plan first' : 'full access';
 }
 
 // tb models: one row per model, the default starred, with its effort
 // levels; then what a new thread on the account runs on.
 export function formatModels(a: Account, defaults?: RunnerDefaults): string {
-  const lines = [`${a.id} (${a.provider === 'codex' ? 'Codex' : 'Claude'})`];
+  const lines = [`${a.id} (${providerName(a.provider)})`];
   const isDefault = (m: { id: string; model: string }) => a.defaultModel !== undefined && (m.id === a.defaultModel || m.model === a.defaultModel);
   if (!a.models?.length) lines.push("  The CLI hasn't been asked for its models yet.");
   for (const m of a.models ?? []) {
@@ -572,7 +619,7 @@ export function formatSelf(t: ThreadSummary): string {
     t.id,
     t.title,
     `Status: ${t.status}${t.live ? ', CLI live' : ''}`,
-    `Account: ${t.accountId} (${t.provider === 'codex' ? 'Codex' : 'Claude'}), ${t.model ? `model ${t.model}` : 'default model'}${t.modelInUse ? ` (${t.modelInUse})` : ''}, effort ${t.effort ?? 'default'}${t.effortInUse ? ` (${t.effortInUse})` : ''}, ${access(t)}`,
+    `Account: ${t.accountId} (${providerName(t.provider)}), ${t.model ? `model ${t.model}` : 'default model'}${t.modelInUse ? ` (${t.modelInUse})` : ''}, effort ${t.effort ?? 'default'}${t.effortInUse ? ` (${t.effortInUse})` : ''}, ${access(t)}`,
     `Folder: ${t.cwd}`,
     `Events: ${t.lastSeq}`,
   ];
@@ -710,6 +757,13 @@ export function formatThread(t: ThreadSummary, events: PersistedEvent[], opts: {
         lines.push('  Plan:');
         for (const x of e.entries) lines.push(`    [${x.status === 'completed' ? 'x' : x.status === 'in_progress' ? '>' : ' '}] ${x.text}`);
         break;
+      case 'plan.proposed':
+        lines.push('  Plan, waiting for approval:');
+        for (const l of e.text.split('\n')) lines.push(`    ${l}`);
+        break;
+      case 'plan.resolved':
+        lines.push(e.decision === 'go' ? '  (plan approved)' : '  (plan sent back)');
+        break;
       case 'turn.started':
         break;
       case 'turn.completed': {
@@ -843,7 +897,7 @@ async function runnerLogFile(cfg: Config): Promise<string | undefined> {
   let client: RunnerClient | undefined;
   let timer: NodeJS.Timeout | undefined;
   try {
-    client = new RunnerClient(url, readToken(cfg.home));
+    client = newTbClient(cfg, url);
     const c = client;
     const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error('timeout')), 1500)));
     const s = await Promise.race([c.opened.then(() => c.call<RunnerStatus>('runner.status')), timeout]);

@@ -19,6 +19,19 @@ export const shareField = v.object({
 
 // The phone's view of a thread, named as in docs/protocol.md's
 // ThreadSummary. Written on change, coalesced, never per token.
+// A reply button as a message row carries it (API 59, docs/protocol.md
+// "Reply buttons"): what the phone and website need to draw it, never the
+// brief or message behind it, which stay on the runner. target is the new
+// thread's folder name or the title of the thread it messages.
+export const messageButton = v.object({
+  id: v.string(),
+  title: v.string(),
+  kind: v.union(v.literal('start'), v.literal('send')),
+  target: v.optional(v.string()),
+  pressedThreadId: v.optional(v.string()),
+  failed: v.optional(v.string()),
+});
+
 export const threadFields = {
   threadId: v.string(),
   runnerId: v.string(),
@@ -48,6 +61,11 @@ export const threadFields = {
   // What Mike last said to it, one line: the row's "You: ..."
   // (docs/protocol.md, "What Mike last asked"). Since API 31.
   asked: v.optional(v.string()),
+  // The recap box's text, from API 70. The box went on 11 Nov; kept so rows that have it still load.
+  recap: v.optional(v.string()),
+  // The librarian's search words, space-separated: phone:search matches them
+  // (runner/src/keywords.ts). Since API 74.
+  keywords: v.optional(v.string()),
   archivedAt: v.optional(v.string()),
   // Mike starred it: the phone's Starred section. Since API 27.
   starredAt: v.optional(v.string()),
@@ -70,15 +88,61 @@ export const threadFields = {
         why: v.optional(v.string()),
         reply: v.optional(v.string()),
         options: v.optional(v.array(v.string())),
+        // What each option does if Mike picks it (end_turn's { label, does }),
+        // one per option: the Mac's relay card draws the answers as rows with
+        // these under them, as it does for its own runner's threads. Since API 64.
+        optionNotes: v.optional(v.array(v.string())),
         suggested: v.optional(v.number()),
         links: v.optional(v.array(v.object({ title: v.string(), url: v.string() }))),
         ticked: v.optional(v.boolean()),
+        // Run on the card's command (API 71). Taken out 14 Nov 2026: no runner sends it
+        // now, but rows from before can still have it, so it stays until a schema tidy.
+        run: v.optional(v.object({ command: v.string(), buttonId: v.string(), cwd: v.optional(v.string()), running: v.optional(v.boolean()), failed: v.optional(v.string()) })),
       }),
     ),
   ),
   asksSeq: v.optional(v.number()),
   // A finished turn's suggested follow-ups (end_turn's `next`), since API 14.
   next: v.optional(v.array(v.string())),
+  // The done card's loose ends (docs/protocol.md, "Loose ends"; experiment
+  // looseEnds), since API 73: what the runner found still open on a thread
+  // whose last turn needs nothing, for the phone's done card. kind is
+  // unlanded, uncommitted, unpushed, unmerged, thread, scheduled or open, and a later
+  // one shows as its text; threadId for a thread one, at (ISO) for a
+  // booked check-in.
+  looseEnds: v.optional(v.array(v.object({ kind: v.string(), text: v.string(), threadId: v.optional(v.string()), at: v.optional(v.string()) }))),
+  // The turn (its id's first 8 characters, as message rows have it) that
+  // the row's done-card fields describe, `review` and `looseEnds`, since
+  // API 76: another Mac's relay puts them on that turn's end only, not on an
+  // older one whose rows have come while the new turn's haven't yet.
+  cardTurn: v.optional(v.string()),
+  // Another lab's review of the last turn's change and what was done about
+  // each finding (docs/protocol.md, LabReviewLedger, the turn.completed's
+  // `review`), since API 76: while that turn is the last word, so another
+  // Mac draws its ledger row as this runner's does. Text scrubbed and cut.
+  review: v.optional(
+    v.object({
+      reviewer: v.string(),
+      independent: v.boolean(),
+      rounds: v.number(),
+      threadId: v.string(),
+      passed: v.boolean(),
+      unstructured: v.optional(v.boolean()),
+      unchecked: v.optional(v.boolean()),
+      findings: v.array(
+        v.object({
+          id: v.number(),
+          round: v.number(),
+          severity: v.string(),
+          claim: v.string(),
+          where: v.optional(v.string()),
+          case: v.optional(v.string()),
+          outcome: v.optional(v.string()),
+          note: v.optional(v.string()),
+        }),
+      ),
+    }),
+  ),
   // The thread's patch link buttons (url actions, docs/protocol.md
   // "Patches"), since API 28: the phone shows them and opens them itself.
   // icon is an SF Symbol.
@@ -106,6 +170,9 @@ export const threadFields = {
         title: v.string(),
         options: v.array(v.string()),
         inputSummary: v.optional(v.string()),
+        // Claude's ExitPlanMode card: the seq of the plan row it waits on
+        // (API 72), so the phone shows that plan and never an older one.
+        planSeq: v.optional(v.number()),
       }),
       v.object({
         approvalId: v.string(),
@@ -142,6 +209,9 @@ export const threadFields = {
 // is at the top of the phone's inbox.
 export const views = ['inbox', 'hibernating', 'den'] as const;
 
+// A move's states, in order (docs/protocol.md, "Moving a thread to another runner").
+export const moveStates = ['asking', 'ready', 'packing', 'unpacking', 'claimed', 'done', 'failed', 'cancelled'] as const;
+
 export default defineSchema({
   // One row per runner (the Mac, Tinker Desk later), written every minute.
   // A phone treats one not seen for 3 minutes as offline.
@@ -166,6 +236,10 @@ export default defineSchema({
     // runner tiles. On this row since it rarely changes; the figures have a
     // row of their own (runnerStats), read only by the Runners view.
     pressure: v.optional(v.string()),
+    // Set while this runner isn't following GitHub's main properly (API 67,
+    // runner/src/follow-origin.ts): why, in a sentence or two, for the main
+    // Mac's Updates panel and the canary.
+    followProblem: v.optional(v.string()),
     // Its active schedules have been copied to scheduleWakes (API 45), once.
     wakesSeeded: v.optional(v.boolean()),
     // How a Mac app reaches this runner to open one of its threads (API 12):
@@ -191,6 +265,18 @@ export default defineSchema({
     .index('by_hash', ['keyHash'])
     .index('by_runnerId', ['runnerId'])
     .index('by_revokedAt', ['revokedAt']),
+
+  // The logins each runner key's runner shares with the main Mac, by
+  // provider and email (lowercase), written by the owner key alone
+  // (sync:setRunnerLogins, `tb runner logins`). sync:sharedUsage goes by
+  // these, never by the accounts rows a runner key writes for itself, which
+  // say whatever that key likes (docs/protocol.md, "Runner keys").
+  runnerLogins: defineTable({
+    runnerId: v.string(),
+    provider: v.string(),
+    email: v.string(),
+    at: v.number(),
+  }).index('by_runnerId', ['runnerId']),
 
   // Runner ids the main key has named as its own (sync:addRunnerKey's
   // ownerRunnerId), so the audit can flag a runner key made for one.
@@ -225,6 +311,8 @@ export default defineSchema({
     startedBy: v.optional(v.object({ kind: v.string(), label: v.string(), icon: v.optional(v.string()), threadTitle: v.optional(v.string()), why: v.optional(v.string()) })),
     // What Mike last said to it, one line: the Mac row's "You: ...". Since API 32.
     asked: v.optional(v.string()),
+    recap: v.optional(v.string()), // the recap box's, gone 11 Nov; kept so old rows load
+    keywords: v.optional(v.string()), // the librarian's search words, since API 74
     // Since API 29: when the backend last wrote the row, so a watching
     // runner reads only rows changed since its last answer
     // (sync:threadIndexSince), and `deleted` marks a thread that's gone,
@@ -271,13 +359,21 @@ export default defineSchema({
     // What was uploaded with it: the hour's allowance counts these, which
     // stay a day whatever happens to the file.
     bytes: v.optional(v.number()),
+    // A move's chunk (moves.ts moveChunkUrl): outside the runner's picture
+    // allowances, bounded by the move instead, and gone when it ends.
+    moveId: v.optional(v.string()),
+    // Set when /runner/upload claims the ticket, before it reads the body
+    // (sync:claimUpload), and cleared when it finishes: only the request
+    // that claimed it can store a file with it (uploads.ts takeUpload).
+    claim: v.optional(v.string()),
   })
     .index('by_hash', ['ticketHash'])
+    .index('by_move', ['moveId'])
     .index('by_runner_issued', ['runnerId', 'issuedAt'])
     .index('by_issued', ['issuedAt']),
 
   // All a runner key's runner keeps in file storage, against its cap
-  // (sync:redeemUpload), less what's been deleted.
+  // (sync:finishUpload), less what's been deleted.
   // Also its message count (CAP.messages) and its pushes this minute.
   runnerStorage: defineTable({
     runnerId: v.string(),
@@ -287,6 +383,8 @@ export default defineSchema({
     messageBytes: v.optional(v.number()),
     // Its tool output's bytes (eventBodies), against CAP.bodyBytes.
     bodyBytes: v.optional(v.number()),
+    // messageBytes counted again from its rows (sync.ts recountMessageBytes), once.
+    messagesRecounted: v.optional(v.boolean()),
     pushMinute: v.optional(v.number()),
     pushes: v.optional(v.number()),
   }).index('by_runnerId', ['runnerId']),
@@ -301,11 +399,77 @@ export default defineSchema({
     at: v.number(),
     bytes: v.optional(v.number()),
     attachedAt: v.optional(v.number()),
+    // A move's chunk (moves.ts moveChunkUrl): charged to its runner like
+    // any upload, and deleted with the rest of the move's when it ends,
+    // whether or not movePacked ever named it.
+    moveId: v.optional(v.string()),
   })
     .index('by_storageId', ['storageId'])
-    // A runner's bytes uploaded in the last hour (sync:redeemUpload's cap).
+    .index('by_move', ['moveId'])
+    // A runner's bytes uploaded in the last hour (sync:finishUpload's cap).
     .index('by_runner_at', ['runnerId', 'at'])
     .index('by_unattached', ['attachedAt', 'at']),
+
+  // A phone's photo uploads (phone:imageUploadUrl, convex/http.ts
+  // /phone/upload): the one-use ticket, and once it's used the file it
+  // stored, so the photo is that phone token's. A command takes only its own
+  // token's photos, phone:discardImage deletes only those, and one never sent
+  // goes after a day (sync:pruneFiles). The rows stay a day whatever happens
+  // to the file, as the allowances count them (phone.ts PHONE_UPLOADS).
+  phoneUploads: defineTable({
+    ticketHash: v.string(),
+    tokenId: v.id('tokens'),
+    issuedAt: v.number(),
+    usedAt: v.optional(v.number()),
+    storageId: v.optional(v.id('_storage')),
+    bytes: v.optional(v.number()),
+    // The upload's claim, from before its body is read until it's stored (uploads.ts takeUpload).
+    claim: v.optional(v.string()),
+  })
+    .index('by_hash', ['ticketHash'])
+    .index('by_token_issued', ['tokenId', 'issuedAt'])
+    .index('by_storageId', ['storageId'])
+    .index('by_issued', ['issuedAt']),
+
+  // Pictures the main Mac's runner uploads for a message to another runner's
+  // thread (relay:pictureUploadUrl, convex/http.ts /relay/upload, API 63): the
+  // one-use ticket, and once used the file it stored. A command names only
+  // these (relay.ts commandPictures), relay:discardPictures deletes only
+  // these, and the rows go after a day with any file nothing names any more
+  // (sync:pruneFiles), so an upload that never went out doesn't stay.
+  relayUploads: defineTable({
+    ticketHash: v.string(),
+    issuedAt: v.number(),
+    usedAt: v.optional(v.number()),
+    storageId: v.optional(v.id('_storage')),
+    // The upload's claim, from before its body is read until it's stored (uploads.ts takeUpload).
+    claim: v.optional(v.string()),
+  })
+    .index('by_hash', ['ticketHash'])
+    .index('by_storageId', ['storageId'])
+    .index('by_issued', ['issuedAt']),
+
+  // The stored files a command names (its args.images), so whether a file is
+  // still on its way to a runner is one index read (sync.ts storageInUse)
+  // rather than a look through every waiting command. Written with the
+  // command (phone.ts queue); a finished command's go when it does (pruneOld).
+  // A thread id whose old rows are more than one mutation may read (a thread
+  // removed, or one the owner is taking over): they go in runs (sync.ts
+  // dropThreadRows), and nothing is written under the id meanwhile. A
+  // takeover (`moving`) goes through on the owner's next write once `done`.
+  threadClears: defineTable({
+    threadId: v.string(),
+    runnerId: v.string(),
+    moving: v.optional(v.boolean()),
+    done: v.optional(v.boolean()),
+  }).index('by_threadId', ['threadId']),
+
+  commandFiles: defineTable({
+    storageId: v.id('_storage'),
+    commandId: v.id('commands'),
+  })
+    .index('by_storageId', ['storageId'])
+    .index('by_commandId', ['commandId']),
 
   // pushedAt is the mirror's own: when a push last went out for the thread
   // (push.ts), kept across the runner's writes.
@@ -324,6 +488,9 @@ export default defineSchema({
     .index('by_threadId', ['threadId'])
     .index('by_share_slug', ['share.slug'])
     .index('by_runnerId', ['runnerId'])
+    // sync:sharedThreads: a runner's rows anyone with the link can read, which
+    // it checks against its own threads on every start and every hour.
+    .index('by_runner_share', ['runnerId', 'share.access'])
     // How many of a runner key's threads are in a view the phone reads whole (its cap).
     .index('by_runner_view', ['runnerId', 'view', 'lastActivityMs'])
     // setPresence finds held pushes with this, rather than reading every
@@ -332,7 +499,10 @@ export default defineSchema({
     .index('by_view_activity', ['view', 'lastActivityMs'])
     // phone:search, for archived threads older than the phone's den list.
     .searchIndex('search_title', { searchField: 'title', filterFields: ['view'] })
-    .searchIndex('search_preview', { searchField: 'preview', filterFields: ['view'] }),
+    .searchIndex('search_preview', { searchField: 'preview', filterFields: ['view'] })
+    // The librarian's search words (API 74), so "dentist" finds a thread
+    // about a wisdom tooth appointment.
+    .searchIndex('search_keywords', { searchField: 'keywords', filterFields: ['view'] }),
 
   // Every text message of every thread, and one line per tool call (role
   // "tool", since API 2; docs/setup-and-updates.md step 2). Tool output and
@@ -341,13 +511,22 @@ export default defineSchema({
   messages: defineTable({
     threadId: v.string(),
     seq: v.number(),
-    role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool')),
+    // "note" (since API 78): a runner's note that the thread's login ran
+    // out and it moved to another or is waiting for room. Only the other
+    // runners read those (relay.ts); the phone's and the shared page's
+    // queries leave them out, as a note names logins.
+    role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')),
     text: v.string(),
     origin: v.optional(v.string()),
     toolKind: v.optional(v.string()), // the protocol's ToolKind, for a tool row
     summary: v.optional(v.boolean()), // end_turn's bullets, the turn's reply (since API 14)
+    plan: v.optional(v.boolean()), // a Plan first plan in full, for the phone's plan card (since API 72)
+    // What became of that plan (its plan.resolved), sent again on its row
+    // once it's known, so another Mac's plan card says it (since API 76).
+    planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))),
     turn: v.optional(v.string()), // the start of its turn's id (since API 26)
     wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), // what finished and woke this turn, on its first row (since API 33)
+    buttons: v.optional(v.array(messageButton)), // the reply buttons its text links, as they are now (since API 59)
     at: v.string(),
     pagedAt: v.optional(v.number()),
     // The runner key's runner that wrote it, so past its message budget its
@@ -357,7 +536,11 @@ export default defineSchema({
     .index('by_thread_seq', ['threadId', 'seq'])
     .index('by_thread_pagedAt', ['threadId', 'pagedAt'])
     .index('by_pagedAt', ['pagedAt'])
-    .index('by_runnerId', ['runnerId']),
+    .index('by_runnerId', ['runnerId'])
+    // phone:search (API 74): a word said anywhere in a thread, not only its
+    // title or last reply. The rows are capped per runner (messageBytes), so
+    // this index is too: about the size of the text, tens of MB at most.
+    .searchIndex('search_text', { searchField: 'text' }),
 
   // What the phone asks a runner to do (step 3). The owning runner takes
   // pending ones for its runnerId (or "any"), applies them through the
@@ -366,7 +549,7 @@ export default defineSchema({
     runnerId: v.string(), // or "any"
     threadId: v.optional(v.string()),
     // interrupt and call (API 44) come only from the main Mac's runner (relay.ts queueCommand).
-    kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture')),
+    kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands')),
     args: v.any(),
     state: v.union(v.literal('pending'), v.literal('taken'), v.literal('done'), v.literal('failed')),
     note: v.optional(v.string()),
@@ -374,12 +557,81 @@ export default defineSchema({
     takenAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
     resultThreadId: v.optional(v.string()), // for create, once it lands
-    result: v.optional(v.string()), // a call's answer as JSON text (API 44), from an allow-listed method (relay.ts CALLS)
+    result: v.optional(v.string()), // a call's answer as JSON text (API 44), from an allow-listed method (relay.ts CALLS); a slashCommands list (API 62)
   })
     .index('by_runner_state', ['runnerId', 'state'])
     .index('by_state', ['state'])
+    // phone:waiting (API 57): a thread's messages its runner hasn't taken yet.
+    .index('by_thread_state', ['threadId', 'state'])
     // pruneOld: finished ones by when they finished.
-    .index('by_state_done', ['state', 'doneAt']),
+    .index('by_state_done', ['state', 'doneAt'])
+    // pruneOld: ones no runner took in COMMAND_KEEP_MS, by when they were made.
+    .index('by_state_created', ['state', 'createdAt']),
+
+  // A thread moving from one runner to another (docs/protocol.md, "Moving a
+  // thread to another runner", API 64). Only the owner key starts one; each
+  // step is the runner whose turn it is (moves.ts), and the switch itself
+  // (moveClaim) is the one mutation where the thread changes hands.
+  threadMoves: defineTable({
+    moveId: v.string(),
+    threadId: v.string(),
+    from: v.string(),
+    to: v.string(),
+    state: v.union(...moveStates.map((x) => v.literal(x))),
+    cwd: v.optional(v.string()), // what Mike picked; absent, T chooses
+    accountId: v.optional(v.string()),
+    info: v.optional(v.any()), // S's description of the thread (moveInfo), JSON at most 16 KB
+    plan: v.optional(v.any()), // T's answer (moveReady), JSON at most 16 KB
+    key: v.optional(v.string()), // T's sealing key, raw X25519 base64
+    chunks: v.optional(v.array(v.id('_storage'))),
+    sha256: v.optional(v.string()),
+    bytes: v.optional(v.number()),
+    note: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    frozenAt: v.optional(v.number()),
+    // When the last of its rows went to T (moves.ts rehomeRows): a claimed
+    // move ends only after, so a next move of the thread can't start while
+    // a page of this one is still to run (Daybreak, 15 Nov 2026).
+    rehomedAt: v.optional(v.number()),
+    // T said it's done (moveDone) before that: rehomeRows ends it then.
+    doneAsked: v.optional(v.boolean()),
+  })
+    .index('by_moveId', ['moveId'])
+    .index('by_thread', ['threadId', 'createdAt'])
+    .index('by_from', ['from', 'updatedAt'])
+    .index('by_to', ['to', 'updatedAt'])
+    .index('by_state', ['state', 'updatedAt']),
+
+  // A runner on a runner key asking for a new thread on another runner
+  // (docs/protocol.md, "Asking another runner"). It can't queue work there
+  // itself, so it files the whole request here, where nothing can change it
+  // after, and the main Mac shows Mike exactly this before its runner (the
+  // owner key) starts it. requestId is the card's approvalId.
+  runnerRequests: defineTable({
+    requestId: v.string(),
+    runnerId: v.string(), // who asked, from its key, never from the request
+    threadId: v.string(), // its thread that asked (one of its own)
+    target: v.string(), // the runner asked for, as the agent named it ("main", a name or an id)
+    text: v.string(),
+    title: v.optional(v.string()),
+    cwd: v.optional(v.string()),
+    model: v.optional(v.string()),
+    effort: v.optional(v.string()),
+    permissionMode: v.optional(v.string()),
+    why: v.optional(v.string()),
+    createdAt: v.number(),
+    // claimed: the main Mac's runner is starting it (so a retry can't start
+    // a second); closed: the asking runner gave up on it (its card expired,
+    // or was declined there), so it no longer counts against its cap.
+    state: v.union(v.literal('pending'), v.literal('claimed'), v.literal('allowed'), v.literal('denied'), v.literal('closed')),
+    // Once allowed: where it was started.
+    result: v.optional(v.object({ runnerId: v.string(), runnerName: v.string(), threadId: v.string() })),
+    decidedAt: v.optional(v.number()),
+  })
+    .index('by_requestId', ['requestId'])
+    .index('by_runnerId', ['runnerId'])
+    .index('by_runner_state', ['runnerId', 'state']),
 
   // Full sync (API 52, docs/full-convex.md step 4; sync.full in runner.json).
   // One row per tool call, under the seq of its one-line `messages` row, with
@@ -445,6 +697,23 @@ export default defineSchema({
     .index('by_hash', ['hash'])
     // The audit's live tokens, without reading revoked ones.
     .index('by_revokedAt', ['revokedAt']),
+
+  // One-use pairing codes (API 80, tokens.ts): what the Mac's QR code
+  // carries in place of a token. Only the code's SHA-256; the phone trades
+  // the code for a token with tokens:claim within ten minutes, once.
+  pairingCodes: defineTable({
+    hash: v.string(),
+    name: v.string(),
+    kind: v.union(v.literal('phone'), v.literal('browser')),
+    days: v.optional(v.number()),
+    createdAt: v.number(),
+    expiresAt: v.number(),
+    usedAt: v.optional(v.number()),
+    issuedBy: v.optional(v.string()),
+    ownerKeyPrint: v.optional(v.string()),
+  })
+    .index('by_hash', ['hash'])
+    .index('by_expiresAt', ['expiresAt']),
 
   // The runner's projects, schedules and accounts (docs/protocol.md), one
   // row each, replaced as a whole when the runner's list changes.
@@ -622,6 +891,8 @@ export default defineSchema({
     // Since API 51: a shell command its runner runs before each run; a run
     // whose check prints nothing is skipped (docs/protocol.md, Schedules).
     check: v.optional(v.string()),
+    // Since API 55: how long that check may take, in seconds.
+    checkTimeoutSecs: v.optional(v.number()),
     claim: v.optional(v.object({ holder: v.string(), until: v.number() })),
     runRequestedAt: v.optional(v.string()),
     // When what a runner reads last changed (API 48), for sync:schedulesSince.
@@ -640,6 +911,8 @@ export default defineSchema({
   // whole table when it's back anyway.
   scheduleGone: defineTable({ id: v.string(), runnerId: v.string(), at: v.number() })
     .index('by_at', ['at'])
+    // A gone id stays its runner's while this lasts (scheduleIdTaken).
+    .index('by_scheduleId', ['id'])
     .index('by_runner_at', ['runnerId', 'at']),
 
   // Pools shared by every runner (API 38, docs/protocol.md, "Pools"): one
@@ -691,6 +964,12 @@ export default defineSchema({
   // and report only while it's in the future.
   runnerWatch: defineTable({ until: v.number() }),
 
+  // One row: the order Mike put his runners in on the phone (API 56). A new
+  // thread from the phone starts on the first of them that's online, and so
+  // does one that names no runner (phone.ts mainRunner). Only a phone token
+  // sets it, so a runner key can never move itself up.
+  runnerOrder: defineTable({ runnerIds: v.array(v.string()) }),
+
   accounts: defineTable({
     runnerId: v.string(),
     id: v.string(),
@@ -734,7 +1013,16 @@ export default defineSchema({
     // The phone's own key for encrypting what goes through the push relay
     // (API 4): base64 of 32 bytes, made on the phone and sent only here.
     pushKey: v.optional(v.string()),
-  }).index('by_apnsToken', ['apnsToken']),
+    // "android" (API 66): apnsToken is the phone's Firebase token, and a push
+    // goes through the relay to Firebase. Absent: an Apple token.
+    platform: v.optional(v.literal('android')),
+  })
+    .index('by_apnsToken', ['apnsToken'])
+    // A token's phones: at most MAX_DEVICES_PER_TOKEN (phone:registerDevice),
+    // deleted a batch at a time once it's revoked (tokens.ts dropDevices).
+    .index('by_tokenId', ['tokenId', 'updatedAt'])
+    // Rows from before tokenId, by name (tokens.ts dropDevices).
+    .index('by_tokenName', ['tokenName', 'tokenId']),
 
   // The pictures of a shared thread (API 8), in file storage, uploaded by
   // the runner while the thread is shared and dropped when it stops

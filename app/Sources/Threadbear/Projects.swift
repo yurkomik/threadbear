@@ -47,7 +47,7 @@ extension AppModel {
 
     var openProject: Project? { openProjectId.flatMap(project) }
 
-    var projectCards: [ProjectCard] { ProjectCard.build(projectSections) }
+    var projectCards: [ProjectCard] { ProjectCard.build(projectSections, decisions: projectDecisionsOn) }
 
     /// Projects a thread could be put in: the live ones it isn't in.
     func projectsToAdd(_ thread: ThreadSummary) -> [Project] {
@@ -71,9 +71,53 @@ extension AppModel {
         showsLibrarianHome = true
     }
 
+    // MARK: A project's page tabs (projectDecisions experiment)
+
+    /// The open project's page is in tabs: Decisions and Project.
+    var projectTabsShowing: Bool { projectDecisionsOn && openProject != nil }
+
+    /// Decisions waiting in the project and its parts.
+    func projectDecisionCount(_ id: String) -> Int {
+        let built = projectSections
+        guard let section = built.sections.first(where: { $0.id == id }) else { return 0 }
+        return ProjectDecisions.count(built.threadsWithParts(section))
+    }
+
+    func projectTab(_ id: String) -> ProjectTab {
+        ProjectTabs.current(picked: projectTabsPicked[id], openedOn: projectTabsOpenedOn[id], decisions: projectDecisionCount(id))
+    }
+
+    /// Its page has just opened: the tab it opens on for this visit, unless
+    /// one was picked for it before.
+    func projectPageOpened(_ id: String) {
+        projectTabsOpenedOn[id] = ProjectTabs.opening(decisions: projectDecisionCount(id))
+    }
+
+    /// A tab picked: kept for the project while the app runs. Picking the
+    /// one showing changes nothing, so it isn't kept as a choice either
+    /// (Codex review: a press that did nothing later held the page there).
+    func pickProjectTab(_ id: String, _ tab: ProjectTab) {
+        guard tab != projectTab(id) else { return }
+        projectTabsPicked[id] = tab
+    }
+
+    /// Whether ⇧⌘[ (-1) or ⇧⌘] (1) has a tab to go to: they stop at the ends.
+    func canStepProjectTab(by delta: Int) -> Bool {
+        guard projectTabsShowing, let id = openProjectId else { return false }
+        let tab = projectTab(id)
+        return ProjectTabs.step(tab, by: delta) != tab
+    }
+
+    /// ⇧⌘[ and ⇧⌘] on a project's page.
+    func stepProjectTab(by delta: Int) {
+        guard canStepProjectTab(by: delta), let id = openProjectId else { return }
+        pickProjectTab(id, ProjectTabs.step(projectTab(id), by: delta))
+    }
+
     /// The project's page in the detail area. The sidebar stays where it is.
     func openProjectPage(_ id: String) {
         guard project(id) != nil else { return }
+        projectPageOpened(id)
         openProjectId = id
         showsProjectsHome = false
         showsLibrarianHome = false
@@ -82,15 +126,22 @@ extension AppModel {
 
     // MARK: Changing a project
 
-    /// Saves what's given. The reply goes in straight away;
-    /// `projects.updated` brings the whole list a moment later anyway.
+    /// Saves what's given. It shows at once and goes back if the runner
+    /// refuses, unless something else has changed it since. The reply goes
+    /// in straight away; `projects.updated` brings the whole list a moment
+    /// later anyway.
     func updateProject(_ id: String, _ update: ProjectUpdate) {
         guard let client else { return }
+        let before = project(id)
+        let guess = before.map { update.applied(to: $0) }
+        if let guess { replace(guess) }
         Task {
             do {
                 replace(try await client.updateProject(id, update))
             } catch {
+                if let before, project(id) == guess { replace(before) }
                 show(error)
+                loadProjects()
             }
         }
     }
@@ -102,37 +153,42 @@ extension AppModel {
     /// Asks for a folder and adds it: the project's patches load from it.
     func addProjectFolder(_ id: String) {
         guard let project = project(id) else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Add"
-        panel.message = "Add a folder to \(project.title)"
-        if let first = project.folders.first { panel.directoryURL = URL(fileURLWithPath: first).deletingLastPathComponent() }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let path = url.standardizedFileURL.path
-        guard !project.folders.contains(path) else { return }
-        updateProject(id, ProjectUpdate(folders: project.folders + [path]))
+        projectFilePicker.choose(configure: { panel in
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.prompt = "Add"
+            panel.message = "Add a folder to \(project.title)"
+            if let first = project.folders.first { panel.directoryURL = URL(fileURLWithPath: first).deletingLastPathComponent() }
+        }) { [weak self] url in
+            // The project may have changed while the picker was open.
+            guard let self, let url, let current = self.project(id) else { return }
+            let path = url.standardizedFileURL.path
+            guard !current.folders.contains(path) else { return }
+            self.updateProject(id, ProjectUpdate(folders: current.folders + [path]))
+        }
     }
 
     /// Asks for a picture and makes it the project's icon, which the
     /// librarian then leaves alone.
     func chooseProjectIcon(_ id: String) {
         guard let client, let project = project(id) else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .svg, .icns, .ico, .gif, .heic, .tiff]
-        panel.prompt = "Use"
-        panel.message = "Choose an icon for \(project.title)"
-        if let first = project.folders.first { panel.directoryURL = URL(fileURLWithPath: first) }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            do {
-                replace(try await client.setProjectIcon(id, path: url.standardizedFileURL.path))
-            } catch {
-                show(error)
+        projectFilePicker.choose(configure: { panel in
+            panel.canChooseDirectories = false
+            panel.canChooseFiles = true
+            panel.allowsMultipleSelection = false
+            panel.allowedContentTypes = [.png, .jpeg, .webP, .svg, .icns, .ico, .gif, .heic, .tiff]
+            panel.prompt = "Use"
+            panel.message = "Choose an icon for \(project.title)"
+            if let first = project.folders.first { panel.directoryURL = URL(fileURLWithPath: first) }
+        }) { [weak self] url in
+            guard let self, let url, self.project(id) != nil else { return }
+            self.whileBusy(BusyKey.projectIcon(id)) { [self] in
+                do {
+                    self.replace(try await client.setProjectIcon(id, path: url.standardizedFileURL.path))
+                } catch {
+                    self.show(error)
+                }
             }
         }
     }
@@ -140,7 +196,7 @@ extension AppModel {
     /// Back to the icon the librarian finds in the project's folders.
     func setProjectIconAutomatic(_ id: String) {
         guard let client else { return }
-        Task {
+        whileBusy(BusyKey.projectIcon(id)) { [self] in
             do {
                 replace(try await client.setProjectIcon(id))
             } catch {
@@ -149,12 +205,23 @@ extension AppModel {
         }
     }
 
-    /// Reads the project's Notion board again. Quiet when it fails: the
-    /// board shows the error itself.
+    /// Reads the project's Notion board again. Quiet when it fails on its
+    /// own: the board shows Notion's error itself. `force` is the refresh
+    /// button, whose icon spins and which says if the runner couldn't be asked.
     func refreshProjectTasks(_ id: String, force: Bool = false) {
         guard let client, project(id)?.notion != nil else { return }
-        Task {
-            if let project = try? await client.refreshProjectTasks(id, force: force) { replace(project) }
+        guard force else {
+            Task {
+                if let project = try? await client.refreshProjectTasks(id) { replace(project) }
+            }
+            return
+        }
+        whileBusy(BusyKey.projectTasks(id)) { [self] in
+            do {
+                replace(try await client.refreshProjectTasks(id, force: true))
+            } catch {
+                show(error)
+            }
         }
     }
 
@@ -191,13 +258,25 @@ extension AppModel {
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        confirmedDelete(id, client: client)
+    }
+
+    /// Gone at once, and back where it was if the runner refuses.
+    func confirmedDelete(_ id: String, client: RPCClient) {
+        guard let project = project(id), let index = projects.firstIndex(where: { $0.id == id }) else { return }
+        let wasOpen = openProjectId == id
+        projects.remove(at: index)
+        if wasOpen { openProjectId = nil }
         Task {
             do {
                 try await client.deleteProject(id)
                 projects.removeAll { $0.id == id }
-                if openProjectId == id { openProjectId = nil }
             } catch {
+                if self.project(id) == nil { projects.insert(project, at: min(index, projects.count)) }
+                if wasOpen, openProjectId == nil { openProjectId = id }
                 show(error)
+                // It may have gone through and only the reply been lost.
+                loadProjects()
             }
         }
     }
@@ -211,14 +290,33 @@ extension AppModel {
         alert.addButton(withTitle: "Merge")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        confirmedMerge(id, into: intoId, client: client)
+    }
+
+    /// This one goes at once, and its page becomes the other's, with its
+    /// folders and threads counted there; the reply has the joined notes.
+    /// A refusal puts both back.
+    func confirmedMerge(_ id: String, into intoId: String, client: RPCClient) {
+        guard let project = project(id), let into = self.project(intoId), let index = projects.firstIndex(where: { $0.id == id }) else { return }
+        var guess = into
+        guess.folders += project.folders.filter { !into.folders.contains($0) }
+        guess.threadCount += project.threadCount
+        let wasOpen = openProjectId == id
+        projects.remove(at: index)
+        replace(guess)
+        if wasOpen { openProjectId = intoId }
         Task {
             do {
                 let kept = try await client.mergeProject(id, into: intoId)
                 projects.removeAll { $0.id == id }
                 replace(kept)
-                if openProjectId == id { openProjectId = kept.id }
             } catch {
+                if self.project(id) == nil { projects.insert(project, at: min(index, projects.count)) }
+                if self.project(intoId) == guess { replace(into) }
+                if wasOpen, openProjectId == intoId { openProjectId = id }
                 show(error)
+                // It may have gone through and only the reply been lost.
+                loadProjects()
             }
         }
     }
@@ -227,13 +325,18 @@ extension AppModel {
 
     /// What Mike does by hand: an added project is pinned (so this also
     /// keeps a thread the librarian put somewhere), and a removed one is
-    /// never put back.
+    /// never put back. The chips and menus change at once, and change back
+    /// if the runner refuses.
     func setProjects(_ threadId: String, add: [String] = [], remove: [String] = []) {
         guard let client else { return }
+        let before = threads[threadId]?.projects
+        let guess = before?.changing(add: add, remove: remove) { self.project($0)?.title }
+        if let guess { threads[threadId]?.projects = guess }
         Task {
             do {
                 threads[threadId] = try await client.setThreadProjects(threadId, add: add, remove: remove)
             } catch {
+                if let before, threads[threadId]?.projects == guess { threads[threadId]?.projects = before }
                 show(error)
             }
         }
@@ -243,7 +346,7 @@ extension AppModel {
     /// folder goes in too, unless it's the default folder, which is
     /// everyone's scratch space (misc) rather than a project's.
     func newProject(with threadId: String?) {
-        guard let client else { return }
+        guard let client, !isBusy(BusyKey.newProject) else { return }
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         field.placeholderString = "Name"
         let alert = NSAlert()
@@ -261,7 +364,8 @@ extension AppModel {
            URL(fileURLWithPath: cwd).standardizedFileURL != URL(fileURLWithPath: defaults.cwd).standardizedFileURL {
             folders = [cwd]
         }
-        Task {
+        // From a thread's menu there's no button to spin.
+        whileBusy(BusyKey.newProject, note: threadId == nil ? nil : "Making \(title)…") { [self] in
             do {
                 let project = try await client.createProject(NewProjectRequest(title: title, folders: folders, threadIds: threadId.map { [$0] } ?? []))
                 replace(project)
@@ -274,12 +378,19 @@ extension AppModel {
 
     // MARK: The librarian
 
+    /// Shows at once (a switch that snapped back until the reply looked
+    /// refused), and goes back if the runner refuses. The controls wait for
+    /// one to land before taking another, as with a schedule's pause.
     func setLibrarianPaused(_ paused: Bool) {
-        guard let client else { return }
-        Task {
+        guard let client, !isBusy(BusyKey.pauseLibrarian) else { return }
+        let before = librarian
+        let guess = before?.setting(paused: paused)
+        if let guess { librarian = guess }
+        whileBusy(BusyKey.pauseLibrarian) { [self] in
             do {
                 librarian = try await client.updateLibrarian(paused: paused)
             } catch {
+                if librarian == guess { librarian = before }
                 show(error)
             }
         }
@@ -289,7 +400,8 @@ extension AppModel {
     /// looked at.
     func runLibrarian(threadId: String? = nil) {
         guard let client else { return }
-        Task {
+        // From a thread's menu there's no button to spin.
+        whileBusy(BusyKey.runLibrarian(threadId), note: threadId == nil ? nil : "Asking the librarian to look…") { [self] in
             do {
                 librarian = try await client.runLibrarian(threadId: threadId)
             } catch {

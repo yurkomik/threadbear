@@ -226,6 +226,103 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(composer.string, "`\(video.standardizedFileURL.path)` ")
     }
 
+    /// Letting a file go anywhere over the thread gives it to the composer,
+    /// as only the box took it before (Jamie Turner, 6 Nov).
+    @MainActor func testAFileDroppedOnTheTranscriptGoesToTheComposer() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-drop-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let video = folder.appendingPathComponent("clip.mp4")
+        try Data("not really a movie".utf8).write(to: video)
+        let board = NSPasteboard(name: NSPasteboard.Name("transcript-drop-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([video as NSURL])
+
+        let (window, parent, composer) = composerInWindow()
+        defer { window.close() }
+        let handle = ComposerHandle()
+        let controller = TranscriptController()
+        let host = TranscriptHost(controller: controller, ghost: false)
+        host.frame = parent.bounds
+        parent.addSubview(host)
+        XCTAssertTrue(host.registeredDraggedTypes.contains(.fileURL))
+        let outside = FakeDrag(pasteboard: board, window: window, location: .zero)
+
+        // No composer (a sub-agent's transcript): nowhere for it to go.
+        XCTAssertEqual(host.draggingEntered(outside), [])
+        XCTAssertFalse(host.performDragOperation(outside))
+
+        handle.textView = composer
+        controller.composerHandle = handle
+        // A file being dragged out of the app, let go back over the thread, stays out.
+        let fromThisApp = FakeDrag(pasteboard: board, window: window, location: .zero, source: FileDrag.Source.shared)
+        XCTAssertEqual(host.draggingEntered(fromThisApp), [])
+        XCTAssertFalse(host.performDragOperation(fromThisApp))
+        XCTAssertEqual(composer.string, "")
+
+        XCTAssertEqual(host.draggingEntered(outside), .copy)
+        XCTAssertEqual(host.draggingUpdated(outside), .copy)
+        XCTAssertEqual(host.subviews.count, 2, "the mark shows over the transcript")
+        XCTAssertTrue(host.performDragOperation(outside))
+        XCTAssertEqual(host.subviews.count, 1, "and goes with the drop")
+        XCTAssertEqual(composer.string, "`\(video.standardizedFileURL.path)` ")
+        XCTAssertTrue(window.firstResponder === composer)
+
+        // Words dragged in aren't files, so they aren't for the thread.
+        board.clearContents()
+        board.setString("hello", forType: .string)
+        XCTAssertEqual(host.draggingEntered(outside), [])
+    }
+
+    /// A thread dragged out of the sidebar and let go over the open thread
+    /// goes into its message as the thread's chip, as pasting its id does
+    /// (Mike, 6 Nov). The drag starts in this app, unlike a file's.
+    @MainActor func testAThreadDroppedOnTheTranscriptGoesInAsItsChip() throws {
+        let id = "th_drag_\(UUID().uuidString.prefix(6))"
+        AppModel.shared.threads[id] = ThreadSummary(id: id, title: "Fix the sidebar", accountId: "claude-main")
+        defer { AppModel.shared.threads[id] = nil }
+        let board = NSPasteboard(name: NSPasteboard.Name("thread-drop-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString(id, forType: .string)
+
+        let (window, parent, composer) = composerInWindow()
+        defer { window.close() }
+        composer.string = "Look at "
+        composer.setSelectedRange(NSRange(location: 8, length: 0))
+        let handle = ComposerHandle()
+        handle.textView = composer
+        let controller = TranscriptController()
+        controller.composerHandle = handle
+        let host = TranscriptHost(controller: controller, ghost: false)
+        host.frame = parent.bounds
+        parent.addSubview(host)
+        XCTAssertTrue(host.registeredDraggedTypes.contains(.string))
+
+        let drag = FakeDrag(pasteboard: board, window: window, location: .zero, source: ThreadDrag.Source(ended: {}))
+        XCTAssertEqual(host.draggingEntered(drag), .copy)
+        XCTAssertTrue(host.performDragOperation(drag))
+        XCTAssertEqual(composer.draftNow.text, "Look at [Fix the sidebar](thread:\(id))")
+        XCTAssertTrue(window.firstResponder === composer)
+
+        // An id of a thread this Mac doesn't know is only words.
+        board.clearContents()
+        board.setString("th_nobody", forType: .string)
+        XCTAssertEqual(host.draggingEntered(drag), [])
+    }
+
+    /// Nothing in a transcript row signs up for drags, or a file let go over
+    /// it would stop there and never reach the transcript. A row's icon (an
+    /// NSImageView) did.
+    @MainActor func testTranscriptRowsLeaveDropsToTheTranscript() {
+        XCTAssertTrue(Symbols.makeView().registeredDraggedTypes.isEmpty, "a row's icon")
+        XCTAssertTrue(BackgroundRowCell(frame: .zero).bear.registeredDraggedTypes.isEmpty, "the background-work bear")
+        let text = TranscriptTextView()
+        text.isEditable = false
+        XCTAssertTrue(text.registeredDraggedTypes.isEmpty, "a row's words")
+    }
+
     /// A picture dropped from a temp folder goes to the runner as a copy, as
     /// a screenshot thumbnail's file is deleted as the drop ends (issue #2).
     func testAPictureFromATempFolderIsKept() throws {
@@ -325,6 +422,19 @@ final class QuestionAnswerTests: XCTestCase {
         let request = QuestionRequest(approvalId: "q1", questions: [colour, size])
         let answers = QuestionRowCell.answers(for: request, chosen: [:], typed: "Medium")
         XCTAssertEqual(answers, ["Which size?": "Medium"])
+    }
+
+    /// A long option description wraps and the card grows to fit it,
+    /// rather than cutting it off at one line.
+    func testLongOptionDescriptionsWrap() {
+        func height(_ description: String) -> CGFloat {
+            let question = Question(question: "Which?", options: [QuestionOption(label: "Lean", description: description)])
+            let row = TranscriptRow(id: "q", seq: 1, content: .question(QuestionItem(request: QuestionRequest(approvalId: "q1", questions: [question]))))
+            return RowRenderer.render(row, expanded: false, tableWidth: 500, measurer: TextMeasurer()).height
+        }
+        let short = height("Keep the four.")
+        let long = height(String(repeating: "Keep the workflow skills and add the security check. ", count: 6))
+        XCTAssertGreaterThan(long, short + RowMetrics.optionDescription * 2)
     }
 }
 
@@ -461,6 +571,13 @@ final class DraftTests: XCTestCase {
         super.setUp()
         // AppModel reads NSApp in places.
         _ = NSApplication.shared
+        // A mode picked in one test would be the next one's starting mode.
+        UserDefaults.standard.removeObject(forKey: AppModel.lastPermissionKey)
+    }
+
+    override func tearDown() {
+        UserDefaults.standard.removeObject(forKey: AppModel.lastPermissionKey)
+        super.tearDown()
     }
 
     func testSendingWhileDisconnectedKeepsTheDraft() {
@@ -488,9 +605,23 @@ final class DraftTests: XCTestCase {
         XCTAssertEqual(app.errorMessage, "Busy")
     }
 
-    /// The folder, "Ask before edits" and a picked account were for the
-    /// one thread; the model and effort are what the next thread starts on
-    /// too, and survive a relaunch. The account used becomes the last-used
+    /// A new schedule runs its threads on the composer's mode, Auto
+    /// included, rather than Auto turning into Ask.
+    func testNewScheduleTakesTheComposersPermission() {
+        let app = AppModel()
+        app.newSchedule(from: nil)
+        XCTAssertEqual(app.scheduleEditor?.permissionMode, .full)
+        app.newThreadPermission = .auto
+        app.newSchedule(from: nil)
+        XCTAssertEqual(app.scheduleEditor?.permissionMode, .auto)
+        app.newThreadPermission = .ask
+        app.newSchedule(from: nil)
+        XCTAssertEqual(app.scheduleEditor?.permissionMode, .ask)
+    }
+
+    /// The folder and a picked account were for the one thread; the model,
+    /// effort and mode ("Ask before edits") are what the next thread starts
+    /// on too, and survive a relaunch. The account used becomes the last-used
     /// one, which the next pick starts from.
     func testNewThreadSettingsAfterCreatingOne() async throws {
         defer {
@@ -516,7 +647,7 @@ final class DraftTests: XCTestCase {
         }
         XCTAssertEqual(app.selection, "th_new")
         XCTAssertNil(app.newThreadCwd)
-        XCTAssertEqual(app.newThreadPermission, .auto)
+        XCTAssertEqual(app.newThreadPermission, .ask, "the mode sticks")
         XCTAssertNil(app.newThreadAccount, "a picked account is for that draft only")
         XCTAssertEqual(app.lastAccountId, "claude-3")
         XCTAssertEqual(app.newThreadAccountId, "claude-3", "with no usage known, the last-used one")
@@ -529,6 +660,57 @@ final class DraftTests: XCTestCase {
         app.setModel("th_new", nil)
         XCTAssertEqual(AppModel().newThreadEffort, "max")
         XCTAssertNil(AppModel().newThreadModel)
+    }
+
+    /// The composer starts on the runner's default mode (Auto on a new
+    /// install), or Full access with a runner that has none, until a mode is
+    /// picked: then the next thread starts on that one too, as the model
+    /// does, but never on Plan first.
+    func testNewThreadStartsOnTheModeLastPicked() async throws {
+        UserDefaults.standard.removeObject(forKey: AppModel.lastPermissionKey)
+        defer {
+            UserDefaults.standard.removeObject(forKey: AppModel.lastAccountKey)
+            UserDefaults.standard.removeObject(forKey: AppModel.lastPermissionKey)
+        }
+        let app = AppModel()
+        XCTAssertEqual(app.newThreadPermission, .full, "a runner with no default, or one that hasn't said")
+        app.defaults = RunnerDefaults(cwd: "/w", accountId: "claude-3", permissionMode: .auto)
+        XCTAssertEqual(app.newThreadPermission, .auto)
+        let transport = RefusingTransport()
+        transport.createdThread = true
+        let client = RPCClient(transport: transport)
+        try await client.start()
+        app.useClientForTesting(client)
+        app.newThreadPermission = .ask
+        XCTAssertEqual(app.newThreadRequest(text: "x", images: []).permissionMode, .ask)
+        app.drafts["new"] = Draft(text: "Start something")
+        app.send(threadId: nil)
+        for _ in 0..<200 where app.selection == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(app.selection, "th_new")
+        XCTAssertEqual(app.newThreadPermission, .ask, "the mode picked last, not the runner's default")
+        XCTAssertNil(app.newThreadPermissionPick)
+        XCTAssertEqual(app.newThreadRequest(text: "x", images: []).permissionMode, .ask, "and that's what the next one sends")
+        XCTAssertEqual(AppModel().newThreadPermission, .ask, "kept across launches")
+        app.newThreadPermission = .plan
+        XCTAssertEqual(app.lastPermission, .ask, "Plan first is for one task")
+    }
+
+    /// A runner whose default mode this app doesn't know: the composer says
+    /// so rather than Full access, a new thread leaves the mode out so the
+    /// runner starts it on that default, and a schedule made from it asks.
+    func testUnknownRunnerDefaultModeIsNotFullAccess() {
+        UserDefaults.standard.removeObject(forKey: AppModel.lastPermissionKey)
+        defer { UserDefaults.standard.removeObject(forKey: AppModel.lastAccountKey) }
+        let app = AppModel()
+        app.defaults = try! JSONDecoder().decode(RunnerDefaults.self, from: Data(#"{"cwd":"/w","accountId":"claude-3","permissionMode":"sandboxed"}"#.utf8))
+        XCTAssertEqual(app.newThreadPermission, .unknown)
+        XCTAssertNil(app.newThreadRequest(text: "x", images: []).permissionMode)
+        app.newSchedule(from: nil)
+        XCTAssertEqual(app.scheduleEditor?.permissionMode.sent, .ask)
+        app.newThreadPermission = .full
+        XCTAssertEqual(app.newThreadRequest(text: "x", images: []).permissionMode, .full, "a mode picked is still sent")
     }
 
     /// A Codex pick doesn't become the next Claude thread's model, and the
@@ -722,7 +904,7 @@ final class AutomationTests: XCTestCase {
                 AppDump.Section(name: "Running", threads: []),
             ], snoozed: 0, archived: 2),
             selection: AppDump.Thread(id: "th1", title: "Fix it", status: "idle", needsYou: false, unread: false, hovered: false),
-            composer: AppDump.Composer(draft: "th1", text: "hello", images: 0, cwd: "/w", account: "claude-3", model: "default (the runner's, claude-haiku-5-5)", ask: true),
+            composer: AppDump.Composer(draft: "th1", text: "hello", images: 0, cwd: "/w", account: "claude-3", model: "default (the runner's, claude-haiku-5-5)", ask: true, mode: .ask),
             transcript: AppDump.Transcript(threadId: "th1", state: "loaded", hasMoreAbove: false, atBottom: true, rows: [
                 AppDump.Row(id: "u:1", kind: "user", height: 64, expanded: nil, inGroup: false, onScreen: false, seq: 1, turn: "t1", text: "Fix it"),
                 AppDump.Row(id: "g:r:r1", kind: "group", height: 32, expanded: true, inGroup: false, onScreen: true, seq: 2, turn: "t1", text: "Ran a command"),
@@ -794,7 +976,9 @@ private final class FakeDrag: NSObject, NSDraggingInfo {
     let draggingPasteboard: NSPasteboard
     let draggingDestinationWindow: NSWindow?
     let draggingLocation: NSPoint
-    init(pasteboard: NSPasteboard, window: NSWindow, location: NSPoint) {
+    let draggingSource: Any?
+    init(pasteboard: NSPasteboard, window: NSWindow, location: NSPoint, source: Any? = nil) {
+        draggingSource = source
         draggingPasteboard = pasteboard
         draggingDestinationWindow = window
         draggingLocation = location
@@ -802,7 +986,6 @@ private final class FakeDrag: NSObject, NSDraggingInfo {
     var draggingSourceOperationMask: NSDragOperation { .copy }
     var draggedImageLocation: NSPoint { draggingLocation }
     var draggedImage: NSImage? { nil }
-    var draggingSource: Any? { nil }
     var draggingSequenceNumber: Int { 1 }
     func slideDraggedImage(to screenPoint: NSPoint) {}
     var draggingFormation: NSDraggingFormation = .default

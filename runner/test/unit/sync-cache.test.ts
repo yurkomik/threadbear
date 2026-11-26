@@ -1,12 +1,12 @@
 // What the mirror writes again when a runner restarts, and the writes it now
 // leaves out (docs/convex-backend.md, "Usage and the free plan"). The cost was
-// real: 12 to 15 starts a day, each rewriting all of Mike's 710 thread rows.
+// real: 12 to 15 starts a day, each rewriting all of Alex's 710 thread rows.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
-import { ConvexSync, BACKEND_API_VERSION, HEARTBEAT_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, BACKEND_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, type ThreadDoc } from '../../src/sync.ts';
 import { loadSyncCache, SYNC_CACHE_MAX_AGE_MS } from '../../src/sync-cache.ts';
 import { nullLogger } from '../../src/log.ts';
 
@@ -25,6 +25,10 @@ function setup(opts: { apiVersion?: number; firstSeen?: () => boolean; heads?: {
   const icon: { value?: string } = {};
   const rejectIcon = { value: false };
   const apiVersion = { value: opts.apiVersion ?? BACKEND_API_VERSION };
+  // The mirror's rows shared by link (sync:sharedThreads), and the threads
+  // still finishing on the release before (a handover).
+  const shared = { value: [] as string[] };
+  const elsewhere = new Set<string>();
   const make = () =>
     new ConvexSync({
       config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1', ...(icon.value ? { icon: icon.value } : {}) },
@@ -38,6 +42,8 @@ function setup(opts: { apiVersion?: number; firstSeen?: () => boolean; heads?: {
       statePath,
       home: h.home,
       subscriber: { subscribe: () => () => {}, close: async () => {} },
+      elsewhere: (id) => elsewhere.has(id),
+      elsewhereIds: () => [...elsewhere],
       post: async (kind, fn, args) => {
         calls.push({ kind, fn, args });
         if (fn === failing.value) throw new Error('down');
@@ -49,12 +55,13 @@ function setup(opts: { apiVersion?: number; firstSeen?: () => boolean; heads?: {
           return { apiVersion: apiVersion.value, ...(firstSeen.value || opts.firstSeen?.() ? { firstSeen: true } : {}) };
         }
         if (fn === 'sync:messageHeads') return opts.heads ?? [];
+        if (fn === 'sync:sharedThreads') return shared.value;
         return null;
       },
     });
   const named = (fn: string) => calls.filter((c) => c.fn === fn);
   const docs = () => named('sync:upsertThreads').flatMap((c) => c.args.threads as ThreadDoc[]);
-  return { h, make, calls, named, docs, cachePath, firstSeen, failing, holdRemove, holdUpsert, failUpsert, icon, rejectIcon, apiVersion };
+  return { h, make, calls, named, docs, cachePath, firstSeen, failing, holdRemove, holdUpsert, failUpsert, icon, rejectIcon, apiVersion, shared, elsewhere };
 }
 
 const settle = async () => {
@@ -679,5 +686,293 @@ test('a row with a secret in it is not written again by a restart', async () => 
   await again.flushNow();
   assert.deepEqual(s.named('sync:upsertThreads'), []);
   assert.deepEqual(s.named('sync:appendMessages'), []);
+  await again.stop();
+});
+
+// Daybreak, 6 Nov 2026 ("Cached restarts leave deleted shared threads publicly
+// accessible"): a shared thread deleted while sync was off never reached the
+// mirror's removals, and a start from the file skipped the prune, so its link
+// stayed readable by anyone with the slug.
+test('a thread deleted while sync was off is taken out of the mirror by a start from the file', async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'private', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const kept = s.h.runner.create({ text: 'kept', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.runner.share(t.id, { access: 'link' });
+  await firstStart(s);
+  assert.ok(s.docs().some((d) => d.threadId === t.id && d.share?.access === 'link'));
+  // Sync off (nothing listening), the thread deleted.
+  s.h.runner.delete(t.id);
+  s.shared.value = [t.id];
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await again.flushNow();
+  await again.flushNow();
+  assert.deepEqual(s.named('sync:removeThreads'), [], 'not straight away: it may be between releases');
+  s.h.clock.advance(MISSING_GRACE_MS);
+  await settle();
+  await again.flushNow();
+  assert.ok(s.named('sync:removeThreads').some((c) => (c.args.threadIds as string[]).includes(t.id)), 'its row goes');
+  assert.ok(!s.named('sync:removeThreads').some((c) => (c.args.threadIds as string[]).includes(kept.id)));
+  await again.stop();
+  const c = loadSyncCache(s.cachePath, { url: 'https://x.convex.cloud', runnerId: 'r1', now: s.h.clock.now() })!;
+  assert.equal(c.threads[t.id], undefined, 'and the file no longer says the mirror has it');
+});
+
+test("a thread finishing on the release before isn't taken out for not being here yet", async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'busy', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.runner.share(t.id, { access: 'link' });
+  await firstStart(s);
+  const row = s.h.runner.get(t.id);
+  s.h.runner.delete(t.id);
+  s.elsewhere.add(t.id);
+  s.shared.value = [t.id];
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await again.flushNow();
+  await again.flushNow();
+  assert.deepEqual(s.named('sync:removeThreads'), []);
+  assert.deepEqual(s.named('sync:upsertThreads'), []);
+  s.h.clock.advance(MISSING_GRACE_MS);
+  await settle();
+  await again.flushNow();
+  assert.deepEqual(s.named('sync:removeThreads'), []);
+  s.h.runner.publish({ method: 'thread.updated', params: { thread: row } });
+  await again.stop();
+});
+
+// From the cross-lab review (Codex, 7 Nov 2026): a draining release whose
+// connection drops is let go of a few seconds before its threads are taken in,
+// so a thread can be neither here nor elsewhere for a moment. Its row (and its
+// messages) wait out MISSING_GRACE_MS, and it turning up cancels that.
+test("a thread missing for a moment at a start from the file isn't taken out", async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'between releases', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.runner.share(t.id, { access: 'link' });
+  await firstStart(s);
+  const row = s.h.runner.get(t.id);
+  s.h.runner.delete(t.id);
+  s.shared.value = [t.id];
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await again.flushNow();
+  s.h.clock.advance(10_000);
+  s.h.runner.publish({ method: 'thread.updated', params: { thread: row } });
+  await settle();
+  s.h.clock.advance(MISSING_GRACE_MS);
+  await settle();
+  await again.flushNow();
+  assert.deepEqual(s.named('sync:removeThreads'), []);
+  await again.stop();
+});
+
+test("a full write's prune keeps the threads finishing on the release before", async () => {
+  const s = setup();
+  const here = s.h.runner.create({ text: 'here', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.elsewhere.add('busy-on-the-old-release');
+  const sync = s.make();
+  sync.start();
+  await settle();
+  await sync.flushNow();
+  const keep = s.named('sync:prune')[0]?.args.keep as string[];
+  assert.ok(keep.includes(here.id) && keep.includes('busy-on-the-old-release'), JSON.stringify(keep));
+  await sync.stop();
+});
+
+// The same leak from the other side: the mirror has a link the runner stopped
+// (its write lost after it landed, or never sent), and the file says "off" went.
+for (const start of ['from the file', 'in full'] as const) {
+  test(`a share the mirror still has is stopped by the next start, ${start}, and every hour after`, async () => {
+    const s = setup();
+    const t = s.h.runner.create({ text: 'private', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    s.h.runner.share(t.id, { access: 'link' });
+    s.h.runner.share(t.id, { access: 'off' });
+    await firstStart(s);
+    if (start === 'in full') fs.rmSync(s.cachePath);
+    s.shared.value = [t.id];
+    s.calls.length = 0;
+    const again = s.make();
+    again.start();
+    await settle();
+    s.h.clock.advance(SETTLE_MS);
+    await settle();
+    await again.flushNow();
+    await again.flushNow();
+    const offs = () => s.docs().filter((d) => d.threadId === t.id && d.share?.access === 'off').length;
+    assert.ok(offs() >= 1, 'its row goes again, off');
+    // Still running, it happens again (a write lost meanwhile): the hourly check finds it.
+    s.calls.length = 0;
+    s.h.clock.advance(61 * 60_000);
+    await settle();
+    await again.flushNow();
+    await again.flushNow();
+    assert.equal(s.named('sync:sharedThreads').length, 1, 'checked again within the hour');
+    assert.ok(offs() >= 1, "written off again");
+    await again.stop();
+  });
+}
+
+// A handover stops the old release's sync at once, while a busy thread it
+// keeps goes on writing; the new release hears that thread's events only
+// from when it connects (Peers subscribes from the end). What the thread
+// wrote in between went up nowhere, and the thread's head then moved past
+// the gap with its next message, so the phone, the website and other Macs
+// never saw those rows (13 Nov 2026, the implicit state machines scan).
+// Once the thread comes across, what's after the head the old release
+// left goes up again.
+test('a thread kept by the release before has what it wrote during the handover sent once it comes across', async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'busy', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  await firstStart(s);
+  // Written on the old release after its sync stopped.
+  s.h.runner.send(t.id, 'written during the handover');
+  await settle();
+  // The new release starts with the thread still on the old one.
+  await s.h.runner.letGo(s.h.runner.threads.get(t.id)!);
+  s.elsewhere.add(t.id);
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await again.flushNow();
+  // It comes across, and goes on.
+  s.elsewhere.delete(t.id);
+  s.h.runner.adopt(t.id);
+  s.h.runner.send(t.id, 'written after it came across');
+  await settle();
+  s.h.clock.advance(2000);
+  await settle();
+  await again.flushNow();
+  await again.flushNow();
+  const sent = s.named('sync:appendMessages').flatMap((c) => c.args.messages as { threadId: string; text: string }[]).filter((m) => m.threadId === t.id).map((m) => m.text);
+  assert.ok(sent.includes('written after it came across'), JSON.stringify(sent));
+  assert.ok(sent.includes('written during the handover'), JSON.stringify(sent));
+  await again.stop();
+});
+
+// From Codex's review of that fix: where the gap starts was kept only in
+// memory, and the file saved the head its live messages had moved on to,
+// so a second restart before the thread came across lost the gap.
+test('a kept thread still on the release before through a second restart still has its handover gap sent', async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'busy', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  await firstStart(s);
+  s.h.runner.send(t.id, 'written during the handover');
+  await settle();
+  await s.h.runner.letGo(s.h.runner.threads.get(t.id)!);
+  s.elsewhere.add(t.id);
+  const second = s.make();
+  second.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  // A live message from the old release, forwarded, moves its head on.
+  s.h.runner.publish({ method: 'thread.event', params: { threadId: t.id, event: { seq: 99, ts: new Date(s.h.clock.now()).toISOString(), threadId: t.id, type: 'user.message', text: 'forwarded live', images: [] } } } as never);
+  s.h.clock.advance(2000);
+  await settle();
+  await second.flushNow();
+  await second.stop();
+  s.calls.length = 0;
+  const third = s.make();
+  third.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await third.flushNow();
+  s.elsewhere.delete(t.id);
+  s.h.runner.adopt(t.id);
+  s.h.clock.advance(2000);
+  await settle();
+  await third.flushNow();
+  const sent = s.named('sync:appendMessages').flatMap((c) => c.args.messages as { threadId: string; text: string }[]).filter((m) => m.threadId === t.id).map((m) => m.text);
+  assert.ok(sent.includes('written during the handover'), JSON.stringify(sent));
+  await third.stop();
+});
+
+// From Codex's second review: the gap's head was forgotten as soon as the
+// thread came across, before its messages were written, so a failed write
+// and a restart before the retry lost the gap after all.
+test("a kept thread's handover gap that fails to go up once it comes across goes with the next start", async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'busy', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  await firstStart(s);
+  s.h.runner.send(t.id, 'written during the handover');
+  await settle();
+  await s.h.runner.letGo(s.h.runner.threads.get(t.id)!);
+  s.elsewhere.add(t.id);
+  const second = s.make();
+  second.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  s.h.runner.publish({ method: 'thread.event', params: { threadId: t.id, event: { seq: 99, ts: new Date(s.h.clock.now()).toISOString(), threadId: t.id, type: 'user.message', text: 'forwarded live', images: [] } } } as never);
+  s.h.clock.advance(2000);
+  await settle();
+  await second.flushNow();
+  s.elsewhere.delete(t.id);
+  s.h.runner.adopt(t.id);
+  s.failing.value = 'sync:appendMessages';
+  s.h.clock.advance(2000);
+  await settle();
+  await second.flushNow();
+  await second.stop();
+  s.failing.value = undefined;
+  s.calls.length = 0;
+  const third = s.make();
+  third.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await third.flushNow();
+  const sent = s.named('sync:appendMessages').flatMap((c) => c.args.messages as { threadId: string; text: string }[]).filter((m) => m.threadId === t.id).map((m) => m.text);
+  assert.ok(sent.includes('written during the handover'), JSON.stringify(sent));
+  await third.stop();
+});
+
+// And from its third: a log read that failed (too many open files, say)
+// gave back nothing, which went up fine, and that retired the head too.
+test("a kept thread's handover gap whose log can't be read when it comes across goes once it can", async () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: 'busy', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  await firstStart(s);
+  s.h.runner.send(t.id, 'written during the handover');
+  await settle();
+  await s.h.runner.letGo(s.h.runner.threads.get(t.id)!);
+  s.elsewhere.add(t.id);
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS);
+  await settle();
+  await again.flushNow();
+  s.elsewhere.delete(t.id);
+  s.h.runner.adopt(t.id);
+  const events = s.h.runner.events.bind(s.h.runner);
+  s.h.runner.events = () => {
+    throw new Error('EMFILE');
+  };
+  s.h.clock.advance(2000);
+  await settle();
+  await again.flushNow();
+  s.h.runner.events = events;
+  s.h.clock.advance(2000);
+  await settle();
+  await again.flushNow();
+  const sent = s.named('sync:appendMessages').flatMap((c) => c.args.messages as { threadId: string; text: string }[]).filter((m) => m.threadId === t.id).map((m) => m.text);
+  assert.ok(sent.includes('written during the handover'), JSON.stringify(sent));
   await again.stop();
 });

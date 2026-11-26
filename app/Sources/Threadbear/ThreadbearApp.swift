@@ -34,6 +34,8 @@ struct ThreadbearApp: App {
         Window("Threadbear", id: "main") {
             RootView()
                 .environment(app)
+                // Links in SwiftUI text go through OpenGate.
+                .environment(\.openURL, OpenGate.urlAction(files: .unknown))
                 // A click counts while another app is in front, rather than
                 // only bringing the window forward (FirstClick.swift).
                 .allowsWindowActivationEvents()
@@ -51,8 +53,10 @@ struct ThreadbearApp: App {
         .defaultLaunchBehavior(.presented)
         .restorationBehavior(.disabled)
         .commands {
-            CommandGroup(after: .appInfo) {
+            // The Den, in place of the stock About panel.
+            CommandGroup(replacing: .appInfo) {
                 IconMenuItems {
+                    Button("About Threadbear", systemImage: "pawprint") { DenWindow.show(app: app) }
                     // Only while a newer build is staged (AppUpdater).
                     if let staged = updater.staged {
                         Button("Restart to Update to \(staged.short)", systemImage: "arrow.clockwise") { updater.restartToUpdate() }
@@ -62,7 +66,7 @@ struct ThreadbearApp: App {
             CommandGroup(replacing: .newItem) {
                 IconMenuItems {
                     Button("New Thread", systemImage: "square.and.pencil") { app.newThread() }
-                        .keyboardShortcut("n")
+                        .shortcut(.newThread)
                 }
             }
             // In the View menu, as the Electron agent apps and Safari have
@@ -70,36 +74,53 @@ struct ThreadbearApp: App {
             CommandGroup(after: .toolbar) {
                 IconMenuItems {
                     Button("Zoom In", systemImage: "plus.magnifyingglass") { zoom.zoomIn() }
-                        .keyboardShortcut("=")
+                        .shortcut(.zoomIn)
                         .disabled(!zoom.canZoomIn)
                     Button("Zoom Out", systemImage: "minus.magnifyingglass") { zoom.zoomOut() }
-                        .keyboardShortcut("-")
+                        .shortcut(.zoomOut)
                         .disabled(!zoom.canZoomOut)
                     Button("Actual Size", systemImage: "1.magnifyingglass") { zoom.reset() }
-                        .keyboardShortcut("0")
+                        .shortcut(.actualSize)
                         .disabled(zoom.isDefault)
                     Divider()
                     // The sidebar's panel, with the key other Mac apps use.
-                    Button(app.dock.layout.contains(WindowDock.threads) ? "Hide Threads" : "Show Threads", systemImage: "sidebar.left") { app.toggleThreadsPanel() }
-                        .keyboardShortcut("s", modifiers: [.command, .control])
+                    Button(app.threadsShowing ? "Hide Threads" : "Show Threads", systemImage: "sidebar.left") { app.toggleThreadsPanel() }
+                        .shortcut(.toggleThreads)
+                    // Folds the panel away and back as it was; the activity bar stays.
+                    Button(app.threadsShowing ? "Collapse Threads" : "Expand Threads", systemImage: "sidebar.squares.left") { app.toggleThreadsCollapsed() }
+                        .shortcut(.collapseThreads)
                     // The pane sections (Highlights, a project's panels, Patches)
                     // open in the dock (WindowDock).
                     Button(app.panelsShown ? "Hide Panels" : "Show Panels", systemImage: "sidebar.right") { app.togglePanels() }
-                        .keyboardShortcut("p", modifiers: [.command, .option])
+                        .shortcut(.togglePanels)
+                    Button(app.terminalShown ? "Hide Terminal" : "Show Terminal", systemImage: WindowDock.terminalSymbol) { app.toggleTerminal() }
+                        .shortcut(.toggleTerminal)
                     Button("Reset Panel Layout", systemImage: "rectangle.3.group") { app.dock.setLayout(WindowDock.defaultLayout) }
+                        .shortcut(.resetPanelLayout)
                 }
             }
             // Back and forward through the threads and views, as Safari
             // and Finder have them. The mouse's side buttons do the same
-            // (MouseNavigation).
+            // (MouseNavigation), and so do trackpad swipes (SwipeNavigation).
             CommandMenu("Go") {
                 IconMenuItems {
                     Button("Back", systemImage: "chevron.left") { app.goBack() }
-                        .keyboardShortcut("[")
+                        .shortcut(.back)
                         .disabled(!app.canGoBack)
                     Button("Forward", systemImage: "chevron.right") { app.goForward() }
-                        .keyboardShortcut("]")
+                        .shortcut(.forward)
                         .disabled(!app.canGoForward)
+                    Divider()
+                    Button("Next Inbox Thread", systemImage: "chevron.down") { app.nextInboxThread() }
+                        .shortcut(.nextInboxThread)
+                    // A project's page tabs (the projectDecisions experiment).
+                    Divider()
+                    Button("Show Previous Tab", systemImage: "chevron.backward.square") { app.stepProjectTab(by: -1) }
+                        .shortcut(.previousTab)
+                        .disabled(!app.canStepProjectTab(by: -1))
+                    Button("Show Next Tab", systemImage: "chevron.forward.square") { app.stepProjectTab(by: 1) }
+                        .shortcut(.nextTab)
+                        .disabled(!app.canStepProjectTab(by: 1))
                 }
             }
             // Help has no help book to open: the tour is what there is.
@@ -112,7 +133,7 @@ struct ThreadbearApp: App {
             CommandMenu("Thread") {
                 IconMenuItems {
                     Button(app.selectedThread?.isArchived == true ? "Unarchive" : "Archive", systemImage: app.selectedThread?.isArchived == true ? "tray.and.arrow.up" : "archivebox") { app.toggleArchive() }
-                        .keyboardShortcut("e")
+                        .shortcut(.archive)
                         .disabled(app.selection == nil)
                     IconMenu("Hibernate", systemImage: "moon.zzz") {
                         // Titles follow app.now (so the menu rebuilds as time
@@ -124,41 +145,48 @@ struct ThreadbearApp: App {
                             Button(Snooze.untilRestartTitle, systemImage: "arrow.clockwise") { app.snoozeUntilRestart() }
                         }
                         Divider()
+                        // Hibernate's key: a submenu can't have one, and
+                        // the picker's the one item that always makes sense.
                         Button("Pick a time…", systemImage: "calendar") {
                             if let id = app.selection { SnoozePicker.show(threadId: id, app: app) }
                         }
+                        .shortcut(.hibernate)
                         Button(WakeWords.menuTitle, systemImage: "text.bubble") {
                             if let id = app.selection { WakeWhenPrompt.show(threadId: id, app: app) }
                         }
                     }
                     .disabled(app.selection == nil)
                     Button("Stop", systemImage: "stop.circle") { app.interrupt() }
-                        .keyboardShortcut(".")
-                        .disabled(app.selectedThread?.status.isBusy != true)
+                        .shortcut(.stop)
+                        .disabled(app.selectedThread?.status.isBusy != true || app.selection.map { app.isBusy(BusyKey.stop($0)) } == true)
                     Divider()
                     Button("Copy Transcript as Markdown", systemImage: "doc.plaintext") {
                         if let id = app.selection { app.session(for: id).copyTranscript() }
                     }
-                    .keyboardShortcut("c", modifiers: [.command, .shift])
-                    .disabled(app.selection == nil)
+                    .shortcut(.copyTranscript)
+                    .disabled(app.selection.map { app.isBusy(BusyKey.copying($0)) } ?? true)
                     Divider()
                     // ⌘1 to ⌘4 in the activity bar's order, as VS Code numbers
                     // its views. Hibernating and Archive are sections of the
                     // inbox now: these unfold them.
-                    Button("Show Inbox", systemImage: "tray") { app.sidebarMode = .inbox }
-                        .keyboardShortcut("1")
-                    Button("Show Scheduled", systemImage: "clock") { app.showSchedules() }
-                        .keyboardShortcut("2")
+                    // Each brings the Threads panel back if ⌘/ folded it
+                    // away, as the activity bar's icons do.
+                    Button("Show Inbox", systemImage: "tray") { app.threadsCollapsed = false; app.sidebarMode = .inbox }
+                        .shortcut(.showInbox)
+                    Button("Show Scheduled", systemImage: "clock") { app.threadsCollapsed = false; app.showSchedules() }
+                        .shortcut(.showScheduled)
                         .disabled(!app.schedulesSupported)
-                    Button("Show Projects", systemImage: "square.stack") { app.showProjects() }
-                        .keyboardShortcut("3")
+                    Button("Show Projects", systemImage: "square.stack") { app.threadsCollapsed = false; app.showProjects() }
+                        .shortcut(.showProjects)
                         .disabled(!app.projectsSupported)
-                    Button("Show Librarian", systemImage: "books.vertical") { app.showLibrarian() }
-                        .keyboardShortcut("4")
+                    Button("Show Librarian", systemImage: "books.vertical") { app.threadsCollapsed = false; app.showLibrarian() }
+                        .shortcut(.showLibrarian)
                         .disabled(!app.projectsSupported)
                     Divider()
-                    Button("Show Hibernating", systemImage: "moon.zzz") { app.showHibernating() }
-                    Button("Show Archived", systemImage: "archivebox") { app.showArchive() }
+                    Button("Show Hibernating", systemImage: "moon.zzz") { app.threadsCollapsed = false; app.showHibernating() }
+                        .shortcut(.showHibernating)
+                    Button("Show Archived", systemImage: "archivebox") { app.threadsCollapsed = false; app.showArchive() }
+                        .shortcut(.showArchived)
                 }
             }
         }
@@ -166,6 +194,27 @@ struct ThreadbearApp: App {
         Settings {
             SettingsView()
                 .environment(app)
+        }
+        // The app menu's Settings… made here rather than left to the
+        // Settings scene, so its key comes from the shortcut list and
+        // Settings > Keyboard can change it. It opens the same window.
+        // On the Settings scene, not the main window: from there the
+        // scene's own Settings… stayed beside it, two in the menu (7 Nov).
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                IconMenuItems {
+                    SettingsLink { Label("Settings…", systemImage: "gearshape") }
+                        .shortcut(.settings)
+                }
+            }
+            // Quit Threadbear asks first, unless "Don't ask again" was ticked
+            // (QuitPrompt). The app's own quits don't come through here.
+            CommandGroup(replacing: .appTermination) {
+                IconMenuItems {
+                    Button("Quit Threadbear", systemImage: "xmark.square") { QuitPrompt.quit() }
+                        .shortcut(.quit)
+                }
+            }
         }
     }
 }
@@ -176,8 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
+            Self.current = self
             let app = AppModel.shared
             let arguments = CommandLine.arguments
+            // Before any window draws. Automation's --appearance comes later and wins.
+            AppAppearance.saved().apply()
             if AppUpdater.isInstalledApp {
                 HangWatch.start(folder: HangWatch.defaultFolder, build: BuildInfo.read(bundle: Bundle.main.bundleURL)?.short, report: CrashReporting.reportHang)
             }
@@ -204,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             // Not over the pages a screenshot, perf or scripted run opens.
             Tour.shared.introsEnabled = !scripted
             if !scripted { Notifier.setUp(delegate: self) }
+            if !scripted { app.milestones = MilestoneWatch() }
             app.onThreadsLoaded = { [weak self] in
                 LaunchClock.threadsLoaded()
                 if let threadId = self?.linkedThread {
@@ -221,9 +274,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 if !scripted {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { Tour.shared.startIfNew() }
                 }
+                // After the tour's had its look, so the two never overlap.
+                if !perf && !screenshots {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { NewAppOffer.shared.setUp(app: app, scripted: scripted) }
+                }
+            }
+            // What was in each box when the app last quit (DraftStore).
+            // A handover's incoming app reads them only once the outgoing
+            // one has saved its own at "go" (Handover.takeDrafts).
+            if !perf && !screenshots {
+                let store = DraftStore(url: DraftStore.url(dataDir: app.dataDir))
+                if Handover.incomingFrom != nil {
+                    Handover.shared.pendingDraftStore = store
+                } else {
+                    store.restore(into: app)
+                    app.draftStore = store
+                }
             }
             app.start()
             MouseNavigation.install(app: app)
+            SwipeNavigation.shared.install(app: app)
             // Records nothing unless it's switched on in Settings.
             ActivityRecorder.shared.install(app: app)
             MenuWatch.install()
@@ -252,7 +322,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             ActivityRecorder.shared.quit()
+            // A handover's outgoing app has given its store up at "go" (the
+            // file is the incoming one's); one that never got that far
+            // still saves here.
+            let app = AppModel.shared
+            app.draftStore?.save(app, leaving: true)
             AppUpdater.shared.applyAtQuit()
+            Terminals.shared.endAllNow()
         }
     }
 
@@ -282,11 +358,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// does from a notification. Opening BrowserBear's pill on an agent's
     /// Chrome tab sends one.
     func application(_ application: NSApplication, open urls: [URL]) {
-        MainActor.assumeIsolated {
-            guard let threadId = urls.lazy.compactMap(ThreadLink.threadId(from:)).last else { return }
-            NSApp.activate()
-            if AppModel.shared.threadsLoaded { show(threadId: threadId) } else { linkedThread = threadId }
-        }
+        MainActor.assumeIsolated { openLinks(urls, activate: true) }
+    }
+
+    /// The app's delegate, for the automation's `open-url`, which hands a
+    /// link over as macOS does.
+    @MainActor static weak var current: AppDelegate?
+
+    /// The last thread link's thread, in front (a scripted run's window
+    /// stays behind, so it isn't brought forward).
+    @MainActor func openLinks(_ urls: [URL], activate: Bool) {
+        guard let threadId = urls.lazy.compactMap(ThreadLink.threadId(from:)).last else { return }
+        if activate { NSApp.activate() }
+        if AppModel.shared.threadsLoaded { show(threadId: threadId) } else { linkedThread = threadId }
     }
 
     @MainActor private func show(threadId: String) {

@@ -14,15 +14,30 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var scheduleList: [PhoneSchedule]
     private var pocketCards = FakeBackend.samplePocket
     private var commands: [String: CommandStatus] = [:]
+    /// Messages sent while the runner's offline (`runnerOnline: false`),
+    /// by thread, as phone:waiting lists them.
+    private var waitingByThread: [String: [WaitingSend]] = [:]
     private var listeners: [UUID: @Sendable () -> Void] = [:]
     /// How long a fake turn takes. Zero in tests.
     private let turnDelay: Duration
+    /// How long a new thread takes to start (AppModel's -ThreadbearSlowStart
+    /// makes it long, so the inbox's Starting row stays for a screenshot).
+    public var startDelay: Duration = .seconds(1.5)
+    /// How long an answer to a card waits for the "runner" to take it, to see
+    /// the card waiting. Nothing changes until then, as on a real one.
+    public var answerDelay: Duration = .zero
+    /// And then it refuses them, to see a card coming back.
+    public var answersFail = false
     /// How long the thread lists take to answer the first time, to see the
     /// app's loading rows (`-ThreadbearSlowLoad`). Zero normally.
     private let listDelay: Duration
     private var imagesById: [String: [MessageImage]] = [:]
 
-    public init(now: Date = .now, turnDelay: Duration = .seconds(2), runnerOnline: Bool = true, listDelay: Duration = .zero, pictures: Bool = false, long: Bool = false, secret: Bool = false) {
+    /// `runners`: the Mac asleep and two more runners online (`-ThreadbearRunners`),
+    /// for the new thread sheet's runner picker. Left out of the usual samples.
+    /// `queued`: with the runner offline, a3 already has two messages
+    /// waiting for it, for the screenshots.
+    public init(now: Date = .now, turnDelay: Duration = .seconds(2), runnerOnline: Bool = true, listDelay: Duration = .zero, pictures: Bool = false, long: Bool = false, secret: Bool = false, diagrams: Bool = false, runners: Bool = false, queued: Bool = false, many: Bool = false, loginMoved: Bool = false) {
         let sample = Self.sample(now: now)
         threadsById = Dictionary(uniqueKeysWithValues: sample.threads.map { ($0.threadId, $0) })
         messagesById = sample.messages
@@ -33,11 +48,24 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             messagesById[thread.thread.threadId] = thread.messages
             imagesById[thread.thread.threadId] = thread.images
         }
+        if loginMoved {
+            let thread = Self.loginMovedThread(now: now)
+            threadsById[thread.thread.threadId] = thread.thread
+            messagesById[thread.thread.threadId] = thread.messages
+        }
         if long {
             let thread = Self.longThread(now: now)
             threadsById[thread.thread.threadId] = thread.thread
             messagesById[thread.thread.threadId] = thread.messages
             imagesById[thread.thread.threadId] = thread.images
+        }
+        if diagrams {
+            let thread = Self.diagramThread(now: now)
+            threadsById[thread.thread.threadId] = thread.thread
+            messagesById[thread.thread.threadId] = thread.messages
+        }
+        if many {
+            for thread in Self.manyThreads(now: now) { threadsById[thread.threadId] = thread }
         }
         if secret {
             let thread = Self.secretThread(now: now)
@@ -46,9 +74,59 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         }
         scheduleList = sample.schedules
         runnerList = [PhoneRunner(runnerId: "mac", name: "MacBook Pro", version: "0.1.0",
-                                  lastSeenAt: runnerOnline ? now : now.addingTimeInterval(-3 * 3600))]
+                                  lastSeenAt: runnerOnline && !runners ? now : now.addingTimeInterval(-3 * 3600), placed: runners ? true : nil, main: true)]
+        if runners {
+            runnerList += [PhoneRunner(runnerId: "mini", name: "Mac mini", version: "0.1.0", lastSeenAt: now, placed: true),
+                           PhoneRunner(runnerId: "cloud", name: "Cloud", version: "0.1.0", lastSeenAt: now, placed: true)]
+        }
         self.turnDelay = turnDelay
         self.listDelay = listDelay
+        if queued {
+            let at = now.timeIntervalSince1970 * 1000
+            waitingByThread["a3"] = [
+                WaitingSend(commandId: "cmd_q1", state: .pending, text: "Yes, ship it", createdAt: at - 120_000),
+                WaitingSend(commandId: "cmd_q2", state: .pending, text: "And check it on the iPad too while you're there", createdAt: at - 60_000),
+            ]
+            for send in waitingByThread["a3"]! { commands[send.commandId] = CommandStatus(state: .pending) }
+        }
+    }
+
+    // MARK: A long inbox
+
+    /// `-ThreadbearManyThreads`: a couple more starred, a screenful or two of
+    /// inbox and a few more running, for scrolling a long inbox and seeing its
+    /// headings stick at the top. Left out of the usual samples.
+    static func manyThreads(now: Date) -> [PhoneThread] {
+        let site = [ProjectRef(id: "p_site", title: "Website")]
+        let garden = [ProjectRef(id: "p_garden", title: "Garden planner")]
+        let titles = ["Fix the flaky login test", "Bigger tap targets on the map", "Why is the build slow?",
+                      "Move the images to a CDN", "Dark mode for the charts", "Write up the release notes",
+                      "Rate limit the signup form", "Sort the plants by season", "Clean up the old migrations",
+                      "Typo on the pricing page", "Cache the weather lookups", "Add a sitemap",
+                      "Try the new font", "Export the garden as a PDF", "Look into the memory spike",
+                      "Shorter onboarding", "Retry failed uploads", "Check the broken links",
+                      "Make the footer less shouty", "Speed up the search index", "Tidy the colour tokens",
+                      "Watering reminders", "Fix the date on old posts", "Keyboard shortcuts for the editor"]
+        var threads: [PhoneThread] = []
+        for (i, title) in titles.enumerated() {
+            threads.append(PhoneThread(threadId: "m\(i)", title: title, cwd: i % 2 == 0 ? "~/code/website" : "~/code/garden-planner",
+                                       unread: i % 5 == 0, preview: "Done.", lastActivityAt: now.addingTimeInterval(-Double(30 + i * 47) * 60),
+                                       projects: i % 3 == 0 ? nil : (i % 2 == 0 ? site : garden)))
+        }
+        for (i, (title, working)) in [("Upgrade the test runner", "Running the tests"), ("Resize the hero images", "Editing images.ts"),
+                                       ("Find the slow query", "Reading the logs"), ("Split up the settings page", "Editing Settings.tsx"),
+                                       ("Add plant photos", "Downloading samples"),
+                                       ("Bump the dependencies", "Running npm install"), ("Fix the RSS feed", "Editing feed.ts"),
+                                       ("Profile the startup time", "Running the profiler"), ("Translate the help pages", "Editing help.md")].enumerated() {
+            threads.append(PhoneThread(threadId: "mr\(i)", title: title, cwd: "~/code/website", status: .running, preview: "On it.",
+                                       lastActivityAt: now.addingTimeInterval(-Double(2 + i * 3) * 60), projects: site, working: working))
+        }
+        for (i, title) in ["Ideas for the spring update", "Keep an eye on the error rate"].enumerated() {
+            threads.append(PhoneThread(threadId: "ms\(i)", title: title, cwd: "~/code/garden-planner", preview: "Noted.",
+                                       lastActivityAt: now.addingTimeInterval(-Double(90 + i * 60) * 60),
+                                       starredAt: now.addingTimeInterval(-Double(i + 1) * 86_400), projects: garden))
+        }
+        return threads
     }
 
     // MARK: A thread asking for a secret
@@ -77,17 +155,79 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return (thread, messages)
     }
 
+    // MARK: A thread with a diagram and a page
+
+    /// `-ThreadbearDiagrams`: a reply with a mermaid diagram and an html
+    /// block, drawn as what they show (RichBlockView).
+    private static func diagramThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
+        let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
+        let thread = PhoneThread(threadId: "diagrams", title: "Make uploads resume after a crash", cwd: "~/dev/photo-sync",
+                                 preview: "Here's how resuming works now.", lastActivityAt: ago(1))
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "How does resuming work now? Draw it for me", at: ago(4)),
+            PhoneMessage(seq: 2, role: .assistant, text: """
+            Here's how resuming works now. Each chunk saves its offset, so a crash picks up where it left off:
+
+            ```mermaid
+            flowchart TD
+              A[Upload starts] --> B{Saved offset?}
+              B -- yes --> C[Resume from offset]
+              B -- no --> D[Start at zero]
+              C --> E[Send chunk]
+              D --> E
+              E --> F{More chunks?}
+              F -- yes --> E
+              F -- no --> G[Mark done]
+            ```
+
+            And the speed difference from the test run:
+
+            ```html
+            <div style="font:15px -apple-system;padding:14px;background:#fafafa;color:#222;border-radius:8px">
+              <b>Upload time, before and after</b>
+              <div style="margin-top:8px">Before</div>
+              <div style="height:14px;background:#e5e5e5;border-radius:4px"><div style="width:92%;height:100%;background:#3b82f6;border-radius:4px"></div></div>
+              <div style="margin-top:8px">After</div>
+              <div style="height:14px;background:#e5e5e5;border-radius:4px"><div style="width:34%;height:100%;background:#22c55e;border-radius:4px"></div></div>
+            </div>
+            ```
+            """, at: ago(1)),
+        ]
+        return (thread, messages)
+    }
+
+    // MARK: A thread whose login ran out
+
+    /// `-ThreadbearLoginNote`: a thread that hit its login's limit part way
+    /// through, moved to another login and carried on, with the runner's
+    /// line saying so ("moved").
+    private static func loginMovedThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
+        let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
+        let thread = PhoneThread(threadId: "moved", title: "Land the error bar fix", cwd: "~/dev/threadbear", preview: "The fix is on main now.", lastActivityAt: ago(1))
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "Land the error bar fix on main and tell me when it's there.", at: ago(30)),
+            PhoneMessage(seq: 2, role: .tool, text: "Land the fix on main", toolKind: "command", turn: "aaaa1111", at: ago(29)),
+            PhoneMessage(seq: 3, role: .assistant, text: "The landing is running, behind two others in the queue.", turn: "aaaa1111", at: ago(28)),
+            PhoneMessage(seq: 4, role: .assistant, text: "You've hit your 5-hour limit · resets 11:30am", turn: "bbbb2222", at: ago(7)),
+            PhoneMessage(seq: 5, role: .note, text: "Moved to alex@home.example: alex@work.example hit its 5-hour limit, back at 11:30 am.", at: ago(7)),
+            PhoneMessage(seq: 6, role: .user, text: "Your last login hit its usage limit partway through that turn, so this thread has moved to another one. Carry on from where you left off.", origin: "runner", turn: "cccc3333", at: ago(7)),
+            PhoneMessage(seq: 7, role: .tool, text: "Push main", toolKind: "command", turn: "cccc3333", at: ago(6)),
+            PhoneMessage(seq: 8, role: .assistant, text: "The fix is on main now.\n\n- **What changed:** a failed action shows in the bar over the thread, which has Dismiss.\n- **Checks:** they passed in 267 s.", turn: "cccc3333", at: ago(5)),
+        ]
+        return (thread, messages)
+    }
+
     // MARK: A thread with pictures
 
     /// `-ThreadbearPictures`: one thread with each way a picture can come:
-    /// wide in a reply, tall in a reply, animated, pinned, and one only on the
+    /// photos sent with Mike's message, wide in a reply, tall in a reply, animated, pinned, and one only on the
     /// Mac.
     private static func pictureThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage], images: [MessageImage]) {
         let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
         let thread = PhoneThread(threadId: "pics", title: "Back panel screw layout", cwd: "~/dev/workbench", preview: "Here's where the screws go.", lastActivityAt: ago(2))
         let wide = "/Users/you/guide/back-screws.png", tall = "/Users/you/guide/case-side.png", moving = "/Users/you/guide/which-way.gif"
         let messages = [
-            PhoneMessage(seq: 1, role: .user, text: "Where do the back screws go?", at: ago(9)),
+            PhoneMessage(seq: 1, role: .user, text: "Where do the back screws go? This is the sheet that came with it.\n\n[2 pictures]", origin: "phone", at: ago(9)),
             PhoneMessage(seq: 2, role: .tool, text: "Wrote guide/back-screws.png", toolKind: "write", at: ago(7)),
             PhoneMessage(seq: 3, role: .tool, text: "threadbear: pin", toolKind: "mcp", at: ago(6)),
             PhoneMessage(seq: 4, role: .assistant, text: """
@@ -112,6 +252,9 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             """, at: ago(2)),
         ]
         let images = [
+            // The two photos sent with the question, as the runner puts them up.
+            MessageImage(seq: 1, src: "picture:1", url: samplePicture("sent-1", width: 1200, height: 1600, hue: 0.12), width: 1200, height: 1600),
+            MessageImage(seq: 1, src: "picture:2", url: samplePicture("sent-2", width: 1600, height: 1200, hue: 0.75), width: 1600, height: 1200),
             MessageImage(seq: 3, pinned: true, url: samplePicture("pinned", width: 900, height: 900, hue: 0.33), width: 900, height: 900),
             MessageImage(seq: 4, src: wide, url: samplePicture("wide", width: 1600, height: 900, hue: 0.58), width: 1600, height: 900),
             MessageImage(seq: 4, src: tall, url: samplePicture("tall", width: 800, height: 2000, hue: 0.08), width: 800, height: 2000),
@@ -225,6 +368,25 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         changed()
     }
 
+    /// Only these sample threads, for screenshots of a short inbox.
+    public func keepOnly(_ ids: Set<String>) {
+        mutate { s in s.threadsById = s.threadsById.filter { ids.contains($0.key) } }
+    }
+
+    /// The running sample thread's turn ends by itself after a while, to watch
+    /// its row move to the inbox.
+    public func finishRunningThread(after delay: Duration) {
+        Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            self?.mutate { s in
+                s.threadsById["a5"]?.status = .idle
+                s.threadsById["a5"]?.working = nil
+                s.threadsById["a5"]?.unread = true
+                s.threadsById["a5"]?.lastActivityAt = .now
+            }
+        }
+    }
+
     public func me() async throws -> PhoneIdentity {
         // Always a current backend, so the demo never says the Mac needs updating.
         PhoneIdentity(name: "iphone", expiresAt: Date.now.addingTimeInterval(90 * 86_400),
@@ -267,10 +429,10 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         }
     }
 
-    public func search(_ text: String) async throws -> [PhoneThread] {
+    public func search(_ text: String, everywhere: Bool) async throws -> [PhoneThread] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return lock.withLock { Array(threadsById.values) }
-            .filter { $0.archivedAt != nil && ThreadSearch.matches($0, query) }
+            .filter { (everywhere || $0.archivedAt != nil) && ThreadSearch.matches($0, query) }
             .sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 
@@ -290,6 +452,10 @@ public final class FakeBackend: Backend, @unchecked Sendable {
 
     public func schedules() -> AsyncThrowingStream<[PhoneSchedule], Error> {
         watch { [unowned self] in lock.withLock { scheduleList } }
+    }
+
+    public func wakes() -> AsyncThrowingStream<[PhoneSchedule], Error> {
+        watch { [unowned self] in lock.withLock { scheduleList.filter(\.isActive) } }
     }
 
     public func counts() -> AsyncThrowingStream<PhoneCounts, Error> {
@@ -313,10 +479,26 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         }
     }
 
-    public func messages(_ threadId: String, limit: Int) -> AsyncThrowingStream<MessagePage, Error> {
+    public func olderMessages(_ threadId: String, beforeSeq: Int, limit: Int, notes: Bool) async throws -> MessagePage {
+        // As over the network, for the long thread.
+        if threadId == "long" { try await Task.sleep(for: .milliseconds(700)) }
+        let before = lock.withLock { (messagesById[threadId] ?? []).filter { $0.seq < beforeSeq } }
+        let page = Array(before.suffix(limit))
+        let from = page.first?.seq ?? beforeSeq
+        let images = lock.withLock { (imagesById[threadId] ?? []).filter { $0.seq >= from && $0.seq < beforeSeq } }
+        return MessagePage(messages: page, hasMore: before.count > limit, images: images)
+    }
+
+    public func images(_ threadId: String, from: Int) -> AsyncThrowingStream<[MessageImage], Error> {
+        watch { [unowned self] in lock.withLock { (imagesById[threadId] ?? []).filter { $0.seq >= from } } }
+    }
+
+    public func messages(_ threadId: String, limit: Int, notes: Bool) -> AsyncThrowingStream<MessagePage, Error> {
         let page = watch { [unowned self] in
             let all = lock.withLock { messagesById[threadId] ?? [] }
             let images = lock.withLock { imagesById[threadId] ?? [] }
+            // At most what the server sends (phone:messages' PAGE_MAX).
+            let limit = min(limit, MessageHistory.liveMax)
             return MessagePage(messages: Array(all.suffix(limit)), hasMore: all.count > limit, images: images)
         }
         guard threadId == "long" else { return page }
@@ -338,6 +520,22 @@ public final class FakeBackend: Backend, @unchecked Sendable {
 
     public func command(_ commandId: String) -> AsyncThrowingStream<CommandStatus?, Error> {
         watch { [unowned self] in lock.withLock { commands[commandId] } }
+    }
+
+    public func waiting(_ threadId: String) -> AsyncThrowingStream<[WaitingSend], Error> {
+        watch { [unowned self] in lock.withLock { waitingByThread[threadId] ?? [] } }
+    }
+
+    public func cancel(_ commandId: String) async throws -> Bool {
+        var cancelled = false
+        mutate { s in
+            for (threadId, list) in s.waitingByThread where list.contains(where: { $0.commandId == commandId && $0.canCancel }) {
+                s.waitingByThread[threadId] = list.filter { $0.commandId != commandId }
+                s.commands[commandId] = CommandStatus(state: .failed, note: "Cancelled")
+                cancelled = true
+            }
+        }
+        return cancelled
     }
 
     public func connectionStates() -> AsyncStream<Bool> {
@@ -387,42 +585,131 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String {
-        let text = Self.withPictures(text, images)
-        mutate { s in
-            s.append(threadId, role: .user, text: text, origin: "phone")
-            // The next turn closes the card, as on the runner.
-            s.threadsById[threadId]?.asks = nil
-            s.threadsById[threadId]?.asksSeq = nil
-            s.threadsById[threadId]?.next = nil
-            s.threadsById[threadId]?.status = .running
-            s.threadsById[threadId]?.working = "Bear with me"
-            s.threadsById[threadId]?.needsYou = false
-            s.threadsById[threadId]?.unread = false
-            s.threadsById[threadId]?.lastActivityAt = .now
+        // The runner's offline: it waits, as it would in Convex.
+        let runnerId = lock.withLock { threadsById[threadId]?.runnerId }
+        if let runnerId, WaitingSends.offlineRunner(runnerId, in: lock.withLock { runnerList }, at: .now) != nil {
+            let id = "cmd_" + UUID().uuidString.prefix(8)
+            mutate { s in
+                s.commands[id] = CommandStatus(state: .pending)
+                s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            createdAt: Date.now.timeIntervalSince1970 * 1000))
+            }
+            return id
         }
-        runTurn(threadId, reply: "Done. I've made that change and the checks pass.")
+        let text = Self.withPictures(text, images)
+        let id = answered { fake in
+            fake.mutate { s in
+                s.waitingByThread[threadId] = nil
+                s.append(threadId, role: .user, text: text, origin: "phone")
+                // The next turn closes the card, as on the runner.
+                s.threadsById[threadId]?.asks = nil
+                s.threadsById[threadId]?.asksSeq = nil
+                s.threadsById[threadId]?.next = nil
+                s.threadsById[threadId]?.status = .running
+                s.threadsById[threadId]?.working = "Bear with me"
+                s.threadsById[threadId]?.needsYou = false
+                s.threadsById[threadId]?.unread = false
+                s.threadsById[threadId]?.lastActivityAt = .now
+            }
+            fake.runTurn(threadId, reply: "Done. I've made that change and the checks pass.")
+        }
+        // Slow, it waits faded in the transcript as a real one does.
+        if answerDelay > .zero, !answersFail {
+            mutate { s in
+                s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            createdAt: Date.now.timeIntervalSince1970 * 1000))
+            }
+        }
+        return id
+    }
+
+    /// Marks the button pressed on its message, as the runner's row would
+    /// come back, with the first other thread as the one it started.
+    public func press(threadId: String, buttonId: String) async throws -> String {
+        var started: String?
+        mutate { s in
+            started = s.threadsById.keys.sorted().first { $0 != threadId }
+            guard var list = s.messagesById[threadId] else { return }
+            for i in list.indices {
+                guard let b = list[i].buttons?.firstIndex(where: { $0.id == buttonId }) else { continue }
+                list[i].buttons![b].pressedThreadId = started
+                list[i].buttons![b].failed = nil
+            }
+            s.messagesById[threadId] = list
+        }
+        return newCommand(threadId: started)
+    }
+
+    /// Stops the turn as a runner would: the thread goes idle, its working line gone.
+    public func interrupt(threadId: String) async throws -> String {
+        mutate { s in
+            s.threadsById[threadId]?.status = .idle
+            s.threadsById[threadId]?.working = nil
+        }
         return newCommand()
+    }
+
+    /// A Claude thread's list, as a runner would send it, for the palette
+    /// in the simulator and the screenshots.
+    public func slashCommands(threadId: String) async throws -> String {
+        let id = "cmd_" + UUID().uuidString.prefix(8)
+        lock.withLock { commands[id] = CommandStatus(state: .done, commands: Self.sampleCommands) }
+        return id
+    }
+
+    public static let sampleCommands: [SlashCommand] = [
+        SlashCommand(name: "model", description: "Switch this thread's model", argumentHint: "[model]", source: "threadbear"),
+        SlashCommand(name: "effort", description: "Set this thread's effort level", argumentHint: "[low|medium|high|xhigh|max]", source: "threadbear"),
+        SlashCommand(name: "clear", description: "Clear conversation history and free up context", source: "cli", scope: "system"),
+        SlashCommand(name: "compact", description: "Clear conversation history but keep a summary in context", argumentHint: "<optional custom summarization instructions>", source: "cli", scope: "system"),
+        SlashCommand(name: "context", description: "Show current context usage", source: "cli", scope: "system"),
+        SlashCommand(name: "cost", description: "Show the total cost and duration of the current session", source: "cli", aliases: ["usage", "stats"], scope: "system"),
+        SlashCommand(name: "code-review", description: "Review the current diff, or a PR number, branch or path, for correctness bugs, at the effort level given first.", argumentHint: "[low|medium|high] [target]", source: "skill", scope: "user"),
+        SlashCommand(name: "computercub", description: "Drive Mac apps and the parts of Chrome extensions can't reach, with the `computercub` command.", source: "skill", scope: "user"),
+        SlashCommand(name: "deslop", description: "A second-pass cleanup over AI-written code using the repo's style guide.", source: "skill", scope: "user"),
+        SlashCommand(name: "ship", description: "Drive a branch to merge-ready: PR, checks, bot comments.", source: "skill", scope: "user"),
+    ]
+
+    /// Runs `land` when the runner would take the answer: now, or after
+    /// `answerDelay`, or never if it's refusing them.
+    private func answered(_ land: @escaping @Sendable (FakeBackend) -> Void) -> String {
+        guard answerDelay > .zero else {
+            land(self)
+            return newCommand()
+        }
+        let id = "cmd_" + UUID().uuidString.prefix(8)
+        lock.withLock { commands[id] = CommandStatus(state: .pending) }
+        let (delay, fails) = (answerDelay, answersFail)
+        Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self else { return }
+            if !fails { land(self) }
+            self.mutate { s in s.commands[id] = fails ? CommandStatus(state: .failed, note: "the runner refused it") : CommandStatus(state: .done) }
+        }
+        return id
     }
 
     public func respond(threadId: String, approvalId: String, decision: ApprovalOption) async throws -> String {
-        mutate { s in
-            s.threadsById[threadId]?.pendingApproval = nil
-            s.threadsById[threadId]?.status = decision == .deny ? .idle : .running
-            s.threadsById[threadId]?.working = decision == .deny ? nil : "Running the command"
+        answered { fake in
+            fake.mutate { s in
+                s.threadsById[threadId]?.pendingApproval = nil
+                s.threadsById[threadId]?.status = decision == .deny ? .idle : .running
+                s.threadsById[threadId]?.working = decision == .deny ? nil : "Running the command"
+            }
+            if decision != .deny { fake.runTurn(threadId, reply: "That ran fine. Everything's green.") }
         }
-        if decision != .deny { runTurn(threadId, reply: "That ran fine. Everything's green.") }
-        return newCommand()
     }
 
     public func answer(threadId: String, approvalId: String, answers: [String: String], summary: String) async throws -> String {
-        mutate { s in
-            s.append(threadId, role: .user, text: summary, origin: "phone")
-            s.threadsById[threadId]?.pendingApproval = nil
-            s.threadsById[threadId]?.status = .running
-            s.threadsById[threadId]?.working = "Bear with me"
+        answered { fake in
+            fake.mutate { s in
+                s.append(threadId, role: .user, text: summary, origin: "phone")
+                s.threadsById[threadId]?.pendingApproval = nil
+                s.threadsById[threadId]?.status = .running
+                s.threadsById[threadId]?.working = "Bear with me"
+            }
+            fake.runTurn(threadId, reply: "Thanks, going with that.")
         }
-        runTurn(threadId, reply: "Thanks, going with that.")
-        return newCommand()
     }
 
     public func secret(threadId: String, approvalId: String, answer: SecretAnswer) async throws -> String {
@@ -479,13 +766,21 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         let id = UUID().uuidString.lowercased()
         let title = text.isEmpty ? "Untitled" : String(text.prefix(48))
         let text = Self.withPictures(text, images)
-        mutate { s in
-            s.threadsById[id] = PhoneThread(threadId: id, title: title, cwd: cwd ?? "~/code/misc", status: .running,
-                                            lastActivityAt: .now, working: "Bear with me")
-            s.append(id, role: .user, text: text, origin: "phone")
+        // Pending for a moment, as a real runner takes a second or more to
+        // make it, so the demo shows the inbox's Starting row.
+        let commandId = "cmd_" + UUID().uuidString.prefix(8)
+        lock.withLock { commands[commandId] = CommandStatus(state: .pending) }
+        Task {
+            try? await Task.sleep(for: startDelay)
+            mutate { s in
+                s.threadsById[id] = PhoneThread(threadId: id, title: title, cwd: cwd ?? "~/code/misc", status: .running,
+                                                lastActivityAt: .now, working: "Bear with me")
+                s.append(id, role: .user, text: text, origin: "phone")
+                s.commands[commandId] = CommandStatus(state: .done, threadId: id)
+            }
+            runTurn(id, reply: "On it. Here's what I found.")
         }
-        runTurn(id, reply: "On it. Here's what I found.")
-        return newCommand(threadId: id)
+        return String(commandId)
     }
 
     public func quickAsk(_ ask: QuickAskRecord) async throws -> String {
@@ -500,6 +795,14 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func setNotifications(apnsToken: String, notify: NotifyMode) async throws {}
+
+    public func setRunnerOrder(_ runnerIds: [String]) async throws {
+        mutate { s in
+            let rank = { (r: PhoneRunner) in runnerIds.firstIndex(of: r.runnerId) ?? runnerIds.count }
+            s.runnerList = s.runnerList.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+            for i in s.runnerList.indices { s.runnerList[i].placed = runnerIds.contains(s.runnerList[i].runnerId) ? true : nil }
+        }
+    }
 
     public func loadEarlier(threadId: String, beforeSeq: Int) async throws -> String {
         let delay = turnDelay
@@ -573,7 +876,9 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                         asksSeq: 126),
             PhoneThread(threadId: "a4", title: "Tidy up old feature flags", cwd: "~/code/api",
                         preview: "Removed six flags nothing reads any more.", lastActivityAt: ago(190),
-                        next: ["Remove the flag helpers too"]),
+                        next: ["Remove the flag helpers too"],
+                        looseEnds: [PhoneLooseEnd(kind: "uncommitted", text: "2 files it changed in api aren't committed"),
+                                    PhoneLooseEnd(kind: "thread", text: "\"Search box for the docs\", a thread it started, is still working", threadId: "a5")]),
             PhoneThread(threadId: "a5", title: "Search box for the docs", cwd: "~/code/website", status: .running,
                         preview: "Adding the index.", lastActivityAt: ago(1), projects: site,
                         working: "Running npm test"),

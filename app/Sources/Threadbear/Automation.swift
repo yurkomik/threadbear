@@ -27,6 +27,9 @@ enum Automation {
     private static var lastCommandAt = Date()
     /// A transcript cell drawn as hovered by `hover`, to clear later.
     static weak var hoveredCell: RowCellView?
+    /// What the open gate would have handed the Mac since `opened` last
+    /// asked, oldest first: nothing really opens in a scripted run.
+    static var opened: [String] = []
 
     /// The notification name and the private pasteboard's name for an
     /// instance (or the shared ones `drive.sh` uses).
@@ -91,6 +94,18 @@ enum Automation {
             AppLog.write("hang", "would report \(HangSample.deepestAppFrame(frames) ?? frames.last ?? "unknown")")
         }
         app.pasteboard = pasteboard
+        // A scripted app opens nothing for real: its clicks would start apps
+        // and browsers on the Mac running it. What would have opened is kept
+        // for `opened`, as the GPUI app's scripted runs keep theirs.
+        OpenGate.workspaceOpen = { url in MainActor.assumeIsolated { opened.append(url.absoluteString) } }
+        OpenGate.workspaceOpenWith = { url, _ in MainActor.assumeIsolated { opened.append(url.absoluteString) } }
+        // A draft's Copy too, so a script's copies leave Mike's clipboard be.
+        DraftBlockCell.pasteboard = pasteboard
+        // And a ```mermaid or ```html box's Copy.
+        RichBlockCell.pasteboard = pasteboard
+        // A ```bash block's Copy, and its play icon's copy when the Terminal's
+        // busy, go there too, not to the Mac's own clipboard.
+        ShellBlockIcons.pasteboard = pasteboard
         if let mode = argument(after: "--appearance") { setAppearance(mode) }
         observer = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(channel(id: instanceId)), object: nil, queue: .main) { note in
             let text = note.object as? String ?? ""
@@ -187,6 +202,20 @@ enum Automation {
             try? await Task.sleep(for: .milliseconds(15))
         }
         guard let window = SettingsWindow.current, window.isVisible else { return "error the Settings window didn't open" }
+        // {"front": true}: in front and key, for real events on a desktop
+        // nobody's using (Tinker Desk). Says its number and where it is, top
+        // left, in screen points. A gesture of SwiftUI's own ignores a window
+        // that isn't key, so `point` can't reach those behind Mike's windows.
+        if c["front"] as? Bool == true {
+            // Floating: macOS can refuse a script's activate, and then a
+            // normal window stays under whatever's in front.
+            window.level = .floating
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            let top = (NSScreen.screens.first?.frame.height ?? 0) - window.frame.maxY
+            return "ok front \(window.windowNumber) \(Int(window.frame.minX)) \(Int(top))"
+        }
         window.tuckBehind()
         // Let the tab switch and the window's new height settle.
         try? await Task.sleep(for: .milliseconds(400))
@@ -201,6 +230,9 @@ enum Automation {
             guard window.attachedSheet != nil else { return "error the pairing code didn't open: \(app.devicesError ?? "no error")" }
             try? await Task.sleep(for: .milliseconds(300))
         }
+        // Runners' default, a device's Revoke and the code's Done
+        // (Automation+SettingsSections.swift).
+        if let refused = await settingsSectionActions(c, app: app) { return refused }
         let shown: String
         if let settings = app.runnerSettings {
             shown = json([
@@ -211,6 +243,8 @@ enum Automation {
                 "followMain": settings.followMain,
                 "bulletReplies": settings.bulletReplies,
                 "oneReply": settings.oneReply,
+                "labReview": settings.labReview,
+                "keepAwake": settings.keepAwake.map { $0 as Any } ?? NSNull(),
                 // "" is none (small jobs off), or an older runner with no pools.
                 "smallJobsPool": settings.models.pool ?? "",
                 "privateFolders": settings.models.privateFolders,
@@ -272,6 +306,19 @@ enum Automation {
             // A beat for the table to lay out and draw.
             try? await Task.sleep(for: .milliseconds(150))
             return "ok \(id) \(session.displayCount) rows"
+        case "open-url":
+            // A threadbear:// link handed over as macOS hands one to the app
+            // (`application(_:open:)`), without bringing the window forward.
+            guard let text = c["url"] as? String, let url = URL(string: text) else { return "error url is the link" }
+            guard ThreadLink.threadId(from: url) != nil else { return "ok not a thread link" }
+            AppDelegate.current?.openLinks([url], activate: false)
+            try? await Task.sleep(for: .milliseconds(200))
+            return "ok"
+        case "refusal":
+            guard let id = app.selection, let thread = app.threads[id] else { return "error no thread selected" }
+            guard let account = app.refusalTarget(for: thread) else { return "ok none" }
+            if c["continue"] as? Bool == true { app.continueRefusal(id) }
+            return "ok \(account.id) \(RefusalRecovery.model)"
         case "signin":
             // The selected thread's Sign in… line (SignInBanner): which
             // login it names, and with sendAgain its Send again button.
@@ -282,6 +329,35 @@ enum Automation {
                 return "ok sent again for \(account.id)"
             }
             return "ok \(account.id) \(account.provider)"
+        case "message-words":
+            // The words one of Mike's messages draws in its bubble, scrolled
+            // on screen first ({"row": its id or start}): "ok a | b", its
+            // lines joined, as an answer is one line. For what a bubble shows
+            // rather than what its message holds.
+            guard let row = displayedRow(c["row"] as? String, app), let index = app.transcript.session?.displayIndex(of: row.id) else { return "error no such row" }
+            app.transcript.scroll(toRow: index, offset: 120)
+            guard let cell = app.transcript.tableView.view(atColumn: 0, row: index, makeIfNecessary: true) as? TextRowCell else { return "error row isn't drawn" }
+            let lines = cell.textView.string.components(separatedBy: CharacterSet(charactersIn: "\n\u{2028}")).filter { !$0.isEmpty }
+            return "ok \(lines.joined(separator: " | "))"
+        case "edit-message":
+            // The pencil by one of Mike's messages, as a click on it does:
+            // {"row": the row's id or its start}. `"click": true` clicks the
+            // pencil itself through the window, the row hovered first as it
+            // shows on hover, so a pencil that's drawn but doesn't answer
+            // fails (thread 3fdaaeec, 12 Nov), as calling the handler can't.
+            // `{"cmd":"edit-message","cancel":true}` leaves the edit.
+            if c["cancel"] as? Bool == true {
+                guard let id = app.selection else { return "error no thread open" }
+                app.cancelEditing(threadId: id)
+                return "ok"
+            }
+            guard let row = displayedRow(c["row"] as? String, app) else { return "error no such row" }
+            if c["click"] as? Bool == true {
+                if let failed = await clickPencil(row, app: app) { return failed }
+            } else {
+                app.transcript.editMessage(rowId: row.id)
+            }
+            return app.selection.flatMap { app.editing[$0] } != nil ? "ok editing" : "error that message can't be edited"
         case "subagent":
             // Show a sub-agent's transcript, as a click on its sidebar row
             // does: {"thread": id or prefix, "id": the sub-agent's id}.
@@ -300,13 +376,41 @@ enum Automation {
             try? await Task.sleep(for: .milliseconds(150))
             return "ok \(subagentId) \(session.displayCount) rows"
         case "new":
+            // With `project` (an id): New Thread on that project's page.
+            if let id = c["project"] as? String {
+                guard let project = app.projects.first(where: { $0.id == id }) else { return "error no project \(id)" }
+                app.newThread(in: project)
+                return "ok"
+            }
             app.newThread()
             return "ok"
         case "open-panel":
             // A thread in a panel of its own, as the row's Open in New Panel.
             let match = thread(c["id"], app)
             guard let id = match.id else { return match.error }
-            app.openThreadInPanel(id)
+            if c["keepSelected"] as? Bool == true {
+                // The state OpenElsewhereNote is there for, which no click
+                // reaches: the thread selected in the main panel as its own
+                // panel opens.
+                app.select(id)
+                let panel = WindowDock.threadPanel(id)
+                if let main = app.dock.layout.group(containing: WindowDock.main) {
+                    app.dock.open(panel, .edge(group: main.id, .right))
+                } else {
+                    app.dock.open(panel, .window(.right))
+                }
+            } else {
+                app.openThreadInPanel(id)
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+            return "ok \(id)"
+        case "move-to-main":
+            // A thread's own panel closed and the thread in the main panel,
+            // as the row's Move to Main Panel.
+            let match = thread(c["id"], app)
+            guard let id = match.id else { return match.error }
+            app.dock.close(WindowDock.threadPanel(id))
+            app.select(id)
             try? await Task.sleep(for: .milliseconds(300))
             return "ok \(id)"
         case "dock-move":
@@ -318,16 +422,36 @@ enum Automation {
             guard let edge = DockEdge(rawValue: c["edge"] as? String ?? "right") else { return "error edge is left, right, top or bottom" }
             app.dock.layout.move(panel, .window(edge))
             return "ok " + app.dock.layout.summary
+        case "label-point":
+            // Where the control whose tooltip is exactly `label` sits: "ok x y",
+            // its middle in points from the window's top left, as the GPUI
+            // app's command says it. For tools that click it with the real
+            // pointer (features/tools/menu-shot.ts).
+            guard let window, let content = window.contentView else { return "error no window" }
+            let label = c["label"] as? String ?? ""
+            // `prefix`: a control whose tooltip starts so (a row's is its title, then a newline).
+            let prefix = c["prefix"] as? Bool == true
+            guard let anchor = all(TipAnchorView.self, in: content).last(where: { (prefix ? $0.text.hasPrefix(label) : $0.text == label) && !$0.isHiddenOrHasHiddenAncestor }) else {
+                return "error nothing labelled \(label) on screen"
+            }
+            let middle = anchor.convert(NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), to: nil)
+            return "ok \(Int(middle.x.rounded())) \(Int((window.frame.height - middle.y).rounded()))"
         case "point":
             // Real events at a spot in the window, for SwiftUI controls with
             // nothing to find them by: {"cmd":"point","x":956,"y":265} clicks
-            // (points from the window's top left), with "toX" drags there,
+            // (points from the window's top left), with "toX" and "toY" drags there,
             // and "scrollX"/"scrollY" is a wheel, in lines. They go straight
             // to the window, so Mike's pointer stays where it is.
-            // {"review": id}: in that review's own window.
+            // {"review": id}: in that review's own window. {"settings": true}:
+            // in the Settings window. "holdMs" waits with the button still
+            // down at the end of a drag, for a `shot` of it mid-drag.
             let reviewWindow = (c["review"] as? String).flatMap { id in app.reviewWindows.values.first { $0.session.review.id == id }?.window }
-            guard let window = reviewWindow ?? window, let x = c["x"] as? Double, let y = c["y"] as? Double else { return "error point needs x and y" }
+            let settingsWindow = c["settings"] as? Bool == true ? SettingsWindow.current : nil
+            guard let window = reviewWindow ?? settingsWindow ?? window, let x = c["x"] as? Double, let y = c["y"] as? Double else { return "error point needs x and y" }
             let at = { (px: Double) in NSPoint(x: px, y: window.frame.height - y) }
+            // Anywhere on the way from the start to (toX, toY), `t` from 0 to 1.
+            let endY = (c["toY"] as? Double) ?? y
+            let along = { (t: Double, endX: Double) in NSPoint(x: x + (endX - x) * t, y: window.frame.height - (y + (endY - y) * t)) }
             if c["scrollX"] != nil || c["scrollY"] != nil {
                 let lines = (Int32(c["scrollY"] as? Double ?? 0), Int32(c["scrollX"] as? Double ?? 0))
                 guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: lines.0, wheel2: lines.1, wheel3: 0) else { return "error no event" }
@@ -359,7 +483,7 @@ enum Automation {
             // A text view's mouseDown waits in its own loop for the button to
             // come up, so a click on its words (a link, a chip) has the up
             // queued first, or the main thread sits there for good.
-            if end == x, window.contentView?.superview?.hitTest(at(x)) is NSTextView, let up = mouse(.leftMouseUp, at(x)) {
+            if end == x, endY == y, window.contentView?.superview?.hitTest(at(x)) is NSTextView, let up = mouse(.leftMouseUp, at(x)) {
                 NSApp.postEvent(up, atStart: false)
                 window.sendEvent(down)
                 try? await Task.sleep(for: .milliseconds(350))
@@ -367,13 +491,14 @@ enum Automation {
             }
             window.sendEvent(down)
             try? await Task.sleep(for: .milliseconds(40))
-            if end != x {
+            if end != x || endY != y {
                 for step in 1...8 {
-                    if let drag = mouse(.leftMouseDragged, at(x + (end - x) * Double(step) / 8)) { window.sendEvent(drag) }
+                    if let drag = mouse(.leftMouseDragged, along(Double(step) / 8, end)) { window.sendEvent(drag) }
                     try? await Task.sleep(for: .milliseconds(16))
                 }
             }
-            if let up = mouse(.leftMouseUp, at(end)) { window.sendEvent(up) }
+            if let hold = c["holdMs"] as? Double { try? await Task.sleep(for: .milliseconds(hold)) }
+            if let up = mouse(.leftMouseUp, along(1, end)) { window.sendEvent(up) }
             try? await Task.sleep(for: .milliseconds(350))
             return "ok"
         case "mouse-button":
@@ -393,6 +518,36 @@ enum Automation {
             guard MouseNavigation.handle(event, in: window, app: app) else { return "error not taken (not the main window?)" }
             let place = app.place
             return "ok \(place.mode) \(place.threadId ?? "new") back=\(app.canGoBack) forward=\(app.canGoForward)"
+        case "menu-key":
+            // A key equivalent through the main menu, as a press of it
+            // would go: {"key": "down", "modifiers": ["cmd", "opt"]}. Says
+            // whether a menu item took it, the open thread and any
+            // end-of-inbox note.
+            guard let key = c["key"] as? String else { return "error key missing" }
+            let named: [String: Int] = ["down": NSDownArrowFunctionKey, "up": NSUpArrowFunctionKey,
+                                        "left": NSLeftArrowFunctionKey, "right": NSRightArrowFunctionKey]
+            let chars = named[key].map { String(Character(UnicodeScalar($0)!)) } ?? key
+            var flags: NSEvent.ModifierFlags = []
+            for m in c["modifiers"] as? [String] ?? [] {
+                switch m {
+                case "cmd": flags.insert(.command)
+                case "opt": flags.insert(.option)
+                case "ctrl": flags.insert(.control)
+                case "shift": flags.insert(.shift)
+                default: return "error modifier is cmd, opt, ctrl or shift"
+                }
+            }
+            if named[key] != nil { flags.formUnion([.numericPad, .function]) }
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                               windowNumber: window?.windowNumber ?? 0, context: nil, characters: chars,
+                                               charactersIgnoringModifiers: chars, isARepeat: false, keyCode: 0) else { return "error no event" }
+            // A real key press has the menus updated first (a greyed-out
+            // item like Actual Size at 100%), as a scripted one doesn't.
+            NSApp.mainMenu?.items.forEach { $0.submenu?.update() }
+            let taken = NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
+            try? await Task.sleep(for: .milliseconds(150))
+            let note = app.inboxEndNote.map { $0.empty ? " note=empty" : " note=end" } ?? ""
+            return "ok taken=\(taken) selection=\(app.selection ?? "none")\(note)"
         case "options":
             return options(c, app: app)
         case "review":
@@ -425,14 +580,59 @@ enum Automation {
             // The type-less call, as ⌘V makes it: it picks the type itself,
             // which isn't `.string` (ComposerTextView.isPlainText).
             return composer.readSelection(from: board) ? "ok" : "error paste refused"
+        case "composer-clip":
+            // {"action": "copy" | "cut"}: the whole box copied or cut, as ⌘A
+            // then ⌘C or ⌘X; {"action": "paste"}: what was copied pasted back,
+            // as ⌘V. Through this instance's own pasteboard, so Mike's is
+            // left alone, and through the same writeSelection and
+            // readSelection the menu items use.
+            guard let composer = findComposer(in: window?.contentView) else { return "error no composer" }
+            window?.makeFirstResponder(composer)
+            let board = pasteboard
+            switch c["action"] as? String {
+            case let action? where action == "copy" || action == "cut":
+                composer.setSelectedRange(NSRange(location: 0, length: (composer.string as NSString).length))
+                board.clearContents()
+                guard composer.writeSelection(to: board, types: composer.writablePasteboardTypes) else { return "error nothing copied" }
+                if action == "cut" { composer.delete(nil) }
+                return "ok"
+            case "paste"?:
+                return composer.readSelection(from: board) ? "ok" : "error paste refused"
+            default:
+                return "error composer-clip takes copy, cut or paste"
+            }
+        case "beeps":
+            // How many times Return on the card had nowhere to go and beeped.
+            return "ok \(TranscriptController.returnBeeps)"
+        case "composer-chips":
+            // The chips in the box, in order: "picture: Picture 1",
+            // "card: Fix the button", "thread: Morning brief".
+            guard let composer = findComposer(in: window?.contentView), let storage = composer.textStorage else { return "error no composer" }
+            var chips: [String] = []
+            storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
+                if let picture = value as? PictureAttachment { chips.append("picture: Picture \(picture.number)") }
+                if let card = value as? CardAttachment { chips.append((card.kind == .thread ? "thread: " : "card: ") + card.title) }
+            }
+            return "ok " + json(chips)
         case "return":
             // `"shift": true` for Shift-Return (a new line, carrying a list on).
-            // `"focused": true` presses it where the cursor is, as `type` does.
-            if c["focused"] as? Bool == true { return pressAtCursor(window, characters: "\r", keyCode: 36) }
+            // `"focused": true` presses it where the cursor is, as `type` does,
+            // with `"command": true` for ⌘Return.
+            if c["focused"] as? Bool == true {
+                return pressAtCursor(window, characters: "\r", keyCode: 36, modifiers: c["command"] as? Bool == true ? .command : [])
+            }
             return pressReturn(window, shift: c["shift"] as? Bool == true)
         case "escape":
             // The Escape key, where the cursor is.
             return pressAtCursor(window, characters: "\u{1b}", keyCode: 53)
+        case "arrow":
+            // {"cmd":"arrow","dir":"down"} (or "up"), where the cursor is:
+            // the composer's slash command palette moves its pick.
+            let up = c["dir"] as? String == "up"
+            return pressAtCursor(window, characters: String(UnicodeScalar(up ? 0xF700 : 0xF701)!), keyCode: up ? 126 : 125)
+        case "tab":
+            // The Tab key, where the cursor is.
+            return pressAtCursor(window, characters: "\t", keyCode: 48)
         case "rename":
             // No title: the open thread's title becomes a field, as a click
             // does. With one: saves it, as Return in that field does.
@@ -477,24 +677,76 @@ enum Automation {
             board.clearContents()
             board.writeObjects([URL(fileURLWithPath: path) as NSURL])
             return composer.takeImages(from: board) ? "ok" : "error not an image"
-        case "browser":
-            // {"cmd":"browser","do":"click|right|scroll|key|type","x":,"y":,...}: real
-            // NSEvents to the Browser panel's page, in the page's own points,
-            // through the window as Mike's would go, without the pointer.
+        case "drop":
+            // {"cmd":"drop","path":…,"x":,"y":} drops a file at that spot in
+            // the window (points from its top left), on the view AppKit would
+            // pick: the deepest one under it signed up for a type it has. `"hover":
+            // true` stops before the drop, so a shot shows the mark;
+            // `"leave": true` drags back off. Errors list the views under it.
             guard let window = mainWindow, let content = window.contentView,
-                  let view = all(AgentSurfaceView.self, in: content).last(where: { !$0.isHiddenOrHasHiddenAncestor })
-            else { return "error no browser panel" }
-            return view.automate(c, in: window)
+                  let x = c["x"] as? Double, let y = c["y"] as? Double else { return "error drop needs x and y" }
+            let board = pasteboard
+            if let path = c["path"] as? String {
+                board.clearContents()
+                board.writeObjects([URL(fileURLWithPath: path) as NSURL])
+            }
+            let point = NSPoint(x: x, y: window.frame.height - y)
+            let hit = content.superview?.hitTest(point) ?? content.hitTest(point)
+            var view = hit
+            // As AppKit does: the first view up from the one under the
+            // pointer signed up for any type the drag has.
+            let types = Set(board.types ?? [])
+            while let v = view, types.isDisjoint(with: v.registeredDraggedTypes) { view = v.superview }
+            guard let target = view else {
+                var chain: [String] = []
+                var v = hit
+                while let each = v { chain.append("\(type(of: each))\(each.registeredDraggedTypes.isEmpty ? "" : "\(each.registeredDraggedTypes.map(\.rawValue))")"); v = each.superview }
+                return "error nothing takes files there: \(chain.joined(separator: " < "))"
+            }
+            // AppKit's own views (an image view, say) want more of a drag
+            // than this stand-in has, so those are only named.
+            guard target is ComposerDropView || target is ComposerTextView else {
+                return "error \(type(of: target)) would get it, not the composer"
+            }
+            let drag = AutomationDrag(pasteboard: board, window: window, location: point)
+            if c["leave"] as? Bool == true {
+                target.draggingExited(drag)
+                return "ok left \(type(of: target))"
+            }
+            let operation = target.draggingEntered(drag)
+            _ = target.draggingUpdated(drag)
+            if c["hover"] as? Bool == true { return "ok \(type(of: target)) \(operation.rawValue)" }
+            let dropped = target.performDragOperation(drag)
+            target.concludeDragOperation(drag)
+            target.draggingEnded(drag)
+            return dropped ? "ok dropped on \(type(of: target))" : "error \(type(of: target)) turned it away"
         case "click":
             // A visible, enabled button in the transcript with this title,
             // or this accessibility label for an icon-only one. `tip` instead
             // presses a SwiftUI control with that tooltip, through the window
             // as a real click would go, without moving the pointer.
-            if let tip = c["tip"] as? String {
+            if let tip = c["tip"] as? String ?? c["tipPrefix"] as? String {
                 // {"settings": true}: in the Settings window (open it with `settings`).
-                guard let window = c["settings"] as? Bool == true ? SettingsWindow.current : mainWindow, let content = window.contentView,
-                      let anchor = all(TipAnchorView.self, in: content).last(where: { $0.text == tip && !$0.isHiddenOrHasHiddenAncestor })
-                else { return "error no control with the tip \(tip)" }
+                // A sheet over the window (the Move sheet) takes the click first.
+                // `tipPrefix` is for a tip that ends with a keyboard shortcut
+                // ("Archive (⌘E)"), which differs from one Mac to another.
+                let prefix = c["tipPrefix"] != nil
+                // The slash palette has a window of its own (SlashPalettePanel),
+                // looked in after the main window's controls. {"review": id}:
+                // in that review's own window.
+                let reviewWindow = (c["review"] as? String).flatMap { id in app.reviewWindows.values.first { $0.session.review.id == id }?.window }
+                if c["review"] != nil, reviewWindow == nil { return "error that review isn't open" }
+                let windows = reviewWindow.map { [$0] } ?? (c["settings"] as? Bool == true ? [SettingsWindow.current].compactMap { $0 }
+                    : [mainWindow?.attachedSheet ?? mainWindow].compactMap { $0 } + NSApp.windows.filter { $0 is SlashPalettePanel && $0.isVisible })
+                var found: (window: NSWindow, anchor: TipAnchorView)?
+                for candidate in windows {
+                    guard let content = candidate.contentView,
+                          let anchor = all(TipAnchorView.self, in: content).last(where: { (prefix ? $0.text.hasPrefix(tip) : $0.text == tip) && !$0.isHiddenOrHasHiddenAncestor })
+                    else { continue }
+                    found = (candidate, anchor)
+                    break
+                }
+                guard let (window, anchor) = found else { return "error no control with the tip \(tip)" }
                 let center = anchor.convert(NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), to: nil)
                 for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                     guard let event = NSEvent.mouseEvent(with: type, location: center, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -509,6 +761,32 @@ enum Automation {
                 .filter { ($0.title == title || $0.accessibilityLabel() == title) && $0.isEnabled && !$0.isHiddenOrHasHiddenAncestor }
             guard let button = buttons.last else { return "error no button \(title)" }
             button.performClick(nil)
+            return "ok"
+        case "click-at":
+            // A click at a point in the main window, in points from its
+            // top left, through the window as a real one goes, without moving
+            // the pointer. For what has no tooltip to find it by.
+            guard let window, let x = c["x"] as? Double, let y = c["y"] as? Double else { return "error needs x and y" }
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: window.frame.height - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                else { return "error no event" }
+                window.sendEvent(event)
+            }
+            return "ok"
+        case "press-button":
+            // {"cmd":"press-button","id":"b7k2abcd"} (or "title":"Fill in the
+            // form") clicks a reply button in the open thread as its pill
+            // would: presses it, or opens the thread a pressed one started.
+            let ids = (app.transcript.session?.model.rows ?? []).flatMap { row -> [String] in
+                if case .assistant(let item) = row.content { return ReplyButtons.ids(in: item.text) }
+                return []
+            }
+            let id = (c["id"] as? String).flatMap { want in ids.last { $0 == want } }
+                ?? (c["title"] as? String).flatMap { want in ids.last { ReplyButtons.shared.known($0)?.button.title == want } }
+            guard let id else { return "error no reply button like that in the open thread" }
+            guard ReplyButtons.shared.known(id) != nil else { return "error button \(id) isn't known" }
+            app.pressReplyButton(id, from: app.transcript.session?.threadId)
             return "ok"
         case "ask":
             // {"cmd":"ask","row":"ak:6","action":"pick:0:1"} clicks an open
@@ -527,11 +805,26 @@ enum Automation {
             guard let id = target.id else { return target.error }
             app.archive(id)
             return "ok \(id)"
+        case "move":
+            // Moves a thread to a runner (by name), or opens the Move sheet
+            // if there's something to say first, as Move to ▸ that runner does.
+            let target = target(c, app)
+            guard let id = target.id else { return target.error }
+            let want = (c["runner"] as? String ?? "").lowercased()
+            guard let thread = app.threads[id], let runner = app.moveTargets(for: thread).first(where: { $0.name.lowercased() == want || $0.id == want }) else {
+                return "error no runner \(want) to move it to"
+            }
+            app.openMove(id, to: runner)
+            return "ok \(id)"
         case "star", "unstar":
             let target = target(c, app)
             guard let id = target.id else { return target.error }
             app.setStarred(id, name == "star")
             return "ok \(id)"
+        case "milestone":
+            // Scripted runs never earn the note, so this is how to see it.
+            app.milestoneNote = MilestoneNote(tier: c["tier"] as? Int ?? 1000)
+            return "ok"
         case "undo-archive":
             // The Archived note's Undo.
             guard let id = app.archivedNote?.threadId else { return "error no archived note" }
@@ -565,7 +858,7 @@ enum Automation {
             // {"cmd":"panel"} toggles. On a project's page, the project's.
             guard let thread = app.paneThread else { return "error no thread selected" }
             if let id = c["id"] as? String {
-                let ids = (app.openProject == nil ? [PaneSection.highlightsId, AgentBrowser.panelId] : []) + thread.panels.map(\.id) + (thread.patches.isEmpty ? [] : [PaneSection.patchesId])
+                let ids = (app.openProject == nil ? [PaneSection.highlightsId, AgentBrowser.panelId, BuiltinPanels.files] : []) + thread.panels.map(\.id) + (thread.patches.isEmpty ? [] : [PaneSection.patchesId])
                 guard ids.contains(id) else { return "error no panel \(id); this thread has \(ids.joined(separator: ", "))" }
                 app.choosePanel(id, in: thread.id)
             } else if let show = c["show"] as? Bool {
@@ -580,6 +873,23 @@ enum Automation {
             // Blocks the main thread, to try what a freeze does: `seconds`.
             usleep(UInt32((c["seconds"] as? Double ?? 6) * 1_000_000))
             return "ok"
+        case "hangs":
+            // What HangWatch has noted beside the log: each stall, how long
+            // it lasted, and where its sample found the main thread. The
+            // GPUI app's `hangs` says the same.
+            guard let folder = logURL?.deletingLastPathComponent().appendingPathComponent("hangs") else { return "error no automation log" }
+            let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }.map { String($0.dropLast(5)) }.sorted()
+            let stalls: [[String: Any]] = names.compactMap { name in
+                guard let data = try? Data(contentsOf: folder.appendingPathComponent(name + ".json")),
+                      let record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+                let sample = (try? String(contentsOf: folder.appendingPathComponent(name + ".sample"), encoding: .utf8)) ?? ""
+                let frames = HangSample.heaviestMainThreadPath(sample)
+                var stall: [String: Any] = ["name": name, "sampled": !frames.isEmpty, "recoveredAfter": record["recoveredAfter"] ?? NSNull(), "frames": frames]
+                stall["stuckIn"] = frames.isEmpty ? NSNull() : (HangSample.deepestAppFrame(frames) ?? frames.last ?? "unknown")
+                return stall
+            }
+            let json = (try? JSONSerialization.data(withJSONObject: ["stalls": stalls])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            return "ok \(json)"
         case "convex":
             // Select through the same model as the panel's deployment menu.
             guard let thread = app.selectedThread,
@@ -616,9 +926,44 @@ enum Automation {
             // "close":true} goes back to the section. Over a text file,
             // "edit" true or false is the bar's pencil or Done, "insert"
             // types text at the end of the editor (and waits for the
-            // save, unless "wait" is false), and "resolve" ("file" or
-            // "mine") is the conflict bar's button.
+            // save, unless "wait" is false), "save" true is ⌘S, and
+            // "resolve" ("file" or "mine") is the conflict bar's button.
+            // Over any text file, "find" is ⌘F with those words typed in
+            // the find bar, "findNext" and "findPrevious" true are ⌘G and
+            // ⇧⌘G, and "findDone" true is the bar's Done; each says what
+            // the bar has found ("the: 2 of 5").
             guard let thread = app.selectedThread else { return "error no thread selected" }
+            if c["find"] != nil || c["findNext"] != nil || c["findPrevious"] != nil || c["findDone"] != nil {
+                guard let controller = TextFileController.current, app.panePreview[thread.id]?.fileURL == controller.url else {
+                    return "error no text file is showing"
+                }
+                if let query = c["find"] as? String { controller.debugFind(query) }
+                if c["findNext"] as? Bool == true { controller.debugFindStep(previous: false) }
+                if c["findPrevious"] as? Bool == true { controller.debugFindStep(previous: true) }
+                if c["findDone"] as? Bool == true { controller.debugFindDone() }
+                try? await Task.sleep(for: .milliseconds(300))
+                return "ok \(controller.debugFindLine ?? "no find bar")"
+            }
+            if c["save"] as? Bool == true {
+                guard let controller = TextFileController.current, app.panePreview[thread.id]?.editing == true else {
+                    return "error nothing is being edited"
+                }
+                controller.saveNow()
+                return "ok \(controller.conflict != nil ? "changed on disk, so not saved; " : "")file ends \(((try? String(contentsOf: controller.url, encoding: .utf8)) ?? "").suffix(40).debugDescription)"
+            }
+            if c["copyImage"] as? Bool == true {
+                // The picture's right-click Copy Image, onto a private
+                // pasteboard: says what it put there.
+                guard let view = FilePreviewView.current else { return "error no picture is showing" }
+                let board = NSPasteboard(name: NSPasteboard.Name("threadbear.automation.copy.\(ProcessInfo.processInfo.processIdentifier)"))
+                guard view.copyImage(to: board), let types = board.pasteboardItems?.first?.types else { return "error nothing copied" }
+                return "ok copied " + types.map(\.rawValue).joined(separator: ",")
+            }
+            if c["play"] as? Bool == true {
+                // The film's play button, for a picture of it playing.
+                guard FilePreviewView.current?.debugPlay() == true else { return "error no video is showing" }
+                return "ok playing"
+            }
             if c["close"] as? Bool == true {
                 app.closePreview(in: thread.id)
             } else if c["back"] as? Bool == true {
@@ -626,6 +971,13 @@ enum Automation {
             } else if let editing = c["edit"] as? Bool {
                 guard app.panePreview[thread.id]?.fileURL != nil else { return "error no file is open in the pane" }
                 app.setPreviewEditing(editing, in: thread.id)
+            } else if let raw = c["markdownView"] as? String {
+                // A pick from a Markdown file's Preview/Markdown menu, which
+                // is also how the next Markdown file opens (MarkdownViewMenu).
+                guard let view = MarkdownView(rawValue: raw) else { return "error markdownView is preview or markdown" }
+                guard let file = app.panePreview[thread.id]?.fileURL, PreviewRules.isMarkdown(file.path) else { return "error no Markdown file is open in the pane" }
+                MarkdownView.current = view
+                app.setPreviewEditing(view == .markdown, in: thread.id)
             } else if let text = c["insert"] as? String {
                 guard let controller = TextFileController.current, app.panePreview[thread.id]?.editing == true else {
                     return "error nothing is being edited"
@@ -647,6 +999,14 @@ enum Automation {
             }
             try? await Task.sleep(for: .milliseconds(300))
             return "ok \(app.panePreview[thread.id].map { "showing \($0.title)" } ?? "no preview")"
+        case "highlight":
+            return await highlightCommand(c, app: app)
+        case "tile":
+            return tile(c, app: app)
+        case "tiles":
+            return tiles(c, app: app)
+        case "viewer":
+            return viewer(c)
         case "folder":
             // {"cmd":"folder","open":"name"} is a double-click on that row of
             // the folder showing in the pane, "select" a click, "expand" its
@@ -670,6 +1030,10 @@ enum Automation {
             if let hidden = c["hidden"] as? Bool { pane.setShowHidden(hidden) }
             if let name = c["expand"] as? String, !pane.expand(name: name) { return "error no folder called \(name)" }
             if let name = c["select"] as? String, !pane.select(name: name) { return "error no row called \(name)" }
+            // A ⌘-click: that row picked as well (a table's own selecting
+            // ignores a made-up click, as "click" says).
+            if let name = c["selectAlso"] as? String, !pane.selectAlso(name: name) { return "error no row called \(name)" }
+            if c["pathMenu"] as? Bool == true { return "ok \(pane.debugPathMenu.joined(separator: " | "))" }
             if c["quickLook"] as? Bool == true {
                 try? await Task.sleep(for: .milliseconds(300))
                 return "ok would look at \(pane.quickLookPaths())"
@@ -855,21 +1219,33 @@ enum Automation {
             try? await Task.sleep(for: .milliseconds(400))
             return "ok"
         case "project":
-            // {"cmd":"project","id":"p_…"} opens a project's page in the
-            // detail area; {"cmd":"project","close":true} closes it.
+            // {"cmd":"project","id":"p_…"} (or "title") opens a project's page in the
+            // detail area; {"cmd":"project","close":true} closes it, and
+            // "newThread" true is the page's New Thread button.
             if c["close"] as? Bool == true {
                 app.openProjectId = nil
                 return "ok"
             }
-            guard let id = c["id"] as? String else {
+            // "title" finds it by name instead, for the specs.
+            guard let id = (c["id"] as? String) ?? (c["title"] as? String).flatMap({ title in app.projects.first { $0.title == title }?.id }) else {
                 return "error give an id: \(app.projects.map(\.id).joined(separator: ", "))"
             }
             guard app.project(id) != nil else { return "error no project \(id); there are \(app.projects.map(\.id).joined(separator: ", "))" }
             app.openProjectPage(id)
+            if c["newThread"] as? Bool == true, let project = app.project(id) {
+                app.newThread(in: project)
+                try? await Task.sleep(for: .milliseconds(200))
+                return "ok new thread in \(app.newThreadProjectId ?? "no project"), folder \(app.newThreadCwd ?? "default")"
+            }
             try? await Task.sleep(for: .milliseconds(200))
             return "ok"
         case "close-schedule":
             app.scheduleEditor = nil
+            return "ok"
+        case "archive-more":
+            // The Archived section's Show more row, which is often off the
+            // bottom of the list (a lazy stack doesn't draw it till then).
+            app.archiveLimit += ArchiveRows.step
             return "ok"
         case "sort":
             // The Inbox heading's sort menu.
@@ -900,6 +1276,16 @@ enum Automation {
                     return "error scheduleSection must be one of \(ScheduleSection.allCases.map(\.rawValue).joined(separator: ", "))"
                 }
                 if name == "expand" { app.collapsedScheduleSections.remove(section) } else { app.collapsedScheduleSections.insert(section) }
+                return "ok"
+            }
+            if let key = c["projectRow"] as? String {
+                // A project's row in the folded Projects view (projectDecisions
+                // experiment), by title or id, as its chevron does; "-" or
+                // "Not in a project" for the threads in none.
+                let id = key == "Not in a project" ? ProjectFolds.unfiledId
+                    : app.projects.first(where: { $0.id == key || $0.title == key })?.id ?? (key == ProjectFolds.unfiledId ? key : nil)
+                guard let id else { return "error no project \(key)" }
+                if (name == "expand") != app.openProjectRows.contains(id) { app.toggleProjectRow(id) }
                 return "ok"
             }
             if let raw = c["section"] as? String {
@@ -935,6 +1321,11 @@ enum Automation {
                 guard let review = app.reviewWindows.values.first(where: { $0.session.review.id == id })?.window else { return "error that review isn't open" }
                 window = review
             }
+            // {"settings": true}: the Settings window (open it with `settings`).
+            if c["settings"] as? Bool == true {
+                guard let settings = SettingsWindow.current, settings.isVisible else { return "error the Settings window isn't open" }
+                window = settings
+            }
             window.setContentSize(NSSize(width: number(c["w"]) ?? 1240, height: number(c["h"]) ?? 820))
             let size = AppDump.contentSize(window)
             return "ok \(Int(size.width))x\(Int(size.height))"
@@ -965,29 +1356,43 @@ enum Automation {
             return hover(c, app: app)
         case "activity":
             return await activity(c, app: app)
-        case "edit-message":
-            // Clicks the pencil by one of Mike's messages (`row`: its row id
-            // or a prefix), as he would, which loads it into the composer
-            // to edit. `{"cmd":"edit-message","cancel":true}` leaves the edit.
-            if c["cancel"] as? Bool == true {
-                guard let id = app.selection else { return "error no thread open" }
-                app.cancelEditing(threadId: id)
-                return "ok"
-            }
-            guard let prefix = c["row"] as? String, let row = displayedRow(prefix, app),
-                  let index = app.transcript.session?.displayIndex(of: row.id) else { return "error no such row" }
-            app.transcript.scroll(toRow: index, offset: 120)
-            guard let cell = app.transcript.tableView.view(atColumn: 0, row: index, makeIfNecessary: true) as? TextRowCell else { return "error row isn't drawn" }
-            guard !cell.edit.isHidden || cell.debugHover(true) else { return "error \(row.id) can't be edited" }
-            cell.edit.performClick(nil)
-            _ = cell.debugHover(false)
-            try? await Task.sleep(for: .milliseconds(100))
-            guard let id = app.selection, let edit = app.editing[id] else { return "error the edit didn't start" }
-            return "ok editing seq \(edit.seq)"
         case "swipe":
             return await swipe(c, app: app)
+        case "page-swipe":
+            return await pageSwipe(c, app: app)
         case "decide":
             return decide(c, app: app)
+        case "projectTab":
+            // {"cmd":"projectTab","tab":"decisions"|"project"} picks a tab on
+            // the open project's page as a click does; {"step": 1 or -1} is
+            // ⇧⌘] or ⇧⌘[. Says the tab showing after.
+            guard app.projectTabsShowing, let id = app.openProjectId else { return "error no project page in tabs open" }
+            if let raw = c["tab"] as? String {
+                guard let tab = ProjectTab(rawValue: raw) else { return "error tab is decisions or project" }
+                app.pickProjectTab(id, tab)
+            }
+            if let step = c["step"] as? Int { app.stepProjectTab(by: step) }
+            return "ok " + app.projectTab(id).rawValue
+        case "projectParent":
+            // {"cmd":"projectParent","title":"<project>","parent":"<project>"}
+            // makes it a part of that one, as the ... menu's Make a Part of
+            // does; "parent": "" makes it its own project again.
+            guard let title = c["title"] as? String, let project = app.projects.first(where: { $0.id == title || $0.title == title }) else {
+                return "error give a project's title or id as title"
+            }
+            let wanted = c["parent"] as? String ?? ""
+            let parentId: String
+            if wanted.isEmpty {
+                parentId = ""
+            } else {
+                guard let parent = app.projects.first(where: { $0.id == wanted || $0.title == wanted }) else { return "error no project \(wanted)" }
+                parentId = parent.id
+            }
+            app.updateProject(project.id, ProjectUpdate(parentId: parentId))
+            try? await Task.sleep(for: .milliseconds(300))
+            return "ok " + (app.project(project.id)?.parentId ?? "its own")
+        case "decision":
+            return decision(c, app: app)
         case "hints":
             ShortcutHints.shared.setShowing(c["on"] as? Bool ?? true)
             try? await Task.sleep(for: .milliseconds(100))
@@ -1002,6 +1407,13 @@ enum Automation {
             let checklist = app.setupChecklist
             let items = checklist.items.map { "[\($0.done ? "x" : " ")] \($0.item.rawValue)" }.joined(separator: ", ")
             return "ok \(checklist.left) left, icon \(app.setupShowsIcon ? "shown" : "hidden"), panel \(app.setupShown ? "open" : "closed"): \(items)"
+        case "newApp":
+            // The GPUI app's window and card (NewApp.swift), without a
+            // checkout or a thread: {"window": true, "thread": "<id>", "error": "..."}.
+            NewAppOffer.shared.preview(c, app: app)
+            try? await Task.sleep(for: .milliseconds(300))
+            let offer = NewAppOffer.shared
+            return "ok window \(offer.windowShown ? "shown" : "hidden"), card \(offer.cardShown ? "shown" : "hidden"), thread \(offer.threadId ?? "none")"
         case "tour":
             // {"do": "start"|"next"|"back"|"end"}, or nothing to just read
             // where it's at. Says the step, its title and what it lights up.
@@ -1038,6 +1450,8 @@ enum Automation {
             return "ok " + waiting.map(\.id).joined(separator: " ")
         case "chip":
             return chip(c, app: app)
+        case "draft":
+            return draft(c, app: app)
         case "link":
             // A work:, thread: or review: link in a row's text, followed as a click
             // on it would be (TranscriptController.openThreadLink).
@@ -1050,6 +1464,12 @@ enum Automation {
             return peek(c, app: app)
         case "composer-peek":
             guard let composer = findComposer(in: window?.contentView) else { return "error no composer" }
+            // `"press": true` clicks the chip; `"strip": n` (0-based) the
+            // thumbnail above the box. Either says what Quick Look shows.
+            if c["press"] as? Bool == true || c["strip"] != nil {
+                guard let opened = composer.debugOpenPicture(chip: c["number"] as? Int, strip: c["strip"] as? Int) else { return "error nothing opened" }
+                return "ok quicklook \(opened.index) of " + json(opened.paths)
+            }
             guard let number = c["number"] as? Int else {
                 composer.debugEndHover()
                 return "ok"
@@ -1057,6 +1477,32 @@ enum Automation {
             return composer.debugHoverChip(number).map { "ok window \($0)" } ?? "error no chip \(number) with a card"
         case "select-text":
             return select(c, app: app)
+        case "app-menu":
+            // The Threadbear menu's items, as it opens: titles with their
+            // keys, separators as "-".
+            guard let menu = NSApp.mainMenu?.items.first?.submenu else { return "error no app menu" }
+            menu.update()
+            return "ok " + json(menu.items.map { item in
+                item.isSeparatorItem ? "-" : item.title + (item.keyEquivalent.isEmpty ? "" : " [\(item.keyEquivalent)]")
+            })
+        case "den":
+            // Threadbear > About Threadbear, through the menu item itself.
+            guard let menu = NSApp.mainMenu?.items.first?.submenu,
+                  let index = menu.items.firstIndex(where: { $0.title == "About Threadbear" }) else { return "error no About Threadbear in the app menu" }
+            menu.update()
+            menu.performActionForItem(at: index)
+            try? await Task.sleep(for: .milliseconds(200))
+            return DenWindow.current?.isVisible == true ? "ok " + menu.items.prefix(3).map(\.title).joined(separator: " | ") : "error the Den didn't open"
+        case "room":
+            // Every login's room, as the honey pot and Usage see it:
+            // {"percent": 44}. Lasts until the runner next says otherwise.
+            guard let percent = c["percent"] as? Double else { return "error needs percent" }
+            app.accounts = app.accounts.map {
+                var account = $0
+                account.usage = AccountUsage(windows: [UsageWindow(kind: "weekly", title: "Weekly", remainingPercent: percent)])
+                return account
+            }
+            return "ok"
         case "account-ids":
             // For screenshots: accounts are titled by their email address,
             // so show their ids instead. Lasts until the next reconnect.
@@ -1104,6 +1550,8 @@ enum Automation {
             guard let path = c["path"] as? String, path.hasPrefix("/") else { return "error path must be absolute" }
             if let refused = refusesToWrite(path) { return refused }
             guard var window else { return "error no window" }
+            // {"den": true}: About Threadbear (open it with `den`).
+            if c["den"] as? Bool == true, let den = DenWindow.current { window = den }
             // {"review": id}: its own window.
             if let id = c["review"] as? String {
                 if let review = app.reviewWindows.values.first(where: { $0.session.review.id == id })?.window {
@@ -1172,6 +1620,22 @@ enum Automation {
             return "ok \(window.windowNumber) \(Int(size.width))x\(Int(size.height))"
         case "settings":
             return await settings(c, app: app)
+        case "runners-front":
+            // The Runners panel open and the main window floating in front
+            // and key, for real events on a desktop nobody's using (Tinker
+            // Desk, app/README.md "A real drag"). Says the window's number
+            // and top left in screen points.
+            guard let window else { return "error no window" }
+            app.runnersShown = true
+            window.level = .floating
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            try? await Task.sleep(for: .milliseconds(400))
+            let top = (NSScreen.screens.first?.frame.height ?? 0) - window.frame.maxY
+            return "ok \(window.windowNumber) \(Int(window.frame.minX)) \(Int(top))"
+        case "shortcuts":
+            return await shortcuts(c)
         case "focus":
             // The app acts as if it were in front, so a thread that's open
             // gets marked read the way it does when Mike looks at it. It is
@@ -1180,10 +1644,80 @@ enum Automation {
             app.actsActive = on
             if on { app.appBecameActive() }
             return "ok \(on ? "on" : "off")"
+        case "error":
+            // Puts text in the error bar, as a failure would (its
+            // Investigate button needs one to show); no text clears it.
+            if let text = c["text"] as? String {
+                app.showError(text, in: c["threadId"] as? String, doing: c["doing"] as? String)
+            } else {
+                app.errorMessage = nil
+            }
+            return "ok"
         case "waitFor":
             return await waitFor(c, app: app)
+        case "terminal":
+            // The Terminal panel: {"toggle": true} is ⌘J, {"type": "ls\r"}
+            // types into the showing thread's shell, {"put": "ls"} does what
+            // a ```bash block's play icon does; each says whether it's
+            // showing and every shell's folder. SwiftTerm doesn't take in
+            // output while the window is behind others, so look with `shot`
+            // after `front` (ask Mike first).
+            // {"show": true} brings the panel up with nothing started in it,
+            // {"keys": "ls"} and {"press": "enter"} type as `type` does (the
+            // GPUI app sends them through its keyboard), {"scroll": -5}
+            // scrolls back five lines (on, positive), and {"select": "all"},
+            // {"copy": true} and {"paste": "text"} are the terminal's own
+            // Select All, Copy and Paste; the dump's `terminal` says what it
+            // shows (the GPUI app takes the same).
+            if c["toggle"] as? Bool == true { app.toggleTerminal() }
+            if c["show"] as? Bool == true, !app.terminalShown { app.showTerminalPanel() }
+            let target = TerminalTarget.for(app.selectedThread) { app.runnerName(of: $0) }
+            if let text = c["type"] as? String { Terminals.shared.open(target).type(text) }
+            if let text = c["keys"] as? String { Terminals.shared.open(target).type(text) }
+            // An input method putting the whole text in at once (a text
+            // expander's snippet, dictation), as the GPUI app takes it.
+            if let text = c["commit"] as? String {
+                Terminals.shared.open(target).view.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
+            if let key = c["press"] as? String {
+                let named = ["enter": "\r", "tab": "\t", "escape": "\u{1b}", "ctrl-c": "\u{3}", "ctrl-u": "\u{15}", "up": "\u{1b}[A", "down": "\u{1b}[B"]
+                guard let bytes = named[key] else { return "error press takes \(named.keys.sorted().joined(separator: ", "))" }
+                Terminals.shared.open(target).type(bytes)
+            }
+            if let command = c["put"] as? String {
+                // As the block's play icon (TranscriptTextView.press): copied
+                // instead when the shell's busy.
+                app.putInTerminal(ShellBlock(command: command), from: app.selection) { outcome in
+                    if outcome == .busy || outcome == .occupied { ShellBlockIcons.copy(command) }
+                }
+            }
+            if let session = Terminals.shared.existing(for: target) {
+                if c["select"] as? String == "all" { session.view.selectAll(nil) }
+                // What SwiftTerm's Copy and Paste do, on this instance's own
+                // pasteboard rather than the Mac's (theirs is always .general).
+                if c["copy"] as? Bool == true, let text = session.view.getSelection() {
+                    app.pasteboard.clearContents()
+                    app.pasteboard.setString(text, forType: .string)
+                }
+                if let text = c["paste"] as? String { session.view.pasteChecked(text) }
+                if let lines = c["scroll"] as? Int {
+                    if lines < 0 { session.view.scrollUp(lines: -lines) } else { session.view.scrollDown(lines: lines) }
+                }
+            }
+            if let ms = c["wait"] as? Int { try? await Task.sleep(for: .milliseconds(ms)) }
+            let focused = (NSApp.mainWindow?.firstResponder as? NSView).map { String(describing: type(of: $0)) } ?? "none"
+            return "ok shown=\(app.terminalShown) focus=\(focused) cwd=\(target.cwd) shells=\(Terminals.shared.debugSummary)"
         case "menu":
             return menu(c, app: app)
+        case "composer-menu" where c["menu"] as? String == "send":
+            // Send's right-click menu (its `iconContextMenu`), through a real
+            // right-click on it: lists its items, or `click` chooses one.
+            // "Send (" is the start of its tooltip, running or not.
+            var menu: [String: Any] = ["tipPrefix": "Send (", "right": true]
+            if let title = c["click"] as? String { menu["pick"] = title }
+            let said = realMenu(menu, window: window)
+            // No menu at all is a menu with nothing in it.
+            return said == "error no menu opened" ? "ok []" : said
         case "composer-menu":
             return composerMenu(c, app: app)
         case "menu-popover":
@@ -1342,6 +1876,22 @@ enum Automation {
             guard let id = displayedRow(c["row"] as? String, app)?.id, let text = app.transcript.debugInfo(rowId: id) else { return "error no such row" }
             app.copyToPasteboard(text)
             return "ok " + json(text)
+        case "data-dir":
+            // The folder the app's files are in (shortcuts.json), so a test
+            // can edit one as Mike or an agent would.
+            return "ok \(app.dataDir.path)"
+        case "menus":
+            // Every menu in the menu bar and its items as they read: titles,
+            // keys ("⌘N"), submenus by name. For the specs on the menus.
+            return "ok " + json(mainMenus())
+        case "menu-item":
+            // An item in the menu bar by its title, as choosing it does.
+            guard let title = c["title"] as? String else { return "error title missing" }
+            guard let found = findMenuItem(title, in: NSApp.mainMenu) else { return "error no menu item \(title)" }
+            found.menu.update()
+            found.menu.performActionForItem(at: found.index)
+            try? await Task.sleep(for: .milliseconds(250))
+            return "ok"
         case "copy-thread-id":
             // What the ... menu's "Copy thread id" does.
             let target = target(c, app)
@@ -1349,8 +1899,14 @@ enum Automation {
             app.copyToPasteboard(id)
             return "ok \(id)"
         case "clipboard":
-            // This instance's pasteboard, where its Copy items went.
-            return "ok " + json(pasteboard.string(forType: .string) ?? "")
+            // This instance's pasteboard, where its Copy items went; `"type":
+            // "html"` the HTML beside the words, as a draft's Copy puts it.
+            return "ok " + json(pasteboard.string(forType: c["type"] as? String == "html" ? .html : .string) ?? "")
+        case "opened":
+            // What would have opened since the last ask (`startIfAsked`).
+            let list = opened
+            opened = []
+            return "ok " + json(list)
         case "mock":
             return await mock(c, app: app)
         case "quit":
@@ -1362,6 +1918,72 @@ enum Automation {
 }
 
 extension Automation {
+    /// The menu bar's menus and their items, updated first as a menu is
+    /// when it opens (SwiftUI builds them lazily).
+    @MainActor
+    private static func mainMenus() -> [[String: Any]] {
+        guard let menu = NSApp.mainMenu else { return [] }
+        return menu.items.compactMap { top in
+            guard let submenu = top.submenu else { return nil }
+            submenu.update()
+            let items: [[String: Any]] = submenu.items.compactMap { item in
+                if item.isSeparatorItem { return nil }
+                var out: [String: Any] = ["title": item.title, "enabled": item.isEnabled]
+                if let key = ShortcutKey(menuItem: item) { out["key"] = key.display }
+                if let sub = item.submenu {
+                    sub.update()
+                    out["items"] = sub.items.filter { !$0.isSeparatorItem }.map(\.title)
+                }
+                return out
+            }
+            return ["title": top.title, "items": items]
+        }
+    }
+
+    /// The item with that title anywhere in the menu bar: its menu and index.
+    @MainActor
+    private static func findMenuItem(_ title: String, in menu: NSMenu?) -> (menu: NSMenu, index: Int)? {
+        guard let menu else { return nil }
+        menu.update()
+        for (index, item) in menu.items.enumerated() {
+            if item.title == title, !item.isSeparatorItem { return (menu, index) }
+            if let found = findMenuItem(title, in: item.submenu) { return found }
+        }
+        return nil
+    }
+
+    /// A decision on the open project's page (the projectDecisions
+    /// experiment), through the card's own calls: `thread` (its id or
+    /// title), `pick` "ask:choice" (both 1-based, 0 for Something else),
+    /// `write` "ask:words" in its Something else box, `send` as ⌘Return
+    /// there. Says the page's decisions after, as `dump` does.
+    @MainActor
+    static func decision(_ c: [String: Any], app: AppModel) -> String {
+        guard app.projectDecisionsOn else { return "error the projectDecisions experiment is off" }
+        guard let project = app.openProject else { return "error no project page open" }
+        let shown = AppDump.projectDecisionThreads(project, app: app)
+        guard let key = c["thread"] as? String else { return "error give a thread: " + shown.map(\.title).joined(separator: ", ") }
+        guard let thread = shown.first(where: { $0.id == key || $0.title == key }) else { return "error no decision from \(key); there are " + shown.map(\.title).joined(separator: ", ") }
+        if let pick = c["pick"] as? String {
+            let parts = pick.split(separator: ":").compactMap { Int($0) }
+            guard parts.count == 2, thread.asks.indices.contains(parts[0] - 1),
+                  parts[1] == 0 || Decisions.choices(for: thread.asks[parts[0] - 1]).indices.contains(parts[1] - 1) else { return "error no choice \(pick)" }
+            app.pickDecision(thread: thread, ask: parts[0] - 1, option: parts[1] == 0 ? Decisions.ownAnswer : parts[1] - 1)
+        }
+        if let value = c["write"] as? String {
+            guard let colon = value.firstIndex(of: ":"), let n = Int(value[..<colon]), thread.asks.indices.contains(n - 1) else { return "error no ask in \(value)" }
+            let ask = n - 1
+            if let now = app.threads[thread.id], app.picks(for: now)[ask] != Decisions.ownAnswer { app.pickDecision(thread: now, ask: ask, option: Decisions.ownAnswer) }
+            if let now = app.threads[thread.id] {
+                var note = app.notes(for: now)[ask] ?? AskNote()
+                note.text = String(value[value.index(after: colon)...])
+                app.setNote(thread: now, ask: ask, note: note)
+            }
+        }
+        if c["send"] as? Bool == true { app.decisionBoxReturn(threadId: thread.id, command: true) }
+        return "ok " + (AppDump.projectDecisionLines(project, app: app) ?? []).joined(separator: "\n")
+    }
+
     /// The open thread's card of asks, picked as its buttons pick:
     /// `pick` is "ask:option", both 1-based ("2:1" picks the second ask's
     /// first choice, or unpicks it if it was), `clear` drops every pick,
@@ -1372,7 +1994,7 @@ extension Automation {
     @MainActor
     static func decide(_ c: [String: Any], app: AppModel) -> String {
         guard let thread = app.selectedThread else { return "error no thread open" }
-        guard Decisions.isOpen(thread) else { return "error the open thread has no card of asks to answer" }
+        guard Decisions.isOpen(thread, card: app.sessions[thread.id]?.openCard) else { return "error the open thread has no card of asks to answer" }
         if c["clear"] as? Bool == true {
             for (ask, option) in app.picks(for: thread) { app.pickAnswer(thread: thread, ask: ask, option: option) }
         }
@@ -1435,5 +2057,29 @@ private final class FrameWatch: NSObject {
         let dropped = gaps.filter { $0 > frame * 1.5 }.count
         return String(format: "%d frames at %.1f ms, %d dropped, worst %.0f ms, %d over 20 ms", gaps.count + 1, frame, dropped, worst, missed)
     }
+}
+
+/// Just enough of a drag for `drop`: a file at a spot in the window.
+private final class AutomationDrag: NSObject, NSDraggingInfo {
+    let draggingPasteboard: NSPasteboard
+    let draggingDestinationWindow: NSWindow?
+    let draggingLocation: NSPoint
+    init(pasteboard: NSPasteboard, window: NSWindow, location: NSPoint) {
+        draggingPasteboard = pasteboard
+        draggingDestinationWindow = window
+        draggingLocation = location
+    }
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggedImageLocation: NSPoint { draggingLocation }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func resetSpringLoading() {}
 }
 #endif

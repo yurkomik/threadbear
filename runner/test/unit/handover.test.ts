@@ -5,11 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { openCardEvents, phoneCommands, primaryRemote, ThreadRouter } from '../../src/handover.ts';
+import type { PersistedEvent } from '../../src/protocol.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, testConfig, tick, type Harness } from '../helpers/fakes.ts';
-import { Runner, type Notification } from '../../src/runner.ts';
+import { Runner, SAVE_RETRY_MS, type Notification } from '../../src/runner.ts';
 import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
+import { RpcClientError } from '../../src/client.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
 
 const MIN = 60_000;
@@ -79,6 +82,26 @@ test('a draining runner lets idle threads go at once and keeps a busy one until 
   assert.equal(b.adapter.last.opts.sessionId, s2.opts.sessionId);
 });
 
+// The old runner still answers the app on the runner's port for a few
+// seconds after letting the idle threads go, until its drain port is up.
+// Mike picked an effort then and saw "Thread not found" (7 Nov): the app
+// tries again on the new runner on these words (AppModel.turnedAwayByRestart).
+test('a thread a draining runner has let go is "handing over", not "not found", until the new runner has it', async () => {
+  const h = makeHarness();
+  const idle = create(h, 'idle one').thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await h.runner.beginDrain([], { onHandedOver: () => {}, backgroundMs: 30 * MIN });
+  assert.equal(h.runner.has(idle.id), false);
+  const handingOver = (e: unknown) => e instanceof RpcError && e.code === ErrorCode.busy && e.message.startsWith('The runner is handing over to a new one');
+  assert.throws(() => h.runner.update({ threadId: idle.id, effort: 'high' }), handingOver);
+  assert.throws(() => h.runner.get(idle.id), handingOver);
+  assert.throws(() => h.runner.send(idle.id, 'hello'), handingOver);
+  // Without a drain, a thread that isn't there is still not found.
+  const fresh = makeHarness();
+  assert.throws(() => fresh.runner.get(idle.id), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+});
+
 test('a message queued during the turn moves across with the thread and starts on the new runner', async () => {
   const h = makeHarness();
   const t = create(h).thread;
@@ -110,7 +133,7 @@ test('a message to a thread that background work is holding starts at once on th
   const handed: string[] = [];
   await h.runner.beginDrain([t.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * MIN });
   assert.deepEqual(handed, []);
-  // Waiting for the work to end could take half an hour, with Mike's answer
+  // Waiting for the work to end could take half an hour, with Alex's answer
   // unread and his card still open.
   h.runner.send(t.id, 'how did it go?');
   assert.equal(s.sent.length, 2);
@@ -609,4 +632,478 @@ test('lsof is looked for only where a Mac and Linux keep it', async () => {
   assert.equal(lsofPath((f) => f === '/usr/sbin/lsof'), '/usr/sbin/lsof');
   assert.equal(lsofPath((f) => f === '/usr/bin/lsof'), '/usr/bin/lsof');
   assert.equal(lsofPath(() => false), '/usr/sbin/lsof', 'neither: fails as a missing tool, and the check refuses');
+});
+
+// From the cross-lab review of the sync fixes (Codex, 7 Nov 2026): a draining
+// runner whose socket closes is let go of before its threads are taken in, so
+// for a few seconds they were on no runner, and the mirror's prune or its
+// missing-row check could take their rows and messages for stale.
+test('Peers: the threads of a draining runner that went are arriving until they are taken in', async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
+  writeDrainInfo(h.home, { pid: 424243, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-old'] });
+  let closed!: () => void;
+  const client = {
+    call: async (method: string) => (method === 'drain.hello' ? { threads: ['t-old'] } : method === 'threads.list' ? { threads: [{ id: 't-old', title: 'Old', lastActivityAt: '' }] } : {}),
+    onNotification: () => () => {},
+    waitClosed: () => new Promise<void>((r) => (closed = r)),
+    close: () => {},
+  };
+  const adopted: string[] = [];
+  let seenWhileWaiting: boolean | undefined;
+  let alive = true;
+  let gone = false;
+  const peers = new Peers({
+    home: h.home, token: 't', log: nullLogger, sweep: async () => {}, goneWaitMs: 400,
+    alive: () => {
+      if (gone && alive) seenWhileWaiting ??= peers.isArriving('t-old') && !peers.owns('t-old');
+      return alive;
+    },
+    runner: { adopt: (id) => (adopted.push(id), undefined), publish: () => {}, waitedOnDeleted: () => {} },
+    connect: async () => client as any,
+  });
+  await peers.connectAll();
+  assert.equal(peers.owns('t-old'), true);
+  gone = true;
+  closed();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(seenWhileWaiting, true, 'between the socket closing and being taken in');
+  assert.deepEqual(peers.arrivingIds(), ['t-old']);
+  alive = false;
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(adopted, ['t-old']);
+  assert.equal(peers.isArriving('t-old'), false);
+});
+
+test("Peers: a thread that can't be taken in stays arriving, and one being handed over itself stops nothing", async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, removeDrainInfo, Peers } = await import('../../src/handover.ts');
+  const make = (pid: number, threads: string[], adopt: (id: string) => void, staysUp = false) => {
+    writeDrainInfo(h.home, { pid, port: 1, version: 'old', since: new Date().toISOString(), threads });
+    let closed!: () => void;
+    let gone = false;
+    const swept: number[] = [];
+    const peers = new Peers({
+      home: h.home, token: 't', log: nullLogger, goneWaitMs: staysUp ? 400 : 50, alive: () => staysUp || !gone,
+      sweep: async (p) => void swept.push(p),
+      runner: { adopt: (id) => (adopt(id), undefined), publish: () => {}, waitedOnDeleted: () => {} },
+      connect: async () => ({
+        call: async (method: string) => (method === 'drain.hello' ? { threads } : method === 'threads.list' ? { threads: threads.map((id) => ({ id, title: id, lastActivityAt: '' })) } : {}),
+        onNotification: () => () => {},
+        waitClosed: () => new Promise<void>((r) => (closed = r)),
+        close: () => {},
+      }) as any,
+    });
+    return { peers, close: () => ((gone = true), closed()), swept };
+  };
+  const adopted: string[] = [];
+  const a = make(424250, ['bad', 'good'], (id) => {
+    if (id === 'bad') throw new Error('disk full');
+    adopted.push(id);
+  });
+  await a.peers.connectAll();
+  a.close();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(adopted, ['good'], 'the rest are still taken in');
+  assert.deepEqual(a.peers.arrivingIds(), ['bad']);
+  removeDrainInfo(h.home, 424250);
+
+  // Handing over itself while it waits: the draining runner isn't stopped from here.
+  const took: string[] = [];
+  const b = make(424251, ['t'], (id) => took.push(id), true);
+  await b.peers.connectAll();
+  b.close();
+  await new Promise((r) => setTimeout(r, 100));
+  b.peers.close();
+  await new Promise((r) => setTimeout(r, 700));
+  assert.deepEqual(b.swept, []);
+  assert.deepEqual(took, []);
+});
+
+// docs/protocol.md, "Who stopped it": his Stop on the phone says so; an agent's
+// interrupt_thread, which goes through the router, doesn't.
+test("only the phone's Stop counts as Alex's, not an agent's interrupt_thread", async () => {
+  const h = makeHarness();
+  const ask = () => {
+    const { thread } = h.runner.create({ text: 'go', cwd: h.cfg.defaults.cwd, accountId: 'claude-3', permissionMode: 'ask' });
+    const s = h.adapter.last;
+    s.init();
+    s.result();
+    return { id: thread.id, answer: s.sink.requestApproval({ name: 'Write', title: 'Write a', input: {}, canAlwaysAllow: false, signal: new AbortController().signal }) };
+  };
+  const phone = ask();
+  await phoneCommands(h.runner).interrupt!(phone.id);
+  assert.equal((await phone.answer).stopped, true);
+  const agent = ask();
+  await new ThreadRouter(h.runner, () => undefined).interrupt(agent.id);
+  assert.equal((await agent.answer).stopped, undefined);
+});
+
+// THREADBEAR-9: flush took the thread out of `dirty` before saving, so a
+// failed save stayed lost until something else changed the thread, and a
+// draining runner's last save could be lost for good.
+function failSaves(h: Harness, times: number) {
+  const realSave = h.store.save.bind(h.store);
+  let left = times;
+  h.store.save = (rec) => {
+    if (left-- > 0) throw new Error('ENOENT: temp file went');
+    realSave(rec);
+  };
+}
+
+test('a thread whose save failed is saved again by itself', () => {
+  const errors: string[] = [];
+  const h = makeHarness(undefined, {}, { log: { ...nullLogger, error: (m: string) => errors.push(m) } });
+  const t = create(h).thread;
+  h.adapter.last.init();
+  h.runner.flush();
+
+  failSaves(h, 3);
+  h.runner.update({ threadId: t.id, title: 'Renamed' });
+  assert.notEqual(JSON.parse(fs.readFileSync(threadFile(h, t.id), 'utf8')).title, 'Renamed');
+  // Said once, not on every try: it goes to Sentry.
+  assert.deepEqual(errors, ['could not save thread']);
+
+  const updates = () => h.notes.filter((n) => n.method === 'thread.updated' && (n as any).params.thread.id === t.id).map((n) => (n as any).params.thread.title);
+  const seen = updates().length;
+  // A retry with nothing new tells nobody; a change while it fails still does.
+  h.clock.advance(SAVE_RETRY_MS);
+  assert.equal(updates().length, seen);
+  h.runner.update({ threadId: t.id, title: 'Renamed again' });
+  assert.deepEqual(updates().slice(seen), ['Renamed again']);
+  h.clock.advance(SAVE_RETRY_MS);
+  assert.equal(JSON.parse(fs.readFileSync(threadFile(h, t.id), 'utf8')).title, 'Renamed again');
+  assert.deepEqual(errors, ['could not save thread']);
+  // Saved, so nothing is left waiting to try again.
+  const before = h.clock.pending();
+  h.clock.advance(SAVE_RETRY_MS);
+  assert.equal(h.clock.pending(), before);
+});
+
+test("a retried save doesn't bring back a thread deleted in the meantime", () => {
+  const h = makeHarness();
+  const t = create(h).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  h.runner.flush();
+
+  failSaves(h, 1);
+  h.runner.update({ threadId: t.id, title: 'Renamed' });
+  h.runner.delete(t.id);
+  h.clock.advance(SAVE_RETRY_MS);
+
+  assert.equal(fs.existsSync(path.join(h.home, 'threads', t.id)), false);
+});
+
+test("a retried save doesn't overwrite a thread that has gone to the new runner", async () => {
+  const h = makeHarness();
+  const t = create(h).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  h.runner.flush();
+
+  failSaves(h, 1);
+  h.runner.update({ threadId: t.id, title: 'Renamed' });
+  await h.runner.beginDrain([], { onHandedOver: () => {} });
+  await tick();
+  assert.equal(h.runner.has(t.id), false);
+  // Letting it go saved it, with what the failed save was carrying.
+  assert.equal(JSON.parse(fs.readFileSync(threadFile(h, t.id), 'utf8')).title, 'Renamed');
+
+  // The new runner has moved it on since.
+  const file = threadFile(h, t.id);
+  const newer = { ...JSON.parse(fs.readFileSync(file, 'utf8')), title: 'From the new runner' };
+  fs.writeFileSync(file, JSON.stringify(newer));
+  h.clock.advance(SAVE_RETRY_MS);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).title, 'From the new runner');
+});
+
+test('a save that fails while the runner stops leaves no timer behind', async () => {
+  const h = makeHarness();
+  const t = create(h).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  h.runner.flush();
+
+  let tries = 0;
+  h.store.save = () => {
+    tries++;
+    throw new Error('disk full');
+  };
+  h.runner.update({ threadId: t.id, title: 'Renamed' });
+  await h.runner.shutdown();
+  const after = tries;
+  h.clock.advance(SAVE_RETRY_MS * 3);
+  assert.equal(tries, after, 'no save is tried after the runner stopped');
+  assert.equal(h.runner.saveRetryTimer, undefined);
+  assert.notEqual(JSON.parse(fs.readFileSync(threadFile(h, t.id), 'utf8')).title, 'Renamed');
+});
+
+test('a kept thread whose wake time in words is still being worked out stays until it is', async () => {
+  // Codex's review: it crossed with wakeWhen.pending, so the new runner woke
+  // it and this runner's answer went nowhere.
+  const h = makeHarness();
+  const t = create(h).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick();
+  const rec = (h.runner as any).threads.get(t.id).rec;
+  rec.wakeWhen = { said: 'tomorrow', pending: true };
+  const handed: string[] = [];
+  await h.runner.beginDrain([t.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * MIN });
+  (h.runner as any).checkHandovers();
+  await tick();
+  assert.deepEqual(handed, []);
+  assert.deepEqual(h.runner.keeping(), [t.id]);
+  rec.wakeWhen = { said: 'tomorrow' };
+  (h.runner as any).checkHandovers();
+  await tick();
+  assert.deepEqual(handed, [t.id]);
+});
+
+test('an idle thread hibernating in words is kept by a drain that was not asked to keep it', async () => {
+  // Codex's second round: a restart keeps only busy threads, and beginDrain let this one go at once.
+  const h = makeHarness();
+  const t = create(h).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick();
+  (h.runner as any).threads.get(t.id).rec.wakeWhen = { said: 'tomorrow', pending: true };
+  await h.runner.beginDrain([], { onHandedOver: () => {}, backgroundMs: 30 * MIN });
+  assert.deepEqual(h.runner.keeping(), [t.id]);
+});
+
+// 8 Nov: a thread finishing its turn on a draining runner couldn't
+// send_message the cloud runner's thread its brief named, as a draining
+// runner's tools left other runners' threads out.
+test('primaryRemote: a draining runner reaches other runners\' threads through the primary', async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const rows = { runners: [{ id: 'cloud', name: 'Cloud box', online: true, lastSeenAt: '' }], threads: [{ threadId: 'ba5bb5ec-1', runnerId: 'cloud', title: 'Rust port' }] };
+  const link = {
+    call: async <T,>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+      calls.push([method, params]);
+      return (method === 'remoteThreads.list' ? rows : { queued: false }) as T;
+    },
+  };
+  const remote = primaryRemote(link);
+  const listed = await remote.list();
+  assert.equal(listed.threads[0].threadId, 'ba5bb5ec-1');
+  assert.deepEqual(calls[0], ['remoteThreads.list', { forTools: true }], 'the primary waits for the rows, as for its own tools');
+  await remote.call('ba5bb5ec-1', 'threads.send', { text: 'hi' });
+  assert.deepEqual(calls.at(-1), ['threads.send', { threadId: 'ba5bb5ec-1', text: 'hi' }]);
+});
+
+test('openCardEvents: the requests nothing has answered, in order', () => {
+  const ts = '2026-11-13T00:00:00.000Z';
+  const events = [
+    { type: 'approval.requested', seq: 1, ts, approvalId: 'a', name: 'Bash', title: 'x', input: {}, options: ['allow'] },
+    { type: 'approval.resolved', seq: 2, ts, approvalId: 'a', decision: 'allow' },
+    { type: 'secret.requested', seq: 3, ts, approvalId: 's', label: 'Key', reason: 'why' },
+    { type: 'assistant.text', seq: 4, ts, itemId: 'i', text: 'hi' },
+    { type: 'approval.requested', seq: 5, ts, approvalId: 'b', name: 'threadbear.start_thread', title: 'Start?', input: {}, options: ['allow', 'deny'] },
+  ] as never as PersistedEvent[];
+  assert.deepEqual(openCardEvents(events).map((e) => e.seq), [3, 5]);
+});
+
+test("Peers.openCards, from a release before drain.openCards: each draining thread's unanswered cards, with its summary", async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
+  writeDrainInfo(h.home, { pid: 434343, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-wait', 't-busy'] });
+  const ts = '2026-11-13T00:00:00.000Z';
+  const logs: Record<string, unknown[]> = {
+    't-wait': [
+      { type: 'approval.requested', seq: 7, ts, approvalId: 'start-1', name: 'threadbear.start_thread', title: 'Start a thread on main?', input: {}, options: ['allow', 'deny'] },
+    ],
+    't-busy': [
+      { type: 'approval.requested', seq: 3, ts, approvalId: 'a', name: 'Bash', title: 'x', input: {}, options: ['allow'] },
+      { type: 'approval.resolved', seq: 4, ts, approvalId: 'a', decision: 'allow' },
+    ],
+  };
+  const client = {
+    call: async (method: string, p: any) => {
+      if (method === 'drain.hello') return { threads: ['t-wait', 't-busy'], version: 'old' };
+      if (method === 'drain.openCards') throw new RpcClientError(ErrorCode.methodNotFound, 'Unknown method drain.openCards');
+      if (method === 'threads.list') return { threads: ['t-wait', 't-busy'].map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
+      if (method === 'threads.events') return { events: ((logs[p.threadId] ?? []) as { seq: number }[]).filter((e) => p.beforeSeq === undefined || e.seq < p.beforeSeq) };
+      return {};
+    },
+    onNotification: () => () => {},
+    waitClosed: () => new Promise<never>(() => {}),
+    close: () => {},
+  };
+  const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect: async () => client as any, alive: () => true });
+  await peers.connectAll();
+  const found = await peers.openCards();
+  // Every thread read, so a row still showing an answered card is written again.
+  assert.deepEqual(found.map((f) => [f.thread.id, f.thread.onOldRunner, f.events.map((e) => (e as { approvalId: string }).approvalId)]), [['t-wait', true, ['start-1']], ['t-busy', true, []]]);
+});
+
+test('Peers.openCards, from a release before drain.openCards: reads the whole log a page at a time, and gives up on a runner that stops answering', async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
+  writeDrainInfo(h.home, { pid: 454545, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-long', 't-hung'] });
+  const ts = '2026-11-13T00:00:00.000Z';
+  // A sub-agent's question at seq 2, with 30 events of other work after it.
+  const long = Array.from({ length: 32 }, (_, i) => (i === 1 ? { type: 'question.requested', seq: 2, ts, approvalId: 'old-q', questions: [] } : { type: 'assistant.text', seq: i + 1, ts, itemId: `i${i}`, text: 'x' }));
+  const pages: unknown[] = [];
+  const client = {
+    call: async (method: string, p: any) => {
+      if (method === 'drain.hello') return { threads: ['t-long', 't-hung'], version: 'old' };
+      if (method === 'drain.openCards') throw new RpcClientError(ErrorCode.methodNotFound, 'Unknown method drain.openCards');
+      if (method === 'threads.list') return { threads: ['t-long', 't-hung'].map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
+      if (method === 'threads.events' && p.threadId === 't-hung') return new Promise(() => {});
+      if (method === 'threads.events') {
+        pages.push(p.beforeSeq);
+        const to = (p.beforeSeq ?? 33) - 1;
+        return { events: long.filter((e) => e.seq <= to && e.seq > to - p.limit) };
+      }
+      return {};
+    },
+    onNotification: () => () => {},
+    waitClosed: () => new Promise<never>(() => {}),
+    close: () => {},
+  };
+  const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect: async () => client as any, alive: () => true });
+  await peers.connectAll();
+  const started = Date.now();
+  const found = await peers.openCards({ page: 10, deadlineMs: 300 });
+  assert.ok(Date.now() - started < 2_000);
+  assert.deepEqual(pages, [undefined, 23, 13, 3]);
+  // The hung one isn't there: its row stays as it was.
+  assert.deepEqual(found.map((f) => [f.thread.id, f.events.map((e) => e.seq)]), [['t-long', [2]]]);
+});
+
+// THREADBEAR-1Z: read here a thread at a time on one shared deadline, the
+// first slow answer took it all, and no thread on either draining runner was
+// read. Each runner now sends a thread's open cards (drain.openCards), every
+// thread at once, and no log crosses the connection.
+test("Peers.openCards: each thread's open cards from its draining runner, all at once, a slow one costing only its own", async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
+  const since = new Date().toISOString();
+  writeDrainInfo(h.home, { pid: 474747, port: 1, version: 'older', since, threads: ['t-gone'] });
+  writeDrainInfo(h.home, { pid: 484848, port: 2, version: 'old', since, threads: ['t-hung', 't-a', 't-b'] });
+  const ts = '2026-11-13T00:00:00.000Z';
+  const asked: string[] = [];
+  const clientFor = (pid: number, threads: string[]) => ({
+    call: async (method: string, p: any) => {
+      if (method === 'drain.hello') return { threads, version: 'old' };
+      if (method === 'threads.list') return { threads: threads.map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
+      if (method !== 'threads.subscribe') asked.push(`${method} ${p.threadId}`);
+      // The first runner has stopped answering, and so has one thread on the second.
+      if (method === 'drain.openCards' && (pid === 474747 || p.threadId === 't-hung')) return new Promise(() => {});
+      if (method === 'drain.openCards') return { events: p.threadId === 't-a' ? [{ type: 'question.requested', seq: 9, ts, approvalId: 'q-a', questions: [] }] : [] };
+      return {};
+    },
+    onNotification: () => () => {},
+    waitClosed: () => new Promise<never>(() => {}),
+    close: () => {},
+  });
+  const connect = async (_port: number, _token: string, _legacy: boolean, pid: number) => clientFor(pid, pid === 474747 ? ['t-gone'] : ['t-hung', 't-a', 't-b']) as any;
+  const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect, alive: () => true });
+  await peers.connectAll();
+  const found = await peers.openCards({ deadlineMs: 300 });
+  assert.deepEqual(found.map((f) => [f.thread.id, f.thread.onOldRunner, f.events.map((e) => (e as { approvalId: string }).approvalId)]), [['t-a', true, ['q-a']], ['t-b', true, []]]);
+  assert.deepEqual(asked.sort(), ['drain.openCards t-a', 'drain.openCards t-b', 'drain.openCards t-gone', 'drain.openCards t-hung']);
+});
+
+test('Runner.openCards: the cards nothing has answered on a kept thread, a chunk of log at a time', async () => {
+  const h = makeHarness();
+  const { thread } = h.runner.create({ text: 'Clean up', accountId: 'claude-3', permissionMode: 'ask' });
+  const s = h.adapter.last;
+  s.init();
+  const ac = new AbortController();
+  // One answered, its request and answer in different chunks, then one open.
+  const first = s.sink.requestApproval({ toolUseId: 'tu0', name: 'Bash', title: 'ls', input: { command: 'ls' }, canAlwaysAllow: true, signal: ac.signal });
+  const req = h.events(thread.id).find((e) => e.type === 'approval.requested');
+  s.text('x1', 'looking');
+  h.runner.respondApproval({ threadId: thread.id, approvalId: req.approvalId, decision: 'allow' });
+  await first;
+  void s.sink.requestApproval({ toolUseId: 'tu1', name: 'Bash', title: 'rm -rf build', input: { command: 'rm -rf build' }, canAlwaysAllow: true, signal: ac.signal });
+  const idle = h.runner.create({ text: 'Other', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  const moved = (e: unknown) => e instanceof RpcError && e.code === ErrorCode.moved;
+  // Not draining: nothing kept to ask about.
+  await assert.rejects(h.runner.openCards(thread.id), moved);
+  await h.runner.beginDrain([thread.id, idle.id], { onHandedOver: () => {}, backgroundMs: 30 * MIN });
+  const show = (events: PersistedEvent[]) => events.map((e) => [e.type, (e as { title?: string }).title]);
+  assert.deepEqual(show(await h.runner.openCards(thread.id, { chunk: 2 })), [['approval.requested', 'rm -rf build']]);
+  // Past its time it stops reading: the primary has stopped waiting.
+  await assert.rejects(h.runner.openCards(thread.id, { chunk: 1, scanMs: -1 }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.busy);
+  assert.deepEqual(show(await h.runner.openCards(thread.id)), [['approval.requested', 'rm -rf build']]);
+  assert.deepEqual(await h.runner.openCards(idle.id), []);
+  await assert.rejects(h.runner.openCards('t-not-here'), moved);
+  ac.abort();
+});
+
+test('Peers.openCards, from a release before drain.openCards: each summary as it is once every log is read', async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
+  writeDrainInfo(h.home, { pid: 464646, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-a', 't-b'] });
+  const ts = '2026-11-13T00:00:00.000Z';
+  let notify: (m: string, p: any) => void = () => {};
+  const client = {
+    call: async (method: string, p: any) => {
+      if (method === 'drain.hello') return { threads: ['t-a', 't-b'], version: 'old' };
+      if (method === 'drain.openCards') throw new RpcClientError(ErrorCode.methodNotFound, 'Unknown method drain.openCards');
+      if (method === 'threads.list') return { threads: ['t-a', 't-b'].map((id) => ({ id, title: id, status: 'idle', lastActivityAt: ts })) };
+      if (method === 'threads.events' && p.threadId === 't-b') {
+        // While t-b is read, t-a (read already) asks and says it waits.
+        notify('thread.updated', { thread: { id: 't-a', title: 't-a', status: 'waiting', lastActivityAt: ts } });
+      }
+      if (method === 'threads.events') return { events: [] };
+      return {};
+    },
+    onNotification: (fn: (m: string, p: any) => void) => ((notify = fn), () => {}),
+    waitClosed: () => new Promise<never>(() => {}),
+    close: () => {},
+  };
+  const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect: async () => client as any, alive: () => true });
+  await peers.connectAll();
+  const found = await peers.openCards();
+  assert.deepEqual(found.map((f) => [f.thread.id, f.thread.status]), [['t-a', 'waiting'], ['t-b', 'idle']]);
+});
+
+// Daybreak 122 (13 Nov 2026): a release from that morning answered
+// drain.openCards with every kept thread's cards, { threads: [...] }, and
+// took no threadId. Read as the new shape it was events: undefined, which
+// threw in seedCards: that runner's cards and every one after it were lost.
+test("Peers.openCards: a draining runner from the morning of 13 Nov, answering every thread at once, between two of today's", async () => {
+  const h = makeHarness();
+  const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
+  const since = new Date().toISOString();
+  writeDrainInfo(h.home, { pid: 515151, port: 1, version: 'new', since, threads: ['n1'] });
+  writeDrainInfo(h.home, { pid: 525252, port: 2, version: 'morning', since, threads: ['m1', 'm2', 'm3'] });
+  writeDrainInfo(h.home, { pid: 535353, port: 3, version: 'new', since, threads: ['n2', 'odd'] });
+  const ts = '2026-11-13T00:00:00.000Z';
+  const card = (approvalId: string, seq: number) => ({ type: 'question.requested', seq, ts, approvalId, questions: [] });
+  const threadsOf: Record<number, string[]> = { 515151: ['n1'], 525252: ['m1', 'm2', 'm3'], 535353: ['n2', 'odd'] };
+  const clientFor = (pid: number) => ({
+    call: async (method: string, p: any) => {
+      const threads = threadsOf[pid]!;
+      if (method === 'drain.hello') return { threads, version: 'x' };
+      if (method === 'threads.list') return { threads: threads.map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
+      if (method === 'drain.openCards') {
+        // The morning's: params ignored, every thread's cards (m3 had none).
+        if (pid === 525252) return { threads: [{ threadId: 'm1', events: [card('q-m1', 4)] }, { threadId: 'm2', events: [card('q-m2', 7), { junk: true }] }] };
+        if (p.threadId === 'odd') return { something: 'else' };
+        return { events: [card(`q-${p.threadId}`, 3)] };
+      }
+      return {};
+    },
+    onNotification: () => () => {},
+    waitClosed: () => new Promise<never>(() => {}),
+    close: () => {},
+  });
+  const connect = async (_port: number, _token: string, _legacy: boolean, pid: number) => clientFor(pid) as any;
+  const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect, alive: () => true });
+  await peers.connectAll();
+  const found = await peers.openCards({ deadlineMs: 1000 });
+  const ids = (f: (typeof found)[number]) => f.events.map((e) => (e as { approvalId: string }).approvalId);
+  assert.deepEqual(found.map((f) => [f.thread.id, ids(f)]).sort(), [['m1', ['q-m1']], ['m2', ['q-m2']], ['n1', ['q-n1']], ['n2', ['q-n2']]]);
+  // And seeding them doesn't stop at one it can't read.
+  const { openCardsAnswer } = await import('../../src/handover.ts');
+  assert.equal(openCardsAnswer({ threads: [] }, 'm3'), undefined);
+  assert.equal(openCardsAnswer(null, 'x'), undefined);
+  assert.equal(openCardsAnswer({ events: 'no' }, 'x'), undefined);
 });

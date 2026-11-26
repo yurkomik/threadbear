@@ -158,6 +158,13 @@ final class DesignReviewTests: XCTestCase {
         XCTAssertEqual(reply?.lines, [.init(label: "End of turn: summary + what's next", text: "Picked A: summary is the agent's last message")])
     }
 
+    // The runner names the options he passed over for the agent; his bubble doesn't.
+    func testReviewReplyLeavesOutWhatHePassedOver() {
+        let text = "Review: Run commands (\(Self.id))\n\nPicked A. Small play button.\n\nPassed over: B. Run card; C. Chip. \(ReviewAnswer.passedOverTail)"
+        let reply = ReviewAnswer.parse(text, reviewId: Self.id, response: ReviewDraft(pickedId: "A"))
+        XCTAssertEqual(reply?.lines, [.init(label: "Run commands", text: "Picked A: Small play button")])
+    }
+
     func testReviewReplyNotesKeepTheirWordsAndOrder() {
         let text = "Review: Picker (r1)\n\nPicked B. One picker.\n\nNotes on A (Auto (smart)): Too clever.\n\nWith a gap): there\n\nNotes on B (One picker): Ship it"
         let reply = ReviewAnswer.parse(text, reviewId: "r1", response: ReviewDraft(pickedId: "B", notes: ["B": "Ship it", "A": "Too clever.\n\nWith a gap): there"]))
@@ -216,6 +223,14 @@ final class DesignReviewTests: XCTestCase {
         XCTAssertEqual(option.url, "http://localhost:5190")
         let plain = try JSONDecoder().decode(ReviewOption.self, from: Data(#"{"id":"B","title":"B","image":{"path":"/b.png","mediaType":"image/png"}}"#.utf8))
         XCTAssertEqual(plain.allShots.map(\.image.path), ["/b.png"])
+    }
+
+    func testAShotCanBeAVideoOrAPageWithItsStill() throws {
+        let json = #"{"id":"A","title":"Clips","image":{"path":"/a.png","mediaType":"image/png"},"shots":[{"image":{"path":"/a.png","mediaType":"image/png"},"media":{"path":"/a.mp4","mediaType":"video/mp4","width":1280,"height":720}},{"image":{"path":"/p.png","mediaType":"image/png"},"media":{"path":"/p/index.html","mediaType":"text/html"}},{"image":{"path":"/s.png","mediaType":"image/png"}}]}"#
+        let shots = try JSONDecoder().decode(ReviewOption.self, from: Data(json.utf8)).allShots
+        XCTAssertEqual(shots.map(\.video?.path), ["/a.mp4", nil, nil])
+        XCTAssertEqual(shots.map(\.page?.path), [nil, "/p/index.html", nil])
+        XCTAssertEqual(shots.map(\.image.path), ["/a.png", "/p.png", "/s.png"], "the still stays the image, for thumbnails")
     }
 
     func testReviewReplyEventReachesTheBubble() {

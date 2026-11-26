@@ -1,4 +1,4 @@
-// A schedule's check (experiment scheduleChecks, experiments.ts): a shell
+// A schedule's check: a shell
 // command its runner runs before each run, in the schedule's folder. If it
 // prints nothing, the run is skipped and no agent starts, so a watcher that
 // polls every few minutes costs nothing until there's something to do.
@@ -11,11 +11,26 @@
 // THREADBEAR_CHECK_STATE names a file of the schedule's own that the check
 // may keep state in between runs (the last id it saw), and
 // THREADBEAR_SCHEDULE_ID is the schedule's id.
+//
+// A check like that reports each thing once, so what it printed is kept in
+// a file of the schedule's own (keptCheckFile) until a run carrying it has
+// really been sent, and the run uses that rather than running the check
+// again. A restart landing between the check and the send would otherwise
+// lose it: the next runner's check finds nothing new (6 Nov 2026, schedule
+// 54f11e8a in a handover).
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { atomicWriteFileSync } from './fsutil.ts';
+import { safeStart, safeStartOfPartial } from './safe-cut.ts';
 
+// How long a check may run unless its schedule says (checkTimeoutSecs),
+// and the most it can say: a Slack read through `codex exec` took 77 s by
+// 6 Nov 2026 and failed every hour on the fixed minute (schedule 7a3a98d9).
+// The cap keeps a stuck check from holding a runner's stop for long.
 export const CHECK_TIMEOUT_MS = 60_000;
+export const MAX_CHECK_TIMEOUT_SECS = 300;
 export const CHECK_OUTPUT_CHARS = 8000;
 export const MAX_CHECK_CHARS = 2000;
 
@@ -23,6 +38,157 @@ export type CheckResult = { ok: true; output: string } | { ok: false; output: st
 
 export function checkStateFile(home: string, scheduleId: string): string {
   return path.join(home, 'schedule-checks', `${scheduleId}.state`);
+}
+
+// One per command: what a check kept is that command's news, so a changed
+// check neither sends it nor writes over it, and it's sent if that check
+// is put back.
+export function keptCheckFile(home: string, scheduleId: string, check: string): string {
+  const hash = crypto.createHash('sha256').update(check).digest('hex').slice(0, 12);
+  return path.join(home, 'schedule-checks', `${scheduleId}.${hash}.kept.json`);
+}
+
+// What a check printed that hasn't reached a thread yet, and the command
+// that printed it.
+export type KeptCheck = { check: string; at: string; extra: string };
+
+export function readKeptCheck(home: string, scheduleId: string, check: string): KeptCheck | undefined {
+  let kept: KeptCheck;
+  try {
+    kept = JSON.parse(fs.readFileSync(keptCheckFile(home, scheduleId, check), 'utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!kept || typeof kept.extra !== 'string' || kept.check !== check) return undefined;
+  return kept;
+}
+
+export function keepCheck(home: string, scheduleId: string, kept: KeptCheck): void {
+  const file = keptCheckFile(home, scheduleId, kept.check);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // It can hold whatever the check printed, so it's the user's only.
+  atomicWriteFileSync(file, JSON.stringify(kept), 0o600);
+}
+
+// That command's, or with none, all the schedule's (it's gone).
+export function dropKeptCheck(home: string, scheduleId: string, check?: string): void {
+  if (check !== undefined) {
+    fs.rmSync(keptCheckFile(home, scheduleId, check), { force: true });
+    return;
+  }
+  const dir = path.join(home, 'schedule-checks');
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) if (n.startsWith(`${scheduleId}.`) && (n.endsWith('.kept.json') || n.endsWith('.held'))) fs.rmSync(path.join(dir, n), { force: true });
+}
+
+// A check whose approval no longer holds (schedules.ts, `held`): the digest
+// of what it'd run that a thread has been told about, so that's said once
+// and later runs are skipped until it's approved again, rather than an agent
+// starting every five minutes to hear the same thing.
+function heldCheckFile(home: string, scheduleId: string): string {
+  return path.join(home, 'schedule-checks', `${scheduleId}.held`);
+}
+
+export function heldToldAbout(home: string, scheduleId: string): string | undefined {
+  try {
+    return fs.readFileSync(heldCheckFile(home, scheduleId), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+export function noteHeldTold(home: string, scheduleId: string, hash: string): void {
+  fs.mkdirSync(path.join(home, 'schedule-checks'), { recursive: true });
+  atomicWriteFileSync(heldCheckFile(home, scheduleId), hash);
+}
+
+export const HELD_EXTRA = "\n\nIts check wasn't run, as what it runs has changed since it was approved (or it was never approved on this runner). So this run went ahead without it, and later runs are skipped until it's approved again. Look at what it runs, and if that's fine, call update_schedule with the same check to approve it as it is now.";
+export const HELD_SKIP = "Its check is waiting to be approved again, as what it runs has changed: update_schedule with the same check approves it.";
+
+// A check under way in some runner process, so another one (the next
+// release, in a handover) waits for it rather than running it again: the
+// first will keep what it prints. A marker whose process has gone, or that
+// is older than any check can run, doesn't count.
+export function runningCheckFile(home: string, scheduleId: string): string {
+  return path.join(home, 'schedule-checks', `${scheduleId}.running.json`);
+}
+
+// limitMs: its time limit, so another process knows when the marker has
+// gone stale. A marker without one (an older release's) had a minute.
+// `command` and `cwd`: what's running and where, so the runner on the
+// other side of a handover keeps an edit of its scripts asking until it
+// ends, though the schedule was changed or deleted there meanwhile
+// (writeRunsAsCode; verify-fix on Daybreak 126).
+export function markCheckRunning(home: string, scheduleId: string, at: number, limitMs = CHECK_TIMEOUT_MS, run?: { command: string; cwd: string }): void {
+  atomicWriteFileSync(runningCheckFile(home, scheduleId), JSON.stringify({ pid: process.pid, at, limitMs, ...(run ? { command: run.command, cwd: run.cwd } : {}) }), 0o600);
+}
+
+// A schedule's own time limit for its check, in ms.
+// A record from the backend hasn't been through checkedTimeout, so anything
+// but a positive number is the default rather than a timer firing at once.
+export function checkLimitMs(checkTimeoutSecs: unknown): number {
+  if (typeof checkTimeoutSecs !== 'number' || !(checkTimeoutSecs > 0)) return CHECK_TIMEOUT_MS;
+  return Math.min(checkTimeoutSecs, MAX_CHECK_TIMEOUT_SECS) * 1000;
+}
+
+export function clearCheckRunning(home: string, scheduleId: string): void {
+  fs.rmSync(runningCheckFile(home, scheduleId), { force: true });
+}
+
+type RunningMarker = { pid?: unknown; at?: unknown; limitMs?: unknown; command?: unknown; cwd?: unknown };
+
+function readMarker(file: string): RunningMarker | undefined {
+  try {
+    const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return m && typeof m === 'object' ? m : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Whether a marker is another live process's check, under its time limit.
+function liveElsewhere(m: RunningMarker | undefined, now: number): boolean {
+  if (typeof m?.pid !== 'number' || typeof m.at !== 'number' || m.pid === process.pid) return false;
+  const limit = typeof m.limitMs === 'number' && m.limitMs > 0 ? Math.min(m.limitMs, MAX_CHECK_TIMEOUT_SECS * 1000) : CHECK_TIMEOUT_MS;
+  if (now - m.at > limit * 2) return false;
+  try {
+    process.kill(m.pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: it's there, just not ours to signal.
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+export function checkRunningElsewhere(home: string, scheduleId: string, now: number): boolean {
+  return liveElsewhere(readMarker(runningCheckFile(home, scheduleId)), now);
+}
+
+// The checks another runner process (the old release, in a handover) is
+// running now, with where. `unknown`: one is running whose marker doesn't
+// say what (an older release's), so what it may open can't be told.
+export function checksRunningElsewhere(home: string, now: number): { checks: { command: string; cwd: string }[]; unknown: boolean } {
+  const dir = path.join(home, 'schedule-checks');
+  const out = { checks: [] as { command: string; cwd: string }[], unknown: false };
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return out;
+  }
+  for (const n of names) {
+    if (!n.endsWith('.running.json')) continue;
+    const m = readMarker(path.join(dir, n));
+    if (!liveElsewhere(m, now)) continue;
+    if (typeof m!.command === 'string' && typeof m!.cwd === 'string') out.checks.push({ command: m!.command, cwd: m!.cwd });
+    else out.unknown = true;
+  }
+  return out;
 }
 
 export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }): Promise<CheckResult> {
@@ -48,9 +214,15 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
       // Its own process group, so a timeout stops whatever it started too.
       detached: true,
     });
+    // Whether what's kept has lost its start, maybe in a secret whose start is gone.
+    let cutFront = false;
     const take = (b: Buffer) => {
       // Keep the end: the last lines of a long output say the most.
-      out = (out + b.toString('utf8')).slice(-CHECK_OUTPUT_CHARS * 2);
+      out += b.toString('utf8');
+      if (out.length > CHECK_OUTPUT_CHARS * 2) {
+        out = out.slice(-CHECK_OUTPUT_CHARS * 2);
+        cutFront = true;
+      }
     };
     child.stdout?.on('data', take);
     child.stderr?.on('data', take);
@@ -60,19 +232,27 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
       } catch {
         child.kill('SIGKILL');
       }
-      finish({ ok: false, output: clip(out), why: `it took longer than ${Math.round((p.timeoutMs ?? CHECK_TIMEOUT_MS) / 1000)} seconds` });
+      // Says how to give it longer, for the agent that reads it.
+      finish({ ok: false, output: clip(out, cutFront), why: `it took longer than ${Math.round((p.timeoutMs ?? CHECK_TIMEOUT_MS) / 1000)} seconds; the schedule's checkTimeoutSecs can give it up to ${MAX_CHECK_TIMEOUT_SECS}` });
     }, p.timeoutMs ?? CHECK_TIMEOUT_MS);
-    child.on('error', (e) => finish({ ok: false, output: clip(out), why: e.message }));
+    child.on('error', (e) => finish({ ok: false, output: clip(out, cutFront), why: e.message }));
     child.on('close', (code, signal) => {
-      if (code === 0) finish({ ok: true, output: clip(out) });
-      else finish({ ok: false, output: clip(out), why: signal ? `it was stopped by ${signal}` : `it exited with ${code}` });
+      if (code === 0) finish({ ok: true, output: clip(out, cutFront) });
+      else finish({ ok: false, output: clip(out, cutFront), why: signal ? `it was stopped by ${signal}` : `it exited with ${code}` });
     });
   });
 }
 
-function clip(s: string): string {
+// Its last part, begun where no secret is cut in two (safe-cut.ts). One whose
+// start was let go of (cutFront) is never begun in the run it was let go in,
+// and the place is found in the buffer as kept, before anything's trimmed:
+// it's always CHECK_OUTPUT_CHARS in, so that much before it is looked at.
+// Trimmed first, spaces at the end pulled a password's middle to the front
+// with its start gone (Codex's review, 8 Nov).
+function clip(s: string, cutFront: boolean): string {
+  if (cutFront) return '…' + s.slice(safeStartOfPartial(s, Math.max(0, s.length - CHECK_OUTPUT_CHARS))).trim();
   const t = s.trim();
-  return t.length > CHECK_OUTPUT_CHARS ? '…' + t.slice(-CHECK_OUTPUT_CHARS) : t;
+  return t.length > CHECK_OUTPUT_CHARS ? '…' + t.slice(safeStart(t, t.length - CHECK_OUTPUT_CHARS)) : t;
 }
 
 // What goes under the scheduled message, or that the run is skipped.

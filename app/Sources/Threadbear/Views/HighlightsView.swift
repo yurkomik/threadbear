@@ -14,14 +14,17 @@ import UniformTypeIdentifiers
 struct HighlightsView: View {
     @Environment(AppModel.self) private var app
     let thread: ThreadSummary
-    @State private var editedOpen = false
-    /// "Show all" on Links and Changes, for the thread on show.
-    @State private var allLinks = false
-    @State private var allCommits = false
-    @State private var allSubagents = false
-    @State private var allStarted = false
+    /// The edited files open, and "Show all" on the long groups, for the
+    /// thread on show (the view is rebuilt per thread).
+    @State private var flags = HighlightsFlags()
 
     var body: some View {
+        // The scripted app reads and sets these (HighlightsFlags).
+        content.onAppear { HighlightsFlags.register(flags) }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         if app.highlightsUnsupported {
             PaneNote(text: "This runner doesn't keep highlights yet.")
         } else if let fetched = app.highlights[thread.id] {
@@ -32,7 +35,7 @@ struct HighlightsView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        content(sections, projects: projects)
+                        rows(sections, projects: projects)
                     }
                     .padding(.bottom, zoomed(16))
                 }
@@ -53,7 +56,7 @@ struct HighlightsView: View {
     }
 
     @ViewBuilder
-    private func content(_ sections: HighlightSections, projects: [HighlightProjects.Row]) -> some View {
+    private func rows(_ sections: HighlightSections, projects: [HighlightProjects.Row]) -> some View {
         ForEach(toolPanels) { panel in
             ToolCard(panel: panel) { app.choosePanel(panel.id, in: thread.id) }
                 .padding(.horizontal, SidebarMetrics.outerInset)
@@ -126,9 +129,9 @@ struct HighlightsView: View {
             let all = SubagentRows.highlights(thread)
             SectionHeading(title: "Sub-agents", icon: "person.2", fold: fold(HighlightFold.subagents, count: all.count))
             if !isFolded(HighlightFold.subagents) {
-                let subagents = HighlightSections.capped(all, limit: HighlightSections.subagentLimit, showAll: allSubagents)
+                let subagents = HighlightSections.capped(all, limit: HighlightSections.subagentLimit, showAll: flags.allSubagents)
                 ForEach(subagents.shown) { subagentRow($0) }
-                if subagents.more > 0 { showAll(all.count) { allSubagents = true } }
+                if subagents.more > 0 { showAll(all.count) { flags.allSubagents = true } }
             }
         }
         // The threads it handed work to, or is waiting on, with where each
@@ -137,9 +140,9 @@ struct HighlightsView: View {
         if !started.isEmpty {
             SectionHeading(title: "Threads it started", icon: "pawprint", fold: fold(HighlightFold.startedThreads, count: started.count))
             if !isFolded(HighlightFold.startedThreads) {
-                let shown = HighlightSections.capped(started, limit: HighlightSections.subagentLimit, showAll: allStarted)
+                let shown = HighlightSections.capped(started, limit: HighlightSections.subagentLimit, showAll: flags.allStarted)
                 ForEach(shown.shown) { startedRow($0) }
-                if shown.more > 0 { showAll(started.count) { allStarted = true } }
+                if shown.more > 0 { showAll(started.count) { flags.allStarted = true } }
             }
         }
         if !sections.pinned.isEmpty {
@@ -157,17 +160,17 @@ struct HighlightsView: View {
         if !sections.links.isEmpty {
             SectionHeading(title: "Links", icon: "link", fold: fold(HighlightFold.links, count: sections.links.count))
             if !isFolded(HighlightFold.links) {
-                let links = HighlightSections.capped(sections.links, limit: HighlightSections.linkLimit, showAll: allLinks)
+                let links = HighlightSections.capped(sections.links, limit: HighlightSections.linkLimit, showAll: flags.allLinks)
                 ForEach(links.shown) { row($0) }
-                if links.more > 0 { showAll(sections.links.count) { allLinks = true } }
+                if links.more > 0 { showAll(sections.links.count) { flags.allLinks = true } }
             }
         }
         if !sections.commits.isEmpty || !sections.edited.isEmpty {
             SectionHeading(title: "Changes", icon: "arrow.triangle.branch", fold: fold(HighlightFold.changes, count: sections.commits.count + sections.edited.count))
             if !isFolded(HighlightFold.changes) {
-                let commits = HighlightSections.capped(sections.commits, limit: HighlightSections.commitLimit, showAll: allCommits)
+                let commits = HighlightSections.capped(sections.commits, limit: HighlightSections.commitLimit, showAll: flags.allCommits)
                 ForEach(commits.shown) { row($0) }
-                if commits.more > 0 { showAll(sections.commits.count) { allCommits = true } }
+                if commits.more > 0 { showAll(sections.commits.count) { flags.allCommits = true } }
                 if !sections.edited.isEmpty { edited(sections.edited) }
             }
         }
@@ -270,7 +273,7 @@ struct HighlightsView: View {
                        trailing: how.flatMap { $0.isEmpty ? nil : $0 }, note: item.note, detail: detail,
                        titleTruncation: item.path == nil ? .tail : .middle,
                        action: isCommit ? nil : { app.open(item, in: thread, external: false) })
-            .fileDrag(item.path.map(URL.init(fileURLWithPath:)) ?? item.link)
+            .fileDrag(item.path.map(URL.init(fileURLWithPath:)) ?? item.link, in: thread)
             .iconContextMenu {
                 if let path = item.path {
                     FileMenu(path: path, thread: thread, title: item.title)
@@ -299,10 +302,10 @@ struct HighlightsView: View {
     /// its own app, since it's code to read in an editor, not to review.
     @ViewBuilder
     private func edited(_ paths: [String]) -> some View {
-        PaneRow(icon: editedOpen ? "chevron.down" : "chevron.right", title: HighlightText.editedCount(paths.count), quiet: true) {
-            withAnimation(.easeOut(duration: 0.15)) { editedOpen.toggle() }
+        PaneRow(icon: flags.editedOpen ? "chevron.down" : "chevron.right", title: HighlightText.editedCount(paths.count), quiet: true) {
+            withAnimation(.easeOut(duration: 0.15)) { flags.editedOpen.toggle() }
         }
-        if editedOpen {
+        if flags.editedOpen {
             ForEach(paths, id: \.self) { path in
                 PaneRow(icon: FileIcon.symbol(forPath: path), title: (path as NSString).lastPathComponent,
                         detail: HighlightText.folder(of: path, cwd: thread.cwd), indent: true) {
@@ -313,10 +316,34 @@ struct HighlightsView: View {
                     }
                 }
                 .tip("Open in its app")
-                .fileDrag(URL(fileURLWithPath: path))
+                .fileDrag(URL(fileURLWithPath: path), in: thread)
                 .iconContextMenu { FileMenu(path: path, thread: thread, title: (path as NSString).lastPathComponent) }
             }
         }
+    }
+}
+
+/// What a Highlights view has opened: the edited files and "Show all" on its
+/// long groups. A class, so the scripted app can read and set them
+/// (`highlight` in Automation, `pane` in AppDump); a view's own @State can't
+/// be reached from outside it.
+@Observable
+final class HighlightsFlags {
+    var editedOpen = false
+    var allLinks = false
+    var allCommits = false
+    var allSubagents = false
+    var allStarted = false
+
+    #if DEBUG
+    /// The one on screen, for the scripted app.
+    nonisolated(unsafe) static weak var current: HighlightsFlags?
+    #endif
+
+    static func register(_ flags: HighlightsFlags) {
+        #if DEBUG
+        current = flags
+        #endif
     }
 }
 
@@ -384,12 +411,15 @@ private struct ProjectWhyButton: View {
 
 extension View {
     /// Drags a row's file or link out of the app (FileDrag): a file as the
-    /// file itself, for X or the Finder. Nothing for a file that's gone.
+    /// file itself, for X or the Finder. Nothing for a file that's gone,
+    /// and for another Mac's thread only this Mac's whole copy of it,
+    /// never the file here that has the same path (Daybreak, 7 Nov).
     @ViewBuilder
-    func fileDrag(_ url: URL?) -> some View {
+    func fileDrag(_ url: URL?, in thread: ThreadSummary) -> some View {
         if let url {
             onDrag {
-                guard FileDrag.writer(for: url) != nil else { return NSItemProvider() }
+                guard let url = MainActor.assumeIsolated({ AppModel.shared.localCopy(of: url, in: thread) }),
+                      FileDrag.writer(for: url) != nil else { return NSItemProvider() }
                 // A page's ?query isn't part of its file.
                 return NSItemProvider(object: (url.isFileURL ? URL(fileURLWithPath: url.path) : url) as NSURL)
             }
@@ -578,7 +608,20 @@ struct LinkMenu: View {
             Button("Preview here", systemImage: "sidebar.right") { app.preview(path: url.path, title: title, in: thread) }
             Button("Open", systemImage: "arrow.up.forward.app") { app.openLink(url, title: title, in: thread, external: true) }
         } else {
-            Button(WebLinkAction.browser.title, systemImage: WebLinkAction.browser.symbol) { app.openExternally(url) }
+            let profiles = ChromeProfiles.open()
+            if profiles.isEmpty {
+                Button(WebLinkAction.browser.title, systemImage: WebLinkAction.browser.symbol) { app.openExternally(url) }
+            }
+            // One per open Chrome profile, as in the transcript's WebLinkMenu.
+            ForEach(profiles, id: \.directory) { profile in
+                Button { ChromeProfiles.open(url, in: profile) } label: {
+                    Label {
+                        Text(ChromeProfiles.title(profile))
+                    } icon: {
+                        if let icon = ChromeProfiles.icon(profile) { Image(nsImage: icon) } else { Image(systemName: WebLinkAction.browser.symbol) }
+                    }
+                }
+            }
             if PreviewRules.isWebPage(url) {
                 Button(WebLinkAction.panel.title, systemImage: WebLinkAction.panel.symbol) { app.preview(page: url, title: title, in: thread) }
             }
@@ -610,6 +653,7 @@ struct PreviewBody: View {
         switch preview.target {
         case .page(let url) where url.isFileURL:
             LocalPagePreview(url: url, opened: preview.opened)
+                .id(url)
         case .page(let url):
             WebPanel(url: url)
         case .remote(_, let failed):
@@ -622,16 +666,6 @@ struct PreviewBody: View {
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .tip("Getting it from \(preview.away ?? "that Mac")")
-            }
-        case .file(let path) where preview.cut:
-            // Over the size cap: what came, with a word that it's cut.
-            VStack(spacing: 0) {
-                Text("Only the start of this file came from \(preview.away ?? "that Mac").")
-                    .font(.system(size: TypeScale.small))
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, zoomed(6))
-                    .frame(maxWidth: .infinity)
-                fileBody(path)
             }
         case .file(let path):
             fileBody(path)
@@ -649,52 +683,72 @@ struct PreviewBody: View {
             PaneNote(text: "This file isn't there any more.")
         } else if PreviewRules.viewer(forPath: path) == .web {
             LocalPagePreview(url: URL(fileURLWithPath: path), opened: preview.opened)
-        } else if TextFileView.shows(path) {
-            TextFileView(url: URL(fileURLWithPath: path), opened: preview.opened, editing: preview.editing)
                 .id(path)
+        } else if TextFileView.shows(path) {
+            TextFileView(url: URL(fileURLWithPath: path), opened: preview.opened, editing: preview.editing, threadId: thread.id,
+                         stayedEditing: { [thread] in app.setPreviewEditing(true, in: thread.id) })
+                // The thread too: its links are followed in that thread, and
+                // two threads on one runner can show the same copy.
+                .id("\(thread.id) \(path)")
         } else {
-            QuickLookView(url: URL(fileURLWithPath: path), opened: preview.opened)
+            QuickLookView(url: URL(fileURLWithPath: path), opened: preview.opened,
+                          reveal: preview.away == nil ? { [app] in app.revealInFinder($0.path) } : nil)
         }
     }
 }
 
-/// A local HTML file in the pane. Its scripts never run here (WebPanelPool,
+/// A local HTML file in the pane. Its scripts are off (WebPanelPool,
 /// Daybreak finding 6), so a page that draws itself would show as empty
-/// boxes with nothing to say why: one with scripts gets a line over it
-/// saying so, and a button opening it in the browser, where they run, as a
-/// double-click in the Finder would (6 Nov 2026).
+/// boxes with nothing to say why. One with scripts gets a bar over it
+/// asking: Run them reloads it in a view of its own with JavaScript on and
+/// every other guard kept, for those exact bytes only, remembered until the
+/// file changes (PreviewScriptConsent). Mike asked for it on 6 Nov 2026.
 struct LocalPagePreview: View {
-    @Environment(AppModel.self) private var app
     let url: URL
     let opened: Int
-    @State private var scripted: Bool?
+    /// What the scan found, for the file it was of: the pane keeps this
+    /// view (and its state) when another file opens in it, so nothing here
+    /// counts unless it's this file's (Codex review: a page allowed first
+    /// handed its digest to the next file with the same bytes).
+    @State private var scan: (path: String, scripts: Bool, digest: String, allowed: Bool)?
+
+    private var current: (scripts: Bool, digest: String, allowed: Bool)? {
+        guard let scan, scan.path == url.path else { return nil }
+        return (scan.scripts, scan.digest, scan.allowed)
+    }
+
+    static let explanation = "Pages open here with their scripts off, as a script could read the files the page names. Run them turns them on for this version of the page, still with no network and nothing read but what it names. If the file changes, you'll be asked again."
 
     var body: some View {
         VStack(spacing: 0) {
-            if scripted == true {
-                HStack(spacing: zoomed(8)) {
-                    Text("Scripts don't run here, so parts may be blank.")
+            if let scan = current, scan.scripts, !scan.allowed {
+                HStack(spacing: zoomed(6)) {
+                    Text("This page has scripts")
                         .font(.system(size: TypeScale.small))
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    InfoTip(Self.explanation)
                     Spacer(minLength: 0)
-                    Button("Open in Browser") { app.openExternally(url) }
-                        .controlSize(.small)
-                        .tip("Open the page in your browser, where its scripts run")
+                    Button("Run them") {
+                        PreviewScriptConsent().allow(path: url.path, digest: scan.digest)
+                        self.scan?.allowed = true
+                    }
+                    .controlSize(.small)
+                    .tip("Reload this page with its scripts on")
                 }
                 .padding(.horizontal, zoomed(10))
                 .padding(.vertical, zoomed(6))
                 Divider()
             }
-            WebPanel(url: url)
+            WebPanel(url: url, scriptsFor: current.flatMap { $0.allowed ? $0.digest : nil })
         }
         .task(id: "\(url) \(opened)") {
             let path = url.path
             let found = await Task.detached(priority: .utility) {
-                LocalPreviewSite.fileHasScripts(atPath: path)
+                LocalPreviewSite.scan(atPath: path)
             }.value
             // A scan for the page before can finish after this one's.
-            if !Task.isCancelled { scripted = found }
+            if Task.isCancelled { return }
+            scan = found.map { (path, $0.scripts, $0.digest, $0.scripts && PreviewScriptConsent().allows(path: path, digest: $0.digest)) }
         }
     }
 }
@@ -712,10 +766,14 @@ struct PreviewButtons: View {
             app.previewBack(in: thread.id)
         }
         if preview.folderPath != nil { FolderModeButton() }
-        // A copy of another Mac's file: not edited here (only the copy
-        // would change), and its folder is just the cache.
+        // Another Mac's file or folder isn't edited or revealed here.
         if let file = preview.fileURL, preview.away == nil {
-            if preview.editing {
+            if PreviewRules.isMarkdown(file.path), TextFileView.shows(file.path), TextFileView.canEdit(file.path) {
+                MarkdownViewMenu(showing: preview.editing ? .markdown : .preview) { view in
+                    MarkdownView.current = view
+                    app.setPreviewEditing(view == .markdown, in: thread.id)
+                }
+            } else if preview.editing {
                 PaneHeaderButton(symbol: "checkmark", help: "Done. What you typed is saved.") { app.setPreviewEditing(false, in: thread.id) }
             } else if TextFileView.shows(file.path), TextFileView.canEdit(file.path) {
                 PaneHeaderButton(symbol: "pencil", help: "Edit the file here. It's saved as you type.") { app.setPreviewEditing(true, in: thread.id) }
@@ -727,6 +785,44 @@ struct PreviewButtons: View {
                 app.openExternally(url)
             }
         }
+    }
+}
+
+/// A Markdown file's Preview or Markdown, in the panel's bar: the drawn
+/// page, or the raw text ready to type in. What's picked is how the next
+/// Markdown file opens too (MarkdownView).
+struct MarkdownViewMenu: View {
+    let showing: MarkdownView
+    let pick: (MarkdownView) -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        IconMenu {
+            ForEach(MarkdownView.allCases, id: \.self) { view in
+                Toggle(isOn: Binding(get: { showing == view }, set: { if $0 { pick(view) } })) {
+                    Label(view.title, systemImage: view.symbol)
+                }
+            }
+        } label: {
+            HStack(spacing: zoomed(3)) {
+                Text(showing.title)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: TypeScale.small - 2, weight: .semibold))
+            }
+            .font(.system(size: TypeScale.small, weight: .medium))
+            .foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, zoomed(7))
+            .frame(height: zoomed(26))
+            .background(hovering ? SidebarMetrics.hover : .clear, in: RoundedRectangle(cornerRadius: zoomed(6)))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .tip(showing == .preview ? "Showing it drawn as a page. Pick Markdown to edit the text." : "Showing the Markdown text, ready to type in. Pick Preview to read it as a page.")
+        .accessibilityLabel("Show as \(showing.title)")
     }
 }
 
@@ -747,6 +843,8 @@ struct QuickLookView: NSViewRepresentable {
     let url: URL
     /// Bumped by each open, so the same file opened again is read again.
     let opened: Int
+    /// Show in Finder on a picture's right-click menu (FilePreviewView.reveal).
+    var reveal: ((URL) -> Void)? = nil
 
     final class Coordinator {
         var shown: (URL, Int)?
@@ -757,6 +855,7 @@ struct QuickLookView: NSViewRepresentable {
     func makeNSView(context: Context) -> FilePreviewView { FilePreviewView() }
 
     func updateNSView(_ view: FilePreviewView, context: Context) {
+        view.reveal = reveal
         if let shown = context.coordinator.shown, shown.0 == url, shown.1 == opened { return }
         view.show(url)
         context.coordinator.shown = (url, opened)
@@ -797,9 +896,37 @@ final class FilePreviewView: NSView {
     /// Kept for the next file Quick Look shows; closing it would end it for good.
     private var quickLook: QLPreviewView?
 
+    #if DEBUG
+    /// The one in the pane, for the scripted app (AppDump's `pane`).
+    nonisolated(unsafe) static weak var current: FilePreviewView?
+    /// What it's showing: "picture 1200x800", "video 1600x1058" (just
+    /// "video" until its track has said its size), "quickLook".
+    var debugShows: String {
+        switch content {
+        case .picture(let view):
+            let rep = view.image?.representations.first
+            return "picture \(rep?.pixelsWide ?? Int(view.image?.size.width ?? 0))x\(rep?.pixelsHigh ?? Int(view.image?.size.height ?? 0))"
+        case .video: return videoSize.map { "video \(Int($0.width.rounded()))x\(Int($0.height.rounded()))" } ?? "video"
+        case .quickLook: return "quickLook"
+        case nil: return "nothing"
+        }
+    }
+
+    /// The scripted app's press of the film's play button: false when
+    /// there's no film.
+    func debugPlay() -> Bool {
+        guard case .video(let view) = content, let player = view.player else { return false }
+        player.play()
+        return true
+    }
+    #endif
+
     /// Reads `url` afresh, even when it's the file already shown.
     func show(_ url: URL) {
         self.url = url
+        #if DEBUG
+        Self.current = self
+        #endif
         let type = UTType(filenameExtension: url.pathExtension)
         if type?.conforms(to: .audiovisualContent) == true {
             let player: AVPlayerView
@@ -893,17 +1020,43 @@ final class FilePreviewView: NSView {
         return pressTarget(at: point)
     }
 
+    /// Shows the file in the Finder, for the picture's right-click menu.
+    /// Nil for a copy fetched from another Mac: its folder is just the
+    /// cache, as the panel's bar has no Reveal in Finder for one either.
+    var reveal: ((URL) -> Void)?
+
     /// A picture's right-click menu: Copy Image, to paste the picture
-    /// itself into Slack or X (Mike, 3 Nov). Copy path and Reveal in
-    /// Finder are on its Highlights row and the panel's bar already.
+    /// itself into Slack or X (Mike, 3 Nov), then Show in Finder and Copy
+    /// Path, as a file link in the transcript has. The panel's bar has a
+    /// Reveal in Finder button too, but a right-click on the picture is
+    /// where people look (Behrooz, 9 Nov).
     override func menu(for event: NSEvent) -> NSMenu? {
         guard case .picture = content else { return super.menu(for: event) }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Copy Image", symbol: "doc.on.doc", action: #selector(copyImageItem), target: self))
+        if reveal != nil {
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem(title: "Show in Finder", symbol: "folder", action: #selector(showInFinderItem), target: self))
+            menu.addItem(NSMenuItem(title: "Copy Path", symbol: "doc.on.doc", action: #selector(copyPathItem), target: self))
+        }
         return menu
     }
 
     @objc private func copyImageItem() { copyImage() }
+
+    @objc private func showInFinderItem() {
+        if let url { reveal?(url) }
+    }
+
+    @objc private func copyPathItem() { copyPath() }
+
+    /// Puts the picture's path on `pasteboard` as text.
+    @discardableResult
+    func copyPath(to pasteboard: NSPasteboard = .general) -> Bool {
+        guard let url else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(url.path, forType: .string)
+    }
 
     /// Puts the picture on `pasteboard` as the file's own bytes (a PNG
     /// stays a PNG, a GIF keeps its frames) and as TIFF, which every app

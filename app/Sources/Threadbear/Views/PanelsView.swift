@@ -5,6 +5,12 @@ import SwiftUI
 import ThreadbearCore
 import WebKit
 
+/// The rail's built-in Files panel, below the folder's own panels (such as
+/// Worktrees): the thread's folder to look through.
+enum BuiltinPanels {
+    static let files = "threadbear.files"
+}
+
 /// A pane section as a panel in the window's dock (WindowDock): Highlights,
 /// one of the thread's panels, or Patches, for the thread that's selected,
 /// or on a project's page the project's panels and Patches.
@@ -38,6 +44,11 @@ struct DockPane: View {
                     case .panel(AgentBrowser.panelId):
                         // One per thread, with its own tabs and picture.
                         AgentBrowserPanel(thread: thread).id(thread.id)
+                    case .panel(BuiltinPanels.files):
+                        // The thread's folder, browsed as a folder link is:
+                        // a file opens over it, Back comes back.
+                        PreviewBody(thread: thread, preview: app.filesPanelPreview(for: thread))
+                            .id(thread.id)
                     case .panel(let id):
                         if let panel = thread.panels.first(where: { $0.id == id }) {
                             panelView(panel, in: thread)
@@ -61,7 +72,11 @@ struct DockPane: View {
                 ConvexPanel(threadId: thread.id, panelId: panel.id, convex: convex)
                     .id("\(thread.id) \(panel.id) \(convex.deployment)")
             } else if let url = panel.pageURL {
-                WebPanel(url: url)
+                // A link to another site leaves the patch's page where it
+                // is and opens as a link from a highlight would: the browser,
+                // or a page over this panel with Back (Mike, 11 Nov: a click
+                // on a video loaded YouTube in the panel, with no way back).
+                WebPanel(url: url, leaving: { link in app.openLink(link, overPanel: panel.id, in: thread) })
             } else {
                 PaneNote(text: "This panel has no page to show.")
             }
@@ -94,11 +109,20 @@ struct DockPaneButtons: View {
                         }
                         PaneHeaderButton(symbol: "arrow.clockwise", help: "Reload panel") { pool.reloadConvex(selected) }
                         PaneHeaderButton(symbol: "arrow.up.right", help: "Open \(selected) in browser") {
-                            if let target = pool.convexBrowserURL(convex) { NSWorkspace.shared.open(target) }
+                            if let target = pool.convexBrowserURL(convex) { OpenGate.openWeb(target) }
                         }
                     } else {
-                        PaneHeaderButton(symbol: "arrow.clockwise", help: "Reload panel") { WebPanelPool.shared.reloadIfLoaded(url) }
-                        PaneHeaderButton(symbol: "arrow.up.right", help: "Open in browser") { NSWorkspace.shared.open(url) }
+                        // Its own page moved on to another (a same-site link,
+                        // a script's window.open): back a page at a time.
+                        // Reload goes back to the panel's own page.
+                        if pool.canGoBack(url) {
+                            PaneHeaderButton(symbol: "chevron.left", help: "Back") { pool.goBack(url) }
+                        }
+                        PaneHeaderButton(symbol: "arrow.clockwise", help: "Reload the panel's own page") { WebPanelPool.shared.reloadIfLoaded(url) }
+                        // The panel's page is the patch's or a runner's to say:
+                        // a web page opens, another Mac's file is fetched
+                        // from it, anything else asks (OpenGate).
+                        PaneHeaderButton(symbol: "arrow.up.right", help: "Open in browser") { app.openLink(url, in: thread, external: true) }
                     }
                 }
             }
@@ -237,6 +261,12 @@ struct PanelRail: View {
                     if tabs.contains(where: { $0.state == "yours" }) { app.showPane(.panel(AgentBrowser.panelId)) }
                 }
             }
+            // The thread's folder, in the folder browser.
+            if project == nil {
+                ActivityButton(symbol: "folder", title: "Files", tip: "The files in this thread's folder", active: app.dock.isShowing(BuiltinPanels.files)) {
+                    app.clickRail(.panel(BuiltinPanels.files), in: thread)
+                }
+            }
             Spacer(minLength: zoomed(8))
             if !thread.patches.isEmpty {
                 ActivityButton(symbol: "square.dashed", title: "Patches", badge: thread.patches.count, active: app.dock.isShowing(PaneSection.patchesId)) {
@@ -248,6 +278,9 @@ struct PanelRail: View {
         .padding(.bottom, zoomed(10))
         .frame(width: ActivityBar.width)
         .frame(maxHeight: .infinity)
+        // Opaque: in a narrow window the dock can be wider than its room
+        // and run under the rail, and its text showed through (Wayne, 9 Nov).
+        .background(Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .leading) {
             Rectangle().fill(.separator).frame(width: 0.5).padding(.vertical, zoomed(4))
         }
@@ -383,11 +416,28 @@ struct PatchesList: View {
                     Text(PatchesList.waitingText(patch, untrusted: untrusted))
                         .font(.system(size: TypeScale.detail))
                         .foregroundStyle(Color(nsColor: Theme.needsYou))
+                    let trusting = app.isTrusting(patch)
                     Button("Trust") { app.trustPatches([patch], in: thread.id) }
                         .controlSize(.small)
-                        .tip(patch.source == "claude"
-                             ? "Let this folder's Claude Code hooks, status line and MCP servers run on your Mac, and its environment settings (which can change where Claude sends your messages) apply, from your next message. Open the files below to read them first."
+                        .disabled(trusting)
+                        .tip(trusting
+                             ? "Trusting it. The runner loads its patches again, which takes a few seconds."
+                             : patch.source == "claude"
+                             ? "Let this folder's Claude Code hooks, status line and MCP servers run on your Mac, and its environment settings (which can change where Claude sends your messages) and permission rules apply, from your next message. Open the files below to read them first."
                              : "Load this patch and let its code run on your Mac from now on. Open the file below to read it first.")
+                    if trusting {
+                        SpinnerMark(color: .secondaryLabelColor).frame(width: zoomed(11), height: zoomed(11))
+                    }
+                }
+                // What its permission rules would let run without asking.
+                if let grants = patch.grants, !grants.isEmpty {
+                    ForEach(grants, id: \.self) { grant in
+                        Text(grant)
+                            .font(.system(size: TypeScale.small))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
                 }
             } else if let error = patch.error {
                 Text(error)
@@ -407,6 +457,13 @@ struct PatchesList: View {
                         .foregroundStyle(Color(nsColor: Theme.failed))
                         .textSelection(.enabled)
                 }
+                // Why threads in Ask and Auto ask before every edit.
+                if let editsAsk = patch.editsAsk {
+                    Text(editsAsk)
+                        .font(.system(size: TypeScale.detail))
+                        .foregroundStyle(Color(nsColor: Theme.needsYou))
+                        .textSelection(.enabled)
+                }
             }
             // A tool patch: why it's here, when it came from another repo.
             if let matched = patch.matched, !matched.isEmpty {
@@ -418,7 +475,7 @@ struct PatchesList: View {
             }
             if let file = patch.file {
                 Button {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: file))
+                    app.openFile(file, of: thread)
                 } label: {
                     Text(file.abbreviatingHome)
                         .font(.system(size: TypeScale.small))
@@ -432,7 +489,7 @@ struct PatchesList: View {
                 if patch.untrusted != nil, let helpers = patch.helpers, !helpers.isEmpty {
                     ForEach(helpers, id: \.self) { helper in
                         Button {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: helper))
+                            app.openFile(helper, of: thread)
                         } label: {
                             Text((patch.source == "claude" ? "Also trusts " : "Imports ") + helper.abbreviatingHome)
                                 .font(.system(size: TypeScale.small))
@@ -506,6 +563,11 @@ struct PaneNote: View {
 /// view's container, so leaving and coming back finds the page as it was.
 struct WebPanel: NSViewRepresentable {
     let url: URL
+    /// A local page's digest Mike let run its scripts (LocalPagePreview).
+    var scriptsFor: String?
+    /// A patch's panel: where a link to another site goes instead of
+    /// loading over the page (WebPanelPool.leavesPanel).
+    var leaving: ((URL) -> Void)?
     @Environment(\.isDockGhost) private var isGhost
 
     func makeNSView(context: Context) -> WebPanelContainer { WebPanelContainer() }
@@ -513,7 +575,11 @@ struct WebPanel: NSViewRepresentable {
     func updateNSView(_ container: WebPanelContainer, context: Context) {
         // The dock's drag ghost would take the page out of its panel.
         if isGhost { return }
-        container.show(WebPanelPool.shared.webView(for: url))
+        let pool = WebPanelPool.shared
+        let view = pool.webView(for: url, scriptsFor: scriptsFor)
+        // Set each time: the same page's view may be another thread's panel next.
+        pool.setLeaving(leaving.map { (url, $0) }, for: view)
+        container.show(view)
     }
 }
 
@@ -621,8 +687,8 @@ private struct ConvexPanel: View {
                         .textSelection(.enabled)
                 }
                 HStack(spacing: zoomed(8)) {
-                    if let url = signIn.url.flatMap(URL.init(string:)) {
-                        Button("Open the page again") { NSWorkspace.shared.open(url) }
+                    if let url = signIn.page {
+                        Button("Open the page again") { OpenGate.openWeb(url) }
                             .tip("Open Convex's sign-in page in your browser")
                     }
                     Button("Cancel") { stopSignIn() }
@@ -721,10 +787,17 @@ private struct ConvexPanel: View {
         signIn = ConvexLogin(state: "waiting")
         signInTask = Task {
             var status = await app.convexPanelLogin(threadId: threadId, panelId: panelId, force: force)
-            if case .success(let started) = status, let url = started.url.flatMap(URL.init(string:)) {
-                NSWorkspace.shared.open(url)
+            if case .success(let started) = status, let url = started.page {
+                OpenGate.openWeb(url)
             }
             while !Task.isCancelled, case .success(let now) = status, now.state == "waiting" {
+                // A page that isn't Convex's sign-in, first or on a later
+                // look: nothing to open, and the sign-in stops saying so.
+                if let refused = now.refusedPage {
+                    signIn = nil
+                    signInFailure = refused
+                    return
+                }
                 signIn = now
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled else { return }
@@ -782,6 +855,10 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     static let shared = WebPanelPool()
     private var views: [URL: WKWebView] = [:]
     private var order: [URL] = []
+    /// A patch panel's view: its own page, and where links off its site go.
+    private var leavers: [ObjectIdentifier: (home: URL, open: (URL) -> Void)] = [:]
+    /// canGoBack watched on each view, so the panel's Back shows and hides.
+    private var backWatches: [ObjectIdentifier: NSKeyValueObservation] = [:]
     static let capacity = 4
     private let defaults: UserDefaults
     @Published private var convexSelections: [String: String]
@@ -809,10 +886,14 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         URL(string: "https://dashboard.convex.dev/d/\(selectedConvex(configured))")
     }
 
-    func webView(for url: URL) -> WKWebView {
-        if let existing = views[url] {
-            order.removeAll { $0 == url }
-            order.append(url)
+    /// `scriptsFor`: a local page's digest Mike has let run its scripts
+    /// (PreviewScriptConsent). That view is its own, kept apart from the
+    /// static one, with JavaScript on and every other guard the same.
+    func webView(for url: URL, scriptsFor digest: String? = nil) -> WKWebView {
+        let slot = digest.map { Self.scriptsSlot(url, $0) } ?? url
+        if let existing = views[slot] {
+            order.removeAll { $0 == slot }
+            order.append(slot)
             return existing
         }
         let config = WKWebViewConfiguration()
@@ -821,38 +902,29 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             // it only itself and the assets it names (LocalPreviewSite), in
             // a store of its own so it shares nothing with dashboards' logins.
             config.setURLSchemeHandler(previews, forURLScheme: LocalPreviewSchemeHandler.scheme)
-            let store = WKWebsiteDataStore.nonPersistent()
-            // Every connection the store would make goes to a proxy on this
-            // Mac that isn't there. The rule list and the navigation policy
-            // stop loads, but WebKit opens a connection for a clicked link
-            // (and looks its host up) before asking; through the proxy, no
-            // name is looked up and nothing leaves (the egress test caught it).
-            store.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: previewProxy)]
-            // Loopback skips any proxy, so a click on a link away from the
-            // preview is stopped in the page, before WebKit would connect.
-            config.userContentController.addUserScript(WKUserScript(
-                source: LocalPreviewSchemeHandler.linkGuard, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            config.websiteDataStore = store
-            config.preferences.javaScriptCanOpenWindowsAutomatically = false
-            // A local preview is static: the page's own scripts never run.
-            // Whatever its markup names it can show, but no script can read
-            // those bytes back (verify-fix: `<a href="private.png">` let a
-            // page's script fetch the file). Other panels keep JavaScript.
-            // The app's own scripts (the link guard) still run.
-            config.defaultWebpagePreferences.allowsContentJavaScript = false
-            // WebRTC goes round proxies and content rules alike. WebKit only
-            // offers the switch privately; KVC finds `_setPeerConnectionEnabled:`.
-            if config.preferences.responds(to: NSSelectorFromString("_setPeerConnectionEnabled:")) {
-                config.preferences.setValue(false, forKey: "peerConnectionEnabled")
+            PreviewSandbox.lockDown(config, proxy: previewProxy, pageScripts: digest != nil)
+            // Once Mike lets this page's bytes run (Run them), its own view
+            // has its scripts on: a script can then read what the page
+            // names, and the guards here and in LocalPreviewSchemeHandler
+            // keep it in the pane.
+            if digest != nil {
+                config.userContentController.addUserScript(WKUserScript(
+                    source: LocalPreviewSchemeHandler.scriptsGuard, injectionTime: .atDocumentStart, forMainFrameOnly: false,
+                    in: .world(name: "threadbear-preview-guard")))
+                config.userContentController.addUserScript(WKUserScript(
+                    source: LocalPreviewSchemeHandler.clipboardGuard, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+                // And the async Clipboard API off in WebKit itself, which only
+                // offers it privately, like WebRTC's switch (PreviewSandbox).
+                Self.setFeature("AsyncClipboardAPIEnabled", false, in: config.preferences)
             }
         } else {
             config.websiteDataStore = .default()
         }
-        let view = makeView(config)
-        keep(view, as: url)
+        let view = makeView(config, sealed: digest != nil)
+        keep(view, as: slot)
         if url.isFileURL {
             // No load until the rule list blocking the network is on it.
-            withPreviewRules { [weak self, weak view] rules in
+            PreviewSandbox.withRules { [weak self, weak view] rules in
                 guard let self, let view else { return }
                 guard let rules else {
                     // Without it the page could reach the network: show nothing.
@@ -860,12 +932,24 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
                     return
                 }
                 view.configuration.userContentController.add(rules)
-                self.load(url, in: view)
+                self.load(url, in: view, scriptsFor: digest)
             }
         } else {
             load(url, in: view)
         }
         return view
+    }
+
+    /// Turns one of WebKit's features (`+[WKPreferences _features]`) on or
+    /// off, through `-_setEnabled:forFeature:`; nothing if either is gone.
+    static func setFeature(_ key: String, _ on: Bool, in preferences: WKPreferences) {
+        let features = NSSelectorFromString("_features"), set = NSSelectorFromString("_setEnabled:forFeature:")
+        guard (WKPreferences.self as AnyObject).responds(to: features), preferences.responds(to: set),
+              let list = (WKPreferences.self as AnyObject).perform(features)?.takeUnretainedValue() as? [NSObject],
+              let feature = list.first(where: { ($0.value(forKey: "key") as? String) == key }),
+              let method = class_getInstanceMethod(WKPreferences.self, set) else { return }
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        unsafeBitCast(method_getImplementation(method), to: Setter.self)(preferences, set, on, feature)
     }
 
     /// Where a local preview's connections go: a port on this Mac nothing
@@ -877,27 +961,6 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     /// by its configuration, the only kind with the preview scheme's handler.
     private func isPreviewView(_ view: WKWebView) -> Bool {
         view.configuration.urlSchemeHandler(forURLScheme: LocalPreviewSchemeHandler.scheme) != nil
-    }
-
-    /// The content rule list that keeps a local preview off the network,
-    /// compiled once (WebKit keeps it in its own store for next time).
-    private var previewRules: WKContentRuleList?
-    private var previewRulesWaiting: [(WKContentRuleList?) -> Void]?
-    private func withPreviewRules(_ use: @escaping (WKContentRuleList?) -> Void) {
-        if let previewRules { return use(previewRules) }
-        if previewRulesWaiting != nil { previewRulesWaiting?.append(use); return }
-        previewRulesWaiting = [use]
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "threadbear-local-preview", encodedContentRuleList: LocalPreviewSchemeHandler.ruleList
-        ) { [weak self] rules, _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.previewRules = rules
-                let waiting = self.previewRulesWaiting ?? []
-                self.previewRulesWaiting = nil
-                waiting.forEach { $0(rules) }
-            }
-        }
     }
 
     /// Serves every local HTML preview (Daybreak finding 6).
@@ -944,6 +1007,18 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         """
     }
 
+    /// The pool's key for a page's scripts-on view, one per digest: not a
+    /// page anyone loads, and not the static view's key, so reloading that
+    /// (reloadIfLoaded) never reaches this one.
+    private static let scriptsScheme = "threadbear-scripts"
+    private static func scriptsSlot(_ url: URL, _ digest: String) -> URL {
+        var c = URLComponents()
+        c.scheme = scriptsScheme
+        c.host = digest
+        c.path = url.standardizedFileURL.path
+        return c.url!
+    }
+
     /// The pool's key for a deployment's view: not a page anyone loads.
     private static func convexSlot(_ deployment: String) -> URL {
         URL(string: "threadbear-convex:\(deployment)")!
@@ -957,7 +1032,7 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     /// ask the runner for a fresh one.
     func renewConvex(_ deployment: String) {
         let slot = Self.convexSlot(deployment)
-        views.removeValue(forKey: slot)?.removeFromSuperview()
+        if let gone = views.removeValue(forKey: slot) { forget(gone) }
         order.removeAll { $0 == slot }
         pendingRenewals.insert(deployment)
         convexRenewals[deployment, default: 0] += 1
@@ -967,13 +1042,127 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         pendingRenewals.remove(deployment) != nil
     }
 
-    private func makeView(_ config: WKWebViewConfiguration) -> WKWebView {
-        let view = FirstClickWebView(frame: .zero, configuration: config)
+    private func makeView(_ config: WKWebViewConfiguration, sealed: Bool = false) -> WKWebView {
+        // A page's own script opens no window without a click. WebKit lets
+        // one on a Mac by default, and every window a panel's page asks for
+        // goes to the browser or loads over it, so a compromised script
+        // could open a browser tab a second (Codex review, 11 Nov).
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let view = sealed ? SealedPreviewWebView(frame: .zero, configuration: config) : FirstClickWebView(frame: .zero, configuration: config)
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
         view.underPageBackgroundColor = .windowBackgroundColor
+        backWatches[ObjectIdentifier(view)] = view.observe(\.canGoBack) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
         return view
+    }
+
+    func setLeaving(_ leaving: (home: URL, open: (URL) -> Void)?, for view: WKWebView) {
+        leavers[ObjectIdentifier(view)] = leaving
+    }
+
+    func canGoBack(_ url: URL) -> Bool { views[url]?.canGoBack ?? false }
+
+    func goBack(_ url: URL) { views[url]?.goBack() }
+
+    /// Whether the dashboard's own navigation off its site goes to the
+    /// browser: only a link or a form, and only one someone clicked
+    /// (`userInitiated`, checked beside this, as a script can make either
+    /// type). One a script started, or a redirect, is cancelled without
+    /// opening anything, or a compromised dashboard script could open a
+    /// browser tab a second (Codex review, 11 Nov).
+    nonisolated static func convexSendsOut(_ type: WKNavigationType) -> Bool {
+        type == .linkActivated || type == .formSubmitted
+    }
+
+    /// Whether a click in a patch's panel should open somewhere else rather
+    /// than load over its page: a link, a form or a window.open (not a
+    /// script's `location` change or a server's redirect, so a sign-in that
+    /// goes through another site and back still works) in the page itself,
+    /// to a web page on another site than the panel's own.
+    nonisolated static func leavesPanel(_ target: URL?, home: URL, linkClick: Bool, mainFrame: Bool) -> Bool {
+        guard linkClick, mainFrame, let target, PreviewRules.isWebPage(target) else { return false }
+        return !sameSite(target, home)
+    }
+
+    /// Same scheme, host and port.
+    nonisolated static func sameSite(_ a: URL, _ b: URL) -> Bool {
+        func port(_ url: URL) -> Int? { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : url.scheme?.lowercased() == "http" ? 80 : nil) }
+        return a.scheme?.lowercased() == b.scheme?.lowercased() && a.host?.lowercased() == b.host?.lowercased() && port(a) == port(b)
+    }
+
+    private func forget(_ view: WKWebView) {
+        view.removeFromSuperview()
+        leavers.removeValue(forKey: ObjectIdentifier(view))
+        backWatches.removeValue(forKey: ObjectIdentifier(view))?.invalidate()
+        lastOut.removeValue(forKey: ObjectIdentifier(view))
+    }
+
+    /// A link or a form, or anything asking for a new window (window.open,
+    /// which WebKit calls `.other`), that a person clicked or typed.
+    private static func isClick(_ action: WKNavigationAction) -> Bool {
+        (action.navigationType == .linkActivated || action.navigationType == .formSubmitted || action.targetFrame == nil) && userInitiated(action)
+    }
+
+    /// Whether a person's click or key is behind a navigation. Its type
+    /// isn't enough: a script's own `form.submit()` is `.formSubmitted` and
+    /// its `a.click()` `.linkActivated`, so a page could send a tab to the
+    /// browser over and over (Codex review, 11 Nov). WebKit keeps the real
+    /// answer in `_isUserInitiated`, which it doesn't publish; without it
+    /// nothing counts as a click, so nothing goes out.
+    static func userInitiated(_ action: WKNavigationAction) -> Bool {
+        guard action.responds(to: NSSelectorFromString("_isUserInitiated")) else { return false }
+        return (action.value(forKey: "_isUserInitiated") as? Bool) ?? false
+    }
+
+    /// Uses up the click behind a navigation that's about to open a page, so
+    /// it opens only that one: a click handler that keeps running (a busy
+    /// loop between `a.click()`s) still has its gesture a second later, past
+    /// `allowOut` (Codex review, 11 Nov). WebKit's `_userInitiatedAction`,
+    /// which it doesn't publish either, can be used up; false if it already
+    /// was. Without it, only `userInitiated` and `allowOut` hold.
+    static func takeClick(_ action: WKNavigationAction) -> Bool {
+        guard userInitiated(action) else { return false }
+        guard action.responds(to: NSSelectorFromString("_userInitiatedAction")),
+              let gesture = action.value(forKey: "_userInitiatedAction") as? NSObject,
+              gesture.responds(to: NSSelectorFromString("isConsumed")), gesture.responds(to: NSSelectorFromString("consume"))
+        else { return true }
+        if (gesture.value(forKey: "consumed") as? Bool) == true { return false }
+        gesture.perform(NSSelectorFromString("consume"))
+        return true
+    }
+
+    /// When each view last sent a page out, for `allowOut`.
+    private var lastOut: [ObjectIdentifier: Date] = [:]
+
+    /// One page a second at most from a panel to the browser or over it,
+    /// however fast its clicks come: each is a person's, but a page can make
+    /// every click a new window (Codex review, 11 Nov). The GPUI app's
+    /// LeaveGate does the same.
+    private func allowOut(_ view: WKWebView) -> Bool {
+        let now = Date()
+        if let last = lastOut[ObjectIdentifier(view)], now.timeIntervalSince(last) < 1 { return false }
+        lastOut[ObjectIdentifier(view)] = now
+        return true
+    }
+
+    /// The address the pool loaded in `view`: its slot, or for a Convex
+    /// view the embedded dashboard.
+    private func ownURL(of view: WKWebView) -> URL? {
+        guard let slot = views.first(where: { $0.value === view })?.key else { return nil }
+        return slot.scheme == "threadbear-convex" ? Self.convexEmbedded : slot
+    }
+
+    /// A link out of a patch's panel, if this is one (leavesPanel). It
+    /// leaves the page where it is even when it's one too many to open.
+    private func sendOut(_ webView: WKWebView, _ action: WKNavigationAction) -> Bool {
+        guard let leaver = leavers[ObjectIdentifier(webView)], let url = action.request.url,
+              Self.leavesPanel(url, home: leaver.home, linkClick: Self.isClick(action),
+                               mainFrame: action.targetFrame?.isMainFrame ?? true) else { return false }
+        if Self.takeClick(action), allowOut(webView) { leaver.open(url) }
+        return true
     }
 
     private func keep(_ view: WKWebView, as url: URL) {
@@ -982,7 +1171,7 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         while order.count > Self.capacity, let oldest = order.first {
             // Never drop the one just asked for; the oldest unused goes.
             order.removeFirst()
-            if let gone = views.removeValue(forKey: oldest) { gone.removeFromSuperview() }
+            if let gone = views.removeValue(forKey: oldest) { forget(gone) }
         }
     }
 
@@ -1002,10 +1191,25 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             decisionHandler(allowed ? .allow : .cancel)
             return
         }
+        // Only a web page loads as a panel's page: a script's blob: or data:
+        // page, or anything else, is cancelled (Codex review, 11 Nov). Its
+        // own address (the mock runner's data: pages) and a blank page do
+        // load; an iframe's are WebKit's to rule on.
+        if navigationAction.targetFrame?.isMainFrame ?? true, let url = navigationAction.request.url,
+           LinkPolicy.web(url) == nil, url.absoluteString != "about:blank", url != ownURL(of: webView) {
+            decisionHandler(.cancel)
+            return
+        }
         if isConvexView(webView), navigationAction.targetFrame?.isMainFrame ?? true,
            let url = navigationAction.request.url, url.host != Self.convexEmbedded.host,
-           ["http", "https"].contains(url.scheme) {
-            NSWorkspace.shared.open(url)
+           LinkPolicy.web(url) != nil {
+            if Self.convexSendsOut(navigationAction.navigationType), Self.takeClick(navigationAction), allowOut(webView) {
+                OpenGate.openWeb(url)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        if sendOut(webView, navigationAction) {
             decisionHandler(.cancel)
             return
         }
@@ -1015,17 +1219,22 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     /// A page kept from an earlier look, read again: a mockup the agent
     /// has rewritten, a dev server that has rebuilt.
     func reloadIfLoaded(_ url: URL) {
-        guard let view = views[url] else { return }
-        load(url, in: view)
+        if let view = views[url] { load(url, in: view) }
+        // And its scripts-on views, so a changed stylesheet or picture shows
+        // (Codex review). A changed page itself isn't served to them.
+        guard url.isFileURL else { return }
+        for (slot, view) in views where slot.scheme == Self.scriptsScheme && slot.path == url.standardizedFileURL.path {
+            load(url, in: view, scriptsFor: slot.host)
+        }
     }
 
     /// A local file (a mockup in the pane's preview) may read itself and the
     /// styles, scripts and pictures it names in its folder, nothing else
     /// beside it: it was loaded with read access to the whole folder, so a
     /// project's page could read a `.env` next to it (Daybreak finding 6).
-    private func load(_ url: URL, in view: WKWebView) {
+    private func load(_ url: URL, in view: WKWebView, scriptsFor digest: String? = nil) {
         if url.isFileURL {
-            if let page = previews.address(for: url) { view.load(URLRequest(url: page)) }
+            if let page = previews.address(for: url, pageDigest: digest, owner: digest == nil ? nil : view) { view.load(URLRequest(url: page)) }
         } else {
             view.load(URLRequest(url: url))
         }
@@ -1047,11 +1256,35 @@ final class WebPanelPool: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if isPreviewView(webView) { return nil }
-        guard let url = navigationAction.request.url else { return nil }
-        if isConvexView(webView) { NSWorkspace.shared.open(url) } else { webView.load(URLRequest(url: url)) }
+        // Only a window someone clicked for, and only a web page: WebKit
+        // already holds back a script's own (javaScriptCanOpenWindowsAutomatically
+        // is off), and this is the second lock on it.
+        guard let url = navigationAction.request.url, Self.userInitiated(navigationAction), LinkPolicy.web(url) != nil else { return nil }
+        // A target="_blank" link off a patch panel's site, if WebKit didn't
+        // already ask about it above.
+        if sendOut(webView, navigationAction) { return nil }
+        if isConvexView(webView) {
+            if Self.takeClick(navigationAction), allowOut(webView) { OpenGate.openWeb(url) }
+        } else {
+            webView.load(URLRequest(url: url))
+        }
         return nil
     }
 }
+
+#if DEBUG
+/// What a list or image panel last drew, for the scripted app (AppDump's
+/// `pane`): their rows and pictures live in the views' own state.
+enum PanelDebug {
+    nonisolated(unsafe) static var renders: [String: PanelRender] = [:]
+    nonisolated(unsafe) static var images: [String: NSImage] = [:]
+
+    static func note(_ id: String, _ render: PanelRender?, image: NSImage?) {
+        renders[id] = render
+        images[id] = image
+    }
+}
+#endif
 
 // MARK: - Image panels
 
@@ -1091,8 +1324,17 @@ private struct ImagePanel: View {
                 let result = await app.renderPanel(threadId: threadId, panelId: panel.id, failure: "Couldn't get a picture from the runner.")
                 if Task.isCancelled { return }
                 render = result
+                #if DEBUG
+                PanelDebug.note(panel.id, result, image: result?.image.flatMap { NSImage(contentsOfFile: $0.path) })
+                #endif
                 // A new NSImage each time: the file's name doesn't change.
-                image = result?.image.flatMap { NSImage(contentsOfFile: $0.path) }
+                // Another Mac's picture is that Mac's file, never this Mac's
+                // file at that path (Codex review, 7 Nov), so none shows.
+                if app.threads[threadId]?.isRemote == true {
+                    image = nil
+                } else {
+                    image = result?.image.flatMap { NSImage(contentsOfFile: $0.path) }
+                }
                 try? await Task.sleep(for: .seconds(result?.image == nil ? 5 : 3))
             }
         }
@@ -1100,7 +1342,15 @@ private struct ImagePanel: View {
 
     static func openSimulator() {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iphonesimulator") else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        // Any .app can claim Simulator's id: start it only if it's Apple's
+        // (Daybreak 112, as the GPUI app's apple_simulator).
+        Task.detached(priority: .userInitiated) {
+            guard let simulator = SignedApp.checked(url, SignedApp.appleSimulator) else {
+                await MainActor.run { OpenGate.refuse("The registered Simulator isn't Apple's Simulator, so Threadbear didn't open it.") }
+                return
+            }
+            await MainActor.run { NSWorkspace.shared.openApplication(at: simulator, configuration: NSWorkspace.OpenConfiguration()) }
+        }
     }
 }
 
@@ -1142,6 +1392,9 @@ private struct ListPanel: View {
                 let result = await app.renderPanel(threadId: thread.id, panelId: panel.id, failure: "Couldn't get this list from the runner.")
                 if Task.isCancelled { return }
                 render = result ?? PanelRender(note: "Not connected to the runner.")
+                #if DEBUG
+                PanelDebug.note(panel.id, render, image: nil)
+                #endif
                 try? await Task.sleep(for: .seconds(15))
             }
         }

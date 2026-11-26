@@ -325,7 +325,7 @@ B fills them in. D's rate-limit work in `claude/normalize.ts` never touches them
 | `codexArgs` | (none) | Extra `app-server` args. The e2e uses them to switch features and MCP servers off |
 | `codexMainDir` | `THREADBEAR_CODEX_MAIN_DIR` | `~/.codex` |
 | `tokenStatsLimitsFile` | `THREADBEAR_TOKEN_STATS_LIMITS` | `~/Library/Application Support/Token Stats/limits.json` |
-| `cliUpdates` | `THREADBEAR_CLI_UPDATES=off` | `{ claude: "auto", codex: "auto", checkMinutes: 60, keepCodexVersions: 2 }`. Off in tests and dev runners |
+| `cliUpdates` | `THREADBEAR_CLI_UPDATES=off` | `{ claude: "auto", codex: "auto", checkMinutes: 60, keepCodexVersions: 2, extra: [] }`. `extra` is other CLIs' update commands, `[{ name, command: [...], env? }]`, run daily (`updates/extra.ts`). Off in tests and dev runners |
 | `defaults.models`, `defaults.efforts` | (none) | Unset. A dev runner sets `codex: "gpt-6-luna"` and effort `low` |
 | `accountNotes` | (none) | `{ "claude-2": "Convex work only" }`. A `runner.json` value replaces it. It lives in the code default so nobody has to edit Mike's real `runner.json` |
 
@@ -568,11 +568,11 @@ Requests from a child thread go to the parent session's sink with no `itemId`. T
 So the runner keeps its own per-thread rules in `rec.allowRules`, which outlast an idle release, and answers matching requests without asking:
 
 - **`codex:fileChange`** allows any edit in this thread, the way Claude's `Edit` rule does.
-- **`codex:command:<argv prefix>`** is built from Codex's `proposedExecpolicyAmendment` (for example `["touch","b.txt"]`), or from the exact argv when there's none. A request matches only when all of these hold:
+- **`codex:command:<JSON {cwd, argv}>`** is the exact argv the card showed, in the folder it showed (since 6 Nov 2026; before, Codex's `proposedExecpolicyAmendment` became a prefix rule, which the card never showed and which allowed whatever came after it). A request matches only when all of these hold:
   - its `kind` is `command`, and it carries no network context;
   - the inner command, with the `/bin/zsh -lc '...'` wrapper stripped, parses as one plain argv;
   - it has no `;`, `&`, `|`, `>`, `<`, backticks, `$(` or newline outside quotes;
-  - its argv starts with the rule's tokens.
+  - its argv and folder are the rule's exactly.
 
   So `touch b.txt; rm -rf ~` and `cat a | sh` always ask. allowAlways is only offered on cards where such a rule can be made.
 
@@ -645,8 +645,8 @@ Where the build made a call the plan didn't, or differs from it:
   - `closeOpen("Interrupted")` on every exit, so a background terminal left open from an earlier turn gets closed too.
 - **`configWarning`** also calls `CodexAdapterDeps.onNotice(text)`, at most once per adapter (runner run) per text. C wires it to a `runner.notice` warning.
 - **Approval card titles** use the whole unwrapped command, not `commandActions[0].command`, so a chained command shows all of it.
-- **"Always allow" rules** (tightened after review, 27 Oct): `codex:command:<JSON argv>` matches exactly the command the card showed. `codex:prefix:<JSON argv>` comes only from Codex's own `proposedExecpolicyAmendment`, when it's two words or more and starts the command. `codex:fileChange` covers edits, and a threadbear tool's full name covers that tool. A command matches only if it's made of literal words: anything zsh would run, expand or glob unquoted makes it ask (`; & | < >`, newline, backticks, `$`, `( ) { } * ? [ ] ! ~ # ^`, and `=` or `%` at the start of a word); inside double quotes, `$`, backticks, `!` and stray backslashes do too. No rule is made or matched when the first word runs other commands or code (shells, `env`, `sudo`, `xargs`, `timeout`, interpreters such as `python`, `node`, `ruby`, `perl`, `awk` and `sed`, runners such as `npx`, `uv`, `make`, `find` and `git`).
-- **Threadbear tools in ask mode** ask first unless they only read (`list_threads`, `read_thread`, `list_accounts`, `list_schedules`), using the thread's mode at call time, so an ask-mode thread can't give itself full access with `update_thread`. `delete_thread` asks in every mode, with no "Always allow".
+- **"Always allow" rules** (tightened after review, 27 Oct, and again 6 Nov): `codex:command:<JSON {cwd, argv}>` matches exactly the command the card showed, in the folder it showed. There are no prefix rules any more: `codex:prefix:` rules and folderless `codex:command:<JSON argv>` ones from before are ignored. `codex:fileChange` covers edits, and a threadbear tool's full name covers that tool. A command matches only if it's made of literal words: anything zsh would run, expand or glob unquoted makes it ask (`; & | < >`, newline, backticks, `$`, `( ) { } * ? [ ] ! ~ # ^`, and `=` or `%` at the start of a word); inside double quotes, `$`, backticks, `!` and stray backslashes do too. A rule is made or matched only for a program whose words say what it does, from an allowlist (`PLAIN_PROGRAMS` in approvals.ts: `ls`, `cat`, `grep`, `wc`, `mkdir`, `touch`, `rm` and the like), whose name leads to the system's own file (`/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`, links followed, on PATH or by its whole path; read each time a rule is made and matched, so one found first in a folder of the user's or the repo's doesn't count). Not `rg`, `sort` or `diff`, which each have an option that runs a program (`rg --pre` and `--hostname-bin`, `sort --compress-program`). Shells, interpreters and every package, build or test launcher (`npm test`, `make`, `cargo run`, `pytest`, `./gradlew`) never get one: the same words run whatever the repo says next time, and a hash of package.json or a Makefile wouldn't cover the code those run (Daybreak, 7 Nov 2026; until then this was a list of programs to refuse). Codex's extra-permission cards (`item/permissions/requestApproval`) never offer Always allow and grant one turn, never the session.
+- **Threadbear tools in ask mode** ask first unless they only read or end the turn (`NEVER_ASK_TOOLS` in `threadbear-mcp.ts`, for Claude too), using the thread's mode at call time. A whole-tool "Always allow" rule skips that card, so a call that raises access also puts up a card of its own from the handler, with no "Always allow" (protocol.md, "Raising access"). `delete_thread` asks in every mode, with no "Always allow".
 - **Blocked lifts:** the tracker lets an explicit null clear a field, and treats a main-bucket update with `rateLimitReachedType: null` as ending a start-up `ordinaryUsageAllowed: false`. B's `limitsFromRateLimits` always sets `blocked` to true or false, so D's store clears it.
 - **No auto-accept in full access.** A request in a turn that started in ask mode still shows its card, because mode changes apply from the next turn.
 - **`archive()`** also archives the subagent threads this runner saw the session start (kept in memory per Codex thread), best effort, after the parent. That covers both answers to the open question, so the spike-9 check wasn't run.
@@ -1066,11 +1066,11 @@ Today that's four Claude logins and one Codex login (ChatGPT Pro Lite). Nothing 
 3. `.claude.json`, for Claude;
 4. the id.
 
-`limits.json`'s email wins over `.claude.json`'s because it comes from the profile endpoint. `~/.claude.json` once held a stale gmail address for the cannstudios login.
+`limits.json`'s email wins over `.claude.json`'s because it comes from the profile endpoint. `~/.claude.json` once held a stale gmail address for the studio login.
 
 `limits.json` names providers with capitals (`"Claude"`, `"Codex"`), writes `configDir` as `~/.codex` or a full path, and also lists Grok and Muse. Compare providers without case, and skip any provider Threadbear doesn't run.
 
-Codex titles get the "Codex · " prefix (see Contracts). `codex-main` and `claude-1` are both `mike.cann@gmail.com` in `limits.json`, and an old app would otherwise show two identical entries.
+Codex titles get the "Codex · " prefix (see Contracts). `codex-main` and `claude-1` are both `mike@example.net` in `limits.json`, and an old app would otherwise show two identical entries.
 
 **Wiring.** `AccountRegistry` takes the `UsageStore`, so `list()` carries each account's `usage`, and gains `onChange(fn)`, fired when a rescan finds a different list. C does the timing and the throttle.
 
@@ -1304,7 +1304,7 @@ Plain copy: no eyebrow or kicker labels, no em dashes. Build against the mock ru
 
 **Account names.** `AccountName` becomes provider-aware, built from `email` plus `provider` rather than `title`.
 
-- claude-1 and codex-main are both `mike.cann@gmail.com` today, so the clash check runs within a provider only.
+- claude-1 and codex-main are both `mike@example.net` today, so the clash check runs within a provider only.
 - A Codex account's short label is "Codex" when there's one Codex login, and "Codex mike.cann" when there are several.
 
 **Sidebar rows.** These keep today's rule of showing the account label only when it isn't the main account. Every Codex row then says "Codex", and Claude rows don't change. There's no separate provider badge.
@@ -1350,7 +1350,7 @@ The app never polls. It redraws relative times once a minute.
 
 **Update messages.** These use the existing quiet line under the toolbar: "Updating Claude Code to 2.1.312", "Installing Codex 0.165.0". A failure stays until it's dismissed.
 
-**Limit errors.** When a turn fails with `errorKind: "usageLimit"`, or the account is `blocked`, the error row gets a button like "Switch to gangbusters (78% left)".
+**Limit errors.** When a turn fails with `errorKind: "usageLimit"`, or the account is `blocked`, the error row gets a button like "Switch to org (78% left)".
 
 - It calls `threads.update` with the account that has the most room, same provider first.
 - `contextWindow` and `auth` get their own plain sentences, with no button.

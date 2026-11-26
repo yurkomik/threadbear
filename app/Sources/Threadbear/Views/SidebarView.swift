@@ -20,6 +20,37 @@ enum SidebarMetrics {
     static let faint = Color(nsColor: Theme.faintText)
 }
 
+extension View {
+    /// A view kept in the window while hidden (SidebarView, DetailView): it
+    /// fades and settles in as a view coming in does, and while hidden it
+    /// takes no clicks and isn't read out. It keeps its scroll position and
+    /// folds meanwhile. What in it takes keys or is pointed at reads
+    /// `keptShown`: a list or search box gives up the cursor while hidden
+    /// and leaves the Tab order (or the arrow keys and typing would go to a
+    /// list nobody can see), and the tour and the archive flight don't aim
+    /// at it.
+    func keptAlive(shown: Bool) -> some View {
+        opacity(shown ? 1 : 0)
+            .offset(y: shown || Juice.reduceMotion ? 0 : zoomed(6))
+            .allowsHitTesting(shown)
+            .accessibilityHidden(!shown)
+            .environment(\.keptShown, shown)
+    }
+}
+
+extension EnvironmentValues {
+    /// False inside a view `keptAlive` while it's hidden. Written out
+    /// rather than @Entry, as Juice.swift's are, for the command line tools.
+    var keptShown: Bool {
+        get { self[KeptShownKey.self] }
+        set { self[KeptShownKey.self] = newValue }
+    }
+}
+
+private struct KeptShownKey: EnvironmentKey {
+    static var defaultValue: Bool { true }
+}
+
 struct SidebarView: View {
     @Environment(AppModel.self) private var app
 
@@ -29,12 +60,24 @@ struct SidebarView: View {
         // the new one share the space while one fades out and the other
         // fades in and settles.
         ZStack {
+            // The Projects list stays built once it's been shown, hidden
+            // while another view is up, so coming back to it is a fade
+            // rather than SwiftUI building every row again: that rebuild
+            // was much of the half second Mike saw clicking Projects
+            // (11 Nov). The other views are built as they're shown, as
+            // before. The Inbox was kept too at first, but hidden it went on
+            // filtering every thread change and held the archive flight's
+            // landing marks (Codex's review), for a few milliseconds a switch.
+            if keepProjects || app.sidebarMode == .projects {
+                ProjectsList(shown: app.sidebarMode == .projects)
+                    .keptAlive(shown: app.sidebarMode == .projects)
+            }
             Group {
                 switch app.sidebarMode {
                 case .inbox: InboxList()
                 case .scheduled: ScheduledList()
-                case .projects: ProjectsList()
                 case .librarian: LibrarianView()
+                case .projects: EmptyView()
                 }
             }
             .transition(Juice.reduceMotion ? .opacity : .asymmetric(
@@ -44,14 +87,15 @@ struct SidebarView: View {
         }
         .frame(maxWidth: .infinity)
         .animation(Juice.reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.22), value: app.sidebarMode)
+        .onChange(of: app.sidebarMode, initial: true) { _, mode in if mode == .projects { keepProjects = true } }
     }
+
+    /// Projects has been shown, so its list is kept.
+    @State private var keepProjects = false
 }
 
 private struct InboxList: View {
     @Environment(AppModel.self) private var app
-
-    /// How many archived threads the Archived section shows (`ArchiveRows`).
-    @State private var archiveLimit = ArchiveRows.first
 
     var body: some View {
         // The search at the top cuts every section down to its matches.
@@ -62,11 +106,14 @@ private struct InboxList: View {
         // isn't counted or listed there until it lands (`ArchiveFlight`).
         let flying = app.flyingToArchive
         let archived = flying.isEmpty ? sections.archived : sections.archived.filter { !flying.contains($0.id) }
+        // And the same for one sinking into Hibernating.
+        let tucking = app.flyingToHibernate
+        let hibernating = tucking.isEmpty ? sections.hibernating : sections.hibernating.filter { !tucking.contains($0.id) }
         // The Archived section shows the most recent few, or every match
         // while searching.
-        let archive = ArchiveRows.shown(archived, limit: archiveLimit, searching: searching, selection: app.selection)
+        let archive = ArchiveRows.shown(archived, limit: app.archiveLimit, searching: searching, selection: app.selection)
         // Each section's rows as drawn.
-        let drawn: (InboxSection) -> [ThreadSummary] = { $0 == .archived ? archive.rows : sections[$0] }
+        let drawn: (InboxSection) -> [ThreadSummary] = { $0 == .archived ? archive.rows : $0 == .hibernating ? hibernating : sections[$0] }
         // A folded section's rows aren't drawn, so the arrow keys skip
         // them. A search draws every section's matches, folded or not.
         let open = InboxSection.allCases.filter { searching || !app.collapsedSections.contains($0) }
@@ -86,6 +133,8 @@ private struct InboxList: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, SidebarMetrics.outerInset)
             .padding(.top, zoomed(4))
+            // The new app, above Starred (NewApp.swift). Not while searching.
+            if !searching { NewAppCard() }
             let order = open.flatMap { drawn($0).map(\.id) }
             // Section and thread, so a thread changing section animates
             // even when the order of ids alone stays the same.
@@ -103,8 +152,16 @@ private struct InboxList: View {
                     }
                     ForEach(InboxSection.allCases, id: \.self) { section in
                         if section == .archived {
+                            // Directly under the other sections, on purpose:
+                            // pinning it to the foot of the column was tried
+                            // on 8 Nov and Mike undid it on 9 Nov.
                             ThreadSection(section: section, threads: archive.rows, total: archived.count, more: archive.more,
-                                          searching: searching, showMore: { archiveLimit += ArchiveRows.step }, select: select)
+                                          searching: searching, showMore: { app.archiveLimit += ArchiveRows.step }, select: select)
+                        } else if section == .hibernating {
+                            // The heading comes up as the first thread sets
+                            // off for it, so there's a moon to land in.
+                            ThreadSection(section: section, threads: hibernating, searching: searching,
+                                          keepHeading: !tucking.isEmpty && !searching, select: select)
                         } else {
                             ThreadSection(section: section, threads: sections[section], searching: searching, select: select)
                         }
@@ -112,7 +169,10 @@ private struct InboxList: View {
                         // a schedule don't stop it: there's still nothing
                         // for Mike to do.
                         // Nor do starred threads, unless one needs him.
-                        if section == .inbox && !searching && sections.inbox.isEmpty && sections.running.isEmpty && sections.needsYou.isEmpty {
+                        // It comes once the last archived or hibernated page
+                        // has landed: arriving under the heading mid-flight
+                        // pushes it down, and the page lands short.
+                        if section == .inbox && !searching && sections.inbox.isEmpty && sections.running.isEmpty && sections.needsYou.isEmpty && !app.flightLeavingTheInbox {
                             InboxZero()
                         }
                     }
@@ -181,11 +241,13 @@ private struct ThreadSection: View {
     /// back as they were once the search is cleared.
     var searching = false
     var showMore: () -> Void = {}
+    /// Show the heading even with nothing under it yet.
+    var keepHeading = false
     let select: (String) -> Void
 
     var body: some View {
         let count = total ?? threads.count
-        if count > 0 || (section == .inbox && !searching) {
+        if count > 0 || keepHeading || (section == .inbox && !searching) {
             let collapsed = !searching && app.collapsedSections.contains(section)
             SectionHeading(title: section.title, icon: section.icon, fold: searching ? nil : .init(collapsed: collapsed, count: count) {
                 withAnimation(.snappy(duration: 0.2)) {
@@ -195,6 +257,7 @@ private struct ThreadSection: View {
                 if section == .inbox { InboxOrderMenu() }
             }
             .environment(\.archiveLandings, section == .archived ? app.archiveLandings : nil)
+            .environment(\.hibernateLandings, section == .hibernating ? app.hibernateLandings : nil)
             if !collapsed {
                 ForEach(threads.map { SectionRow(section: section.title, thread: $0) }) { row in
                     ThreadRowView(thread: row.thread, mode: RowMode(section, thread: row.thread, now: app.now), section: section) { select(row.thread.id) }
@@ -255,8 +318,8 @@ private struct NewThreadButton: View {
         .animation(Juice.hover, value: hovering)
         // Over the end of the search, since the sidebar's edge is just
         // right of the button.
-        .shortcutHint("⌘N", .before)
-        .tip("Start a new thread (⌘N)")
+        .shortcutHint(AppShortcuts.shared.display(.newThread), .before)
+        .tip(AppShortcuts.shared.tip("Start a new thread", .newThread))
         .accessibilityLabel("New thread")
     }
 }
@@ -349,6 +412,7 @@ struct SectionHeading<Accessory: View>: View {
     @ViewBuilder var accessory: () -> Accessory
     @State private var hovering = false
     @Environment(\.archiveLandings) private var archiveLandings
+    @Environment(\.hibernateLandings) private var hibernateLandings
 
     typealias Fold = SectionFold
 
@@ -387,7 +451,17 @@ struct SectionHeading<Accessory: View>: View {
                     // thread's panel lands, bouncing as it does
                     // (`ArchiveFlight`).
                     .symbolEffect(.bounce, value: archiveLandings ?? 0)
-                    .background { if archiveLandings != nil { FlightMarker(kind: .archiveBox) } }
+                    // Hibernating's moon dips rather than hops, its Zs
+                    // stirring after it, and lifts a shade as it takes the
+                    // thread in.
+                    .symbolEffect(.bounce.down.byLayer, value: hibernateLandings ?? 0)
+                    .phaseAnimator([0, 0.16], trigger: hibernateLandings ?? 0) { moon, lit in
+                        moon.brightness(lit)
+                    } animation: { _ in .easeOut(duration: 0.32) }
+                    .background {
+                        if archiveLandings != nil { FlightMarker(kind: .archiveBox) }
+                        if hibernateLandings != nil { FlightMarker(kind: .hibernateBox) }
+                    }
                     .frame(width: zoomed(14))
             }
             Text(title)
@@ -469,6 +543,7 @@ struct ThreadList<Content: View>: View {
     var scrollID: (String) -> String = { $0 }
     @ViewBuilder let content: (_ select: @escaping (String) -> Void) -> Content
     @FocusState private var focused: Bool
+    @Environment(\.keptShown) private var shown
     @Namespace private var rowSpace
 
     var body: some View {
@@ -508,10 +583,13 @@ struct ThreadList<Content: View>: View {
                     Color.clear.frame(height: zoomed(4))
                 }
             }
-            .focusable()
+            .focusable(shown)
             .focused($focused)
             .focusEffectDisabled()
+            // Hidden (keptAlive), it lets the cursor go to the list in view.
+            .onChange(of: shown) { _, now in if !now { focused = false } }
             .onMoveCommand { direction in
+                guard shown else { return }
                 let step: Int
                 switch direction {
                 case .up: step = -1
@@ -522,7 +600,14 @@ struct ThreadList<Content: View>: View {
                 app.select(next)
                 proxy.scrollTo(scrollID(next))
             }
+            // Next Inbox Thread (⌥⌘↓) picks a row from the menu: bring it
+            // into view as the arrow keys do.
+            .onChange(of: app.revealSelectionRequests) {
+                guard let id = app.selection, order.contains(id) else { return }
+                withAnimation(Juice.selection) { proxy.scrollTo(scrollID(id)) }
+            }
             .onExitCommand {
+                guard shown else { return }
                 if app.sidebarMode != .inbox { app.sidebarMode = .inbox }
             }
         }
@@ -556,13 +641,33 @@ enum RowMode: Equatable {
         switch self {
         case .inbox, .projects: return [.star, .snooze, .archive]
         case .hibernating: return [.star, .unsnooze, .archive]
-        case .archive: return [.unarchive]
+        case .archive: return [.unarchive, .delete]
         }
     }
 }
 
 enum RowAction {
-    case star, snooze, archive, unsnooze, unarchive
+    case star, snooze, archive, unsnooze, unarchive, delete
+}
+
+/// Its content's own width, up to `limit`. `.frame(maxWidth:)` would grow to
+/// the limit whenever it's offered more, taking room from the text beside a
+/// short name.
+private struct CappedWidth: Layout {
+    var limit: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(ProposedViewSize(width: min(proposal.width ?? limit, limit), height: proposal.height)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+
+    /// Passes the text's baseline up, so it lines up with the project's.
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? {
+        subviews.first.map { bounds.minY + $0.dimensions(in: ProposedViewSize(bounds.size))[guide] }
+    }
 }
 
 struct ThreadRowView: View {
@@ -576,6 +681,7 @@ struct ThreadRowView: View {
     /// the row doesn't name it again.
     var heading: String? = nil
     let select: () -> Void
+    @Environment(\.keptShown) private var keptShown
     @State private var hovering = false
     @State private var pressed = false
     /// A brief accent wash over a row that's just finished, so a reply
@@ -583,6 +689,11 @@ struct ThreadRowView: View {
     @State private var landed = false
     /// Two fingers sliding the row left to archive it (RowSwipe.swift).
     @State private var swipe = RowSwipeController()
+    /// The thread's being dragged out (ThreadDrag), till it's let go.
+    @State private var draggingOut = false
+    /// What the window showed before the press opened this thread, to go
+    /// back to if the press turns into dragging it out.
+    @State private var placeBeforePress: NavigationPlace?
     @Environment(\.sidebarRowSpace) private var listSpace
     /// Not in Projects: a thread in two projects has a row under each, and
     /// two rows can't both be the one the highlight and the glide follow.
@@ -591,13 +702,29 @@ struct ThreadRowView: View {
     /// Not while one of its sub-agents is showing: that row is highlighted.
     private var isSelected: Bool { app.selection == thread.id && app.subagentSelection == nil && app.openProjectId == nil && !app.showsHomePage }
     /// The screenshot run shows one row as if the pointer were over it.
-    private var pointerOver: Bool { hovering || app.hoverOverride == thread.id }
+    /// While a script has a row hovered, the real pointer doesn't count: on a
+    /// shared desktop it can be resting on another row, whose buttons would
+    /// then show as well and take the script's click.
+    private var pointerOver: Bool { app.hoverOverride.map { $0 == thread.id } ?? hovering }
     /// Archived from somewhere other than a swipe: slides off all the same.
     private var slidingOff: Bool { app.slidingOff.contains(thread.id) }
     /// Not while it's being swiped: the buttons would ride along with it.
     /// Kept while its moon's menu is open, which the pointer leaves the row
     /// to get into (`MenuAnchor.held`).
     private var showsActions: Bool { (pointerOver || app.menuOpenRow == thread.id) && !swipe.isSwiping && !slidingOff }
+
+    /// The press became dragging the thread out. The press opened it, as
+    /// a click does on mouse down, but it's being dragged into the thread
+    /// that was open, so that one comes back to drop it on.
+    private func dragOut() {
+        guard ThreadDrag.begin(thread, ended: { draggingOut = false }) else { return }
+        draggingOut = true
+        // AppKit has the mouse till the drop, so the gesture may never hear
+        // it come up.
+        pressed = false
+        swipe.dragEnded()
+        if let before = placeBeforePress, app.place != before { app.goBack() }
+    }
 
     var body: some View {
         // The Projects view's rows say what they're doing too: it has no
@@ -671,9 +798,26 @@ struct ThreadRowView: View {
                                 .lineLimit(1)
                                 .tip(ProjectMark.lineTip(thread, under: heading))
                         }
+                        if let runner = app.runnerLabel(of: thread) {
+                            // Its own text, laid out first: a long project
+                            // name gets cut short before the runner. Capped,
+                            // as `sync.name` can be any length.
+                            CappedWidth(limit: zoomed(100)) {
+                                Text("• \(runner)")
+                                    .font(.system(size: TypeScale.sidebarMeta + 1))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .layoutPriority(1)
+                            .tip("On \(runner)")
+                        }
                     }
                     .foregroundStyle(.secondary)
-                    Spacer(minLength: zoomed(6))
+                    // With the hover buttons up, room for them here too, as
+                    // beside the title: they're centred on the row, over both
+                    // lines, so a long project line ran on under them (Mike,
+                    // 12 Nov). It's cut short before them instead.
+                    Spacer(minLength: showsActions ? CGFloat(mode.rowActions.count) * zoomed(24) : zoomed(6))
                     if !showsActions {
                         // A new status ("Working" to the time) blurs
                         // across rather than snapping.
@@ -699,7 +843,9 @@ struct ThreadRowView: View {
         .rowHighlight(selected: isSelected, hovering: showsActions, selectedColor: selectedColor, space: rowSpace)
         // The open thread's row: archived, it closes up as its panel drops
         // into the Archived heading, which the flight allows for.
-        .background { if isSelected { FlightMarker(kind: .openRow) } }
+        // Not from a list kept hidden (keptAlive): the flight allows for the
+        // row in view.
+        .background { if isSelected && keptShown { FlightMarker(kind: .openRow) } }
         .contentShape(RoundedRectangle(cornerRadius: SidebarMetrics.corner))
         // A slight press while the mouse is down, so a click feels like it
         // landed on something.
@@ -719,10 +865,18 @@ struct ThreadRowView: View {
         // Selects on mouse down, as the system list did and Mail does; a
         // tap gesture waits for the mouse to come back up. Dragging left
         // swipes the row, for a mouse (global, as the row moves with it).
+        // Any other way drags the thread out, to drop into the open
+        // thread's message (ThreadDrag).
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global).onChanged { value in
+            guard !draggingOut else { return }
+            if pressed, !swipe.isSwiping, RowSwipe.dragsOut(dx: value.translation.width, dy: value.translation.height) {
+                dragOut()
+                return
+            }
             swipe.drag(value.translation)
             guard !pressed else { return }
             pressed = true
+            placeBeforePress = app.place
             select()
         }.onEnded { _ in
             pressed = false
@@ -753,7 +907,13 @@ struct ThreadRowView: View {
         // The whole title, which the row often cuts short, and where it runs.
         // The status and project marks have their own tips over this one.
         .tip((thread.title.isEmpty ? "Untitled" : thread.title) + "\n" + (place.map { "\($0), in " } ?? "") + thread.cwd.abbreviatingHome)
-        .iconContextMenu { ThreadMenu(thread: thread) }
+        .iconContextMenu {
+            ThreadMenu(thread: thread)
+            Divider()
+            // As in the thread's ... menu, so Mike can grab a thread's id
+            // to point an agent at it without opening the thread (6 Nov).
+            Button("Copy thread id", systemImage: "number") { app.copyToPasteboard(thread.id) }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { select() }
@@ -771,9 +931,29 @@ struct ThreadRowView: View {
 
     @ViewBuilder
     private func trailing(_ look: ThreadRowLook) -> some View {
-        // Every login in its pool is out of room; it carries on by itself.
-        // Says so over whatever the turn that ran dry left (often Failed).
-        if mode != .hibernating, let waiting = thread.waitingForRoom, !thread.isArchived {
+        // On its way to another runner (AppModel+Moves), over anything
+        // else: until it lands, nothing it says here will last. A failed
+        // move says so for a minute, with the runner's note in the tip.
+        if let moving = thread.moving {
+            if moving.ended {
+                Text(moving.state == "cancelled" ? "Move cancelled" : "Couldn't move")
+                    .font(.system(size: TypeScale.sidebarMeta, weight: .medium))
+                    .foregroundStyle(moving.state == "cancelled" ? Color.secondary : Color(nsColor: Theme.failed))
+                    .lineLimit(1)
+                    .tip(moving.line)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: zoomed(5)) {
+                    SpinnerMark(color: .secondaryLabelColor)
+                        .frame(width: zoomed(12), height: zoomed(12))
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + zoomed(4) }
+                    Text("Moving to \(moving.toName)").lineLimit(1).truncationMode(.tail)
+                }
+                .font(.system(size: TypeScale.sidebarMeta, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: zoomed(140), alignment: .trailing)
+                .tip(moving.line)
+            }
+        } else if mode != .hibernating, let waiting = thread.waitingForRoom, !thread.isArchived {
             Text(Pools.waitingLine(waiting, now: app.now))
                 .font(.system(size: TypeScale.sidebarMeta))
                 .foregroundStyle(SidebarMetrics.faint)
@@ -978,11 +1158,16 @@ private struct RowActions: View {
                         app.archive(thread.id)
                     } label: { Image(systemName: "archivebox") }
                         .buttonStyle(RowIconButtonStyle())
-                        .tip("Archive (⌘E)")
+                        .tip(AppShortcuts.shared.tip("Archive", .archive))
                 case .unsnooze:
                     Button { app.unsnooze(thread.id) } label: { Image(systemName: "arrow.uturn.backward") }
                         .buttonStyle(RowIconButtonStyle())
                         .tip("Wake")
+                case .delete:
+                    Button { app.deleteThread(thread.id) } label: { Image(systemName: "trash") }
+                        .buttonStyle(RowIconButtonStyle())
+                        .busy(app.isBusy(BusyKey.deleteThread(thread.id)))
+                        .tip("Delete chat…")
                 case .unarchive:
                     Button { app.unarchive(thread.id) } label: { Image(systemName: "arrow.uturn.backward") }
                         .buttonStyle(RowIconButtonStyle())
@@ -1047,6 +1232,8 @@ struct SidebarButtonRow: View {
     /// The tooltip, if the title alone doesn't say enough.
     var tip: String? = nil
     var active = false
+    /// Its work is on the way: a spinner for the icon, and no more clicks.
+    var busy = false
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.controlActiveState) private var activeState
@@ -1054,10 +1241,16 @@ struct SidebarButtonRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: zoomed(8)) {
-                Image(systemName: icon)
-                    .font(.system(size: TypeScale.sidebarButton))
-                    .foregroundStyle(.secondary)
-                    .frame(width: zoomed(16))
+                Group {
+                    if busy {
+                        SpinnerMark(color: .secondaryLabelColor).frame(width: zoomed(12), height: zoomed(12))
+                    } else {
+                        Image(systemName: icon)
+                            .font(.system(size: TypeScale.sidebarButton))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: zoomed(16))
                 Text(title)
                     .font(.system(size: TypeScale.sidebarButton))
                     .foregroundStyle(.primary)
@@ -1071,6 +1264,7 @@ struct SidebarButtonRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(busy)
         .onHover { hovering = $0 }
         .tip(tip ?? title)
     }
@@ -1110,10 +1304,44 @@ struct ThreadMenu: View {
         } else {
             Button("Archive", systemImage: "archivebox") { app.archive(thread.id) }
         }
+        if thread.isArchived {
+            Button("Delete…", systemImage: "trash", role: .destructive) { app.deleteThread(thread.id) }
+        }
         // Projects are this Mac's runner's; another runner's threads
         // aren't in them.
         if app.projectsSupported, !thread.isRemote {
             ThreadProjectsMenu(thread: thread)
+        }
+        if app.canMoveThreads {
+            ThreadMoveMenu(thread: thread)
+        }
+    }
+}
+
+/// "Move to ▸": Mike's other runners, offline ones greyed with "offline",
+/// each moving it there, by way of the Move sheet if there's something to
+/// say first (docs/move-plan.md). While a move is going,
+/// Cancel Move instead.
+struct ThreadMoveMenu: View {
+    @Environment(AppModel.self) private var app
+    let thread: ThreadSummary
+
+    var body: some View {
+        if let moving = thread.moving, !moving.ended {
+            Button("Cancel Move", systemImage: "xmark.circle") { app.cancelMove(thread.id) }
+                .disabled(app.isBusy(BusyKey.moveThread(thread.id)))
+        } else {
+            let targets = app.moveTargets(for: thread)
+            if !targets.isEmpty {
+                IconMenu("Move to", systemImage: "arrow.right.square") {
+                    ForEach(targets) { runner in
+                        Button(runner.online ? runner.name : "\(runner.name), offline", systemImage: runner.icon ?? "desktopcomputer") {
+                            app.openMove(thread.id, to: runner)
+                        }
+                        .disabled(!runner.online)
+                    }
+                }
+            }
         }
     }
 }
@@ -1137,7 +1365,9 @@ struct ThreadProjectsMenu: View {
             }
             if !live.isEmpty { Divider() }
             Button("New project…", systemImage: "plus") { app.newProject(with: thread.id) }
+                .disabled(app.isBusy(BusyKey.newProject))
             Button("Ask the librarian to look", systemImage: "books.vertical") { app.runLibrarian(threadId: thread.id) }
+                .disabled(app.isBusy(BusyKey.runLibrarian(thread.id)))
         }
     }
 }
@@ -1275,6 +1505,11 @@ struct SearchField: View {
     /// to type in.
     var focusOnAppear = false
     @FocusState private var focused: Bool
+    /// In a view kept built while hidden (`keptAlive`): it gives up the
+    /// cursor while hidden, so typing doesn't go to it, and with
+    /// `focusOnAppear` takes it each time it's shown, as one built afresh
+    /// would.
+    @Environment(\.keptShown) private var shown
 
     var body: some View {
         // The glass and the prompt on the same columns as a
@@ -1288,7 +1523,12 @@ struct SearchField: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: TypeScale.sidebarButton))
                 .focused($focused)
-                .onAppear { if focusOnAppear { focused = true } }
+                // Hidden, it's out of the Tab order as well as unfocused.
+                .disabled(!shown)
+                .onAppear { if focusOnAppear, shown { focused = true } }
+                .onChange(of: shown) { _, now in
+                    if now, focusOnAppear { focused = true } else if !now { focused = false }
+                }
                 .tip(prompt)
             if !text.isEmpty {
                 Button {

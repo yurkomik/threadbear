@@ -21,7 +21,7 @@ import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
 import { tmpDir } from '../helpers/fakes.ts';
 import { makePng } from '../helpers/png.ts';
-import { TINY_PNG_B64, leaks, sanitizeRecords, toNdjson, type Rec } from '../../scripts/sanitize-codex-recording.ts';
+import { TINY_PNG_B64, leaks, localNames, sanitizeRecords, toNdjson, type Rec } from '../../scripts/sanitize-codex-recording.ts';
 
 const FIX = path.join(import.meta.dirname, '..', 'fixtures', 'codex');
 
@@ -529,6 +529,16 @@ test('plan updates: steps and statuses, a new explanation noted', () => {
   assert.deepEqual(evs.filter((x) => x.type === 'system.note').map((x) => x.text), ['Doing it in two steps']);
 });
 
+test("plan mode's proposed plan is a plan card; a subagent's isn't", () => {
+  const n = new CodexNormalizer(env().ctx);
+  const outs = [
+    ...n.handle('item/started', { item: { type: 'plan', id: 'p1', text: '' } }),
+    ...n.handle('item/completed', { item: { type: 'plan', id: 'p1', text: '1. Read\n2. Write\n' } }),
+  ];
+  assert.deepEqual(outs.filter((o) => o.kind === 'planProposed'), [{ kind: 'planProposed', itemId: 'p1', text: '1. Read\n2. Write' }]);
+  assert.equal(events(outs).length, 0);
+});
+
 test('an unknown item type shows as a plain row, closed with its text', () => {
   const n = new CodexNormalizer(env().ctx);
   const outs = [
@@ -604,7 +614,7 @@ test('lineTooLarge: an item whose completion line was skipped closes as "Too lar
 test('a 2.5 MB image completion line decodes and saves, and closeOpen ends what is left', () => {
   const e = env();
   const n = new CodexNormalizer(e.ctx);
-  // A real PNG with 1.9 MB of padding after its end, as big as Mike's real
+  // A real PNG with 1.9 MB of padding after its end, as big as Alex's real
   // generated images get on the wire.
   const big = Buffer.concat([makePng(800, 800, [1, 2, 3]), Buffer.alloc(1_900_000, 7)]);
   const line = JSON.stringify({ method: 'item/completed', params: { threadId: 'th', item: { type: 'imageGeneration', id: 'ig', status: 'completed', revisedPrompt: 'x', result: big.toString('base64'), failure: null } } });
@@ -672,10 +682,25 @@ test('the sanitiser rewrites temp folders, swaps base64, drops the account id, a
   assert.deepEqual(leaks('{"revision":"r1"}', [], ['vision']), []);
 });
 
+// On GitHub's machines the user is "runner", a word the fixtures hold in their
+// own text, so the check read it as a leak there.
+test("a machine's generic user name is not a private one, and a person's still is", () => {
+  assert.deepEqual(localNames('runner', 'runnervm1a2b3c'), ['runnervm1a2b3c']);
+  assert.deepEqual(localNames('root', 'localhost'), []);
+  assert.deepEqual(localNames('Runner', 'ci.local'), [], 'any case, and a host too short to mean anything');
+  assert.deepEqual(localNames('alex', 'Alexs-MacBook-Pro.local'), ['alex', 'Alexs-MacBook-Pro']);
+  assert.deepEqual(localNames('', 'Bobs-Mac.lan'), ['Bobs-Mac'], 'no user name to check for');
+  // And a fixture that talks about the runner is clean there, but not with a real name given
+  assert.deepEqual(leaks('{"x":"the runner restarts"}', [], localNames('runner', 'runnervm1a2b3c')), []);
+  assert.ok(leaks('{"x":"the alex restarts"}', [], localNames('alex', 'ci')).length);
+});
+
 test('the committed Codex fixtures hold nothing private', () => {
   for (const f of fs.readdirSync(FIX).filter((f) => f.endsWith('.ndjson'))) {
     const text = fs.readFileSync(path.join(FIX, f), 'utf8');
-    assert.deepEqual(leaks(text), [], f);
+    // These captures came from another machine. This machine's name can be
+    // ordinary protocol text, such as the Linux hostname "agents".
+    assert.deepEqual(leaks(text, [], []), [], f);
   }
 });
 

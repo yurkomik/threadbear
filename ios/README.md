@@ -23,7 +23,8 @@ directly, so it works with the Mac asleep: whatever you send waits in
   (accent while working, orange for Needs you, red for Failed) and the
   same section headings. The accent is the system blue the Mac's accent
   is.
-- The new-thread mic (`Threadbear/Dictation.swift`) uses Apple's speech
+- The mic on new threads and replies (`Threadbear/Dictation.swift`,
+  `DictateButton.swift`) uses Apple's speech
   recognition or Whisper, asked on the first tap (Settings › Dictation
   after). Whisper is whisper.cpp's prebuilt framework (`WhisperBinary/`,
   the release Voice Type on the Mac runs) with large-v3-turbo q8_0, an
@@ -38,7 +39,7 @@ directly, so it works with the Mac asleep: whatever you send waits in
 - `Threadbear/`: the SwiftUI app. iOS 18, so the XS Max runs it too.
 - `scripts/sim-shots.sh [dir] [--dark]`: screenshots on sample data in the
   simulator (`-ThreadbearFake`, `-ThreadbearOpen <threadId>`,
-  `-ThreadbearCompose <text>`, `-ThreadbearSearch <text>`, `-ThreadbearLong` for a very long thread, "long", `-ThreadbearSecret` for one waiting on a secret card, "secret"), on a 6.9" iPhone, so they're App Store sized.
+  `-ThreadbearCompose <text>`, `-ThreadbearSearch <text>`, `-ThreadbearLong` for a very long thread, "long", `-ThreadbearSecret` for one waiting on a secret card, "secret", `-ThreadbearShortInbox` for one row in the inbox and one of each put away, `-ThreadbearEmptyInbox` for none, `-ThreadbearFinishSoon` for the running thread's turn to end after 14 s, `-ThreadbearManyThreads` for a long inbox with more starred and running too, `-ThreadbearScrollTo <threadId>` to start with the inbox scrolled to that row (with `-foldedSections "(hibernating,archived)"` for Running open: the headings sticking), `-ThreadbearSlowAnswers` for answers to cards to take 3 s to land, `-ThreadbearRefuseAnswers` for them then to be refused), on a 6.9" iPhone, so they're App Store sized.
 - `scripts/sim.sh [boot|stop]`: this worktree's own simulator, for
   `sim-shots.sh` and any repro of your own. It prints the id; use that
   rather than picking a simulator from `simctl list`, and `stop` it when
@@ -60,21 +61,25 @@ demo", back to pairing. It isn't remembered across launches.
 ## Pairing
 
 The phone carries a phone token (`convex/tokens.ts`), never the runner key.
-The Mac app makes one: Settings › Phone & browser › "Show the code" shows
-the pairing QR code (the runner issues the token, docs/protocol.md
-"Devices"), and the same tab lists paired phones with Revoke. By hand,
-`npx convex run tokens:issue '{"name":"iphone","days":90}'` (`--prod` for
-prod) makes one, to get onto the phone as a link:
+The Mac app pairs it: Settings › Phone & browser › "Show the code" shows
+the pairing QR code, which holds no token (Daybreak finding 127, 15 Nov
+2026). It's `TBPAIR1_` and the base64url of
+`url=<https://….convex.cloud>&code=<tbp_…>&key=<runnerId>:<key>`: not a
+link, so no app can claim it, with a code that works once for ten minutes.
+Scan the code (`PairView`) reads it and trades the code for a token with
+`tokens:claim` (docs/protocol.md "Devices"). The `key` is the runner's
+secret-box key, without which the phone pairs but won't answer secret
+cards (docs/protocol.md, "Trusting the key"). The same tab lists paired
+phones with Revoke.
 
-    threadbear://pair?url=<https://….convex.cloud>&token=<tb_…>
-
-(the Mac's code adds `&key=<runnerId>:<key>`, the runner's secret-box
-key, without which the phone pairs but won't answer secret cards;
-docs/protocol.md, "Trusting the key")
-
-shown as a QR code that Threadbear's Scan the code (or the Camera) reads. `swift ios/scripts/pair-qr.swift` does all of this, never printing the token or leaving the image on disk, or pasted from the phone's own
-clipboard ("Paste a pairing link"). Not through the Mac clipboard: Quick
-Ask's key leaked that way. The app checks the token with `phone:me` before
+By hand, `swift ios/scripts/pair-qr.swift` makes a code with `npx convex
+run tokens:issueCode` and draws it the same way, never printing it or
+leaving the image on disk. Scan it with the app's Scan the code, or paste
+it ("Paste a pairing code"). The app never takes an older
+`threadbear://pair?url=…&token=…` link, from anywhere: any app can register
+the threadbear scheme, so that token may have reached another app first.
+Not through the Mac clipboard: Quick Ask's key
+leaked that way. The app checks the token with `phone:me` before
 keeping it, in the Keychain keyed by deployment. Debug builds also take
 `http://127.0.0.1:3210`, the local `npx convex dev` backend, for the
 simulator.

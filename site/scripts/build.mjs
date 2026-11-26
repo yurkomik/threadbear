@@ -8,22 +8,39 @@
 // for an iPhone one, {{icon <name>}} for a Phosphor icon, {{fork}} and {{appStoreBadge}} for the
 // two ways to get it, and {{commits}} / {{firstDay}} for the repo's own numbers.
 //
+// The changelog (/changelog) isn't in src either: scripts/changelog.mjs makes it from site/changelog/.
+//
 // The docs pages (/docs and /docs/<slug>) aren't in src: scripts/docs.mjs makes them from the
 // repo's docs/guide.md, a page per `## ` section, in the same layout.
+//
+// `node scripts/build.mjs --check` is ./check.sh's: the same build and checks, into a temp folder
+// that's removed after, and without git (a check host's copy of the checkout has no .git), so the
+// proof line's numbers are made up there. Twice on 13 Nov a guide change landed that this build
+// refused (a section with no icon, a link to experiments.md), and only the next deploy found it.
 //
 // It won't build if an em or en dash gets into a page, a {{placeholder}} is left over, a style=""
 // slips in (the CSP blocks it), or a link or image points at a file or #anchor that isn't there.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP_STORE_LIVE, APP_STORE_URL, GITHUB_PUBLIC, GITHUB_URL, LAUNCH_VIDEO_ID, SITE_URL } from "../site.mjs";
 import { markdown, readGuide, summary } from "./docs.mjs";
+import { changelogPage, readPeople, readReleases } from "./changelog.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const src = join(root, "src");
-const dist = join(root, "dist");
+const CHECK = process.argv.includes("--check");
+const dist = CHECK ? mkdtempSync(join(tmpdir(), "threadbear-site-check-")) : join(root, "dist");
+if (CHECK) process.on("exit", () => rmSync(dist, { recursive: true, force: true }));
+// A check host's copy leaves out the pictures in site/ (scripts/check-remote.sh), and lists them in
+// .check-left-out, so a link to one of them still counts as landing.
+const leftOutFile = join(root, "..", ".check-left-out");
+const leftOut = new Set(CHECK && existsSync(leftOutFile)
+  ? readFileSync(leftOutFile, "utf8").split("\n").filter((f) => f.startsWith("site/public/")).map((f) => f.slice("site/public".length))
+  : []);
 
 if (APP_STORE_LIVE && !/^https:\/\/apps\.apple\.com\/app\/id\d+$/.test(APP_STORE_URL)) {
   throw new Error("APP_STORE_LIVE is on, so site.mjs needs APP_STORE_URL (https://apps.apple.com/app/id<Apple ID>)");
@@ -37,9 +54,9 @@ if (APP_STORE_LIVE && !/^https:\/\/apps\.apple\.com\/app\/id\d+$/.test(APP_STORE
 function git(...args) {
   return execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
 }
-if (git("rev-parse", "--is-shallow-repository") === "true") throw new Error("Build from a full clone: the proof line counts commits");
-const commits = Number(git("rev-list", "--count", "HEAD"));
-const firstDay = new Date(git("log", "--reverse", "--format=%aI").split("\n")[0])
+if (!CHECK && git("rev-parse", "--is-shallow-repository") === "true") throw new Error("Build from a full clone: the proof line counts commits");
+const commits = CHECK ? 1000 : Number(git("rev-list", "--count", "HEAD"));
+const firstDay = (CHECK ? new Date("2026-10-01T12:00:00Z") : new Date(git("log", "--reverse", "--format=%aI").split("\n")[0]))
   .toLocaleDateString("en-AU", { day: "numeric", month: "long", year: "numeric", timeZone: "Australia/Perth" });
 
 /**
@@ -223,25 +240,27 @@ const FAQ = [
     "Threadbear is free. You need Claude Code or Codex, so a Claude or ChatGPT plan, which you're probably paying for already, and a Convex account for your deployment. With one Mac and a few threads a day that should fit on Convex's <a href=\"https://www.convex.dev/pricing\">free plan</a> very comfortably. If you use it as much as I do you'll go over, but on Starter that only comes to about US$1.50 a month."],
   ["Which Macs does it run on?",
     "Macs with Apple silicon, on macOS 26 or later."],
-  // A Linux runner still needs a Mac set up first (INSTALL.md, section 6), hence "second".
+  // A Linux runner still needs a Mac set up first (INSTALL.md, section 6), hence "second". Taylor's
+  // fork isn't Mike's and he hasn't run it, hence "check it over"; he asked for the link on 6 Nov 2026.
   ["Is there a Windows or Linux version?",
-    "Not of the app, it's Mac only. A Linux server can be a second, always-on machine though (<a href=\"https://github.com/mikecann/threadbear/blob/main/INSTALL.md#6-a-runner-on-linux-optional\">section 6 of INSTALL.md</a> has how), so your threads can run there while you drive them from your Mac, your phone or the website. If you want a proper Windows or Linux version then I thoroughly encourage you to spend some tokens and build it, I'd personally love to see it."],
+    "Not of the app, it's Mac only. A Linux server can be a second, always-on machine though (<a href=\"https://github.com/mikecann/threadbear/blob/main/INSTALL.md#6-a-runner-on-linux-optional\">section 6 of INSTALL.md</a> has how), so your threads can run there while you drive them from your Mac, your phone or the website. If you want a proper Windows or Linux version then I thoroughly encourage you to spend some tokens and build it, I'd personally love to see it. Taylor Rupe has already got one going on Windows through WSL in <a href=\"https://github.com/t-rupe/threadbear/blob/main/wsl/README.md\">their own fork</a>, with no Mac needed (you use the website and the iPhone app instead). I haven't tried it myself, so get your agent to check it over first."],
   // The 5-hour meter and the Agent SDK: docs/guide.md, "Accounts, pools and Usage".
   ["Does it use my subscription or an API key?",
-    "Your subscription. Threadbear runs the official <code>claude</code> and <code>codex</code> command line tools, logged in as you, and it never reads or copies your login tokens. Claude threads go through Claude Code's Agent SDK though, and Anthropic's 5-hour limit seems to charge that more per token than typing into a terminal (people have measured about 1.6 to 1.7x, while weekly limits look about the same). <a href=\"/docs/accounts\">The docs on accounts</a> have more."],
+    "Your subscription. Threadbear runs the official <code>claude</code> and <code>codex</code> command line tools, logged in as you, and it never reads or copies your login tokens. Claude threads go through Claude Code's Agent SDK though, and Anthropic's 5-hour limit seems to charge that more per token than typing into a terminal (people have measured anywhere from about 1.6 to 2.9x, while weekly limits look about the same). <a href=\"/docs/accounts\">The docs on accounts</a> have more."],
   // docs/guide.md, "Accounts, pools and Usage".
   ["Can I use more than one Claude or Codex account?",
     "Yes, I've got a few myself. <a href=\"/docs/accounts\">Sign each login in to a folder of its own</a> and Threadbear groups them into pools. A new thread starts on the login whose weekly limit resets soonest, so you use up what would otherwise go to waste. When that login gets close to its limit the thread moves to another one with room and carries on from where it was, and if they're all full it waits and carries on by itself once a limit resets."],
-  // Neither the runner nor the app holds a power assertion, so the Mac sleeps as its settings say.
+  // The Mac sleeps as its settings say unless the keepAwake experiment is on (runner/src/
+  // keep-awake.ts, off by default). If that goes on for everyone, this answer has to change.
   // A new thread from the phone waits for the first Mac unless you pick another (docs/guide.md).
   ["What happens when my Mac's asleep?",
-    "You can still read all your threads on your phone and the website, because they're synced to your Convex deployment. The agents run on your Mac though, so they can't do anything while it's asleep (Threadbear doesn't keep it awake for you), and anything you send from your phone waits for it to wake up. If you want work to keep going, a second Mac or a Linux server can be an always-on machine, and you can pick it when you start a thread from your phone."],
+    "You can still read all your threads on your phone and the website, because they're synced to your Convex deployment. The agents run on your Mac though, so they can't do anything while it's asleep (Threadbear won't keep it awake unless you turn on <a href=\"/docs/experiments\">that experiment</a>), and anything you send from your phone waits for it to wake up. If you want work to keep going, a second Mac or a Linux server can be an always-on machine, and you can pick it when you start a thread from your phone."],
   ["Do I need the iPhone app?",
     "No, the Mac app does everything on its own. The iPhone app and the browser links are for when you're away from your desk."],
-  // runner/src/sync.ts mirrors this; docs/on-your-mac.md has the full list. When full sync goes on
-  // by default (docs/full-convex.md, step 6) tool output goes up too, and this has to change.
+  // runner/src/sync.ts mirrors this; docs/on-your-mac.md has the full list. Full sync starts off
+  // and is offered once a phone, the website or another machine is paired (docs/full-convex.md, step 6).
   ["What goes up to Convex?",
-    "The thread list, the text of every message, one line for each thing an agent did, anything waiting on you, your projects and schedules, your logins' emails and usage, and any pictures you paste in. Tool output stays on your Mac. Anything that looks like a secret gets scrubbed out of the text on the way up, but that's not a guarantee, and nothing can scrub a picture. It's your deployment in your own Convex account, so none of it comes to me. The <a href=\"/docs/privacy\">privacy docs</a> have the rest, including the switch that keeps pictures on your Mac."],
+    "The thread list, the text of every message, a line for what each tool did, anything waiting on you, your projects and schedules, your logins' emails and usage, and any pictures you paste in. Anything that looks like a secret gets scrubbed out on the way up, but that's not a guarantee, and nothing can scrub a picture. The tool output itself stays on your Mac to start with. Once you pair your phone or add another machine, Threadbear asks if you want that going up too (kept 30 days), so you can see what the agent actually did from anywhere, even with your Mac asleep. Things like your .env files and the agent's screenshots stay on your Mac either way. It's your deployment in your own Convex account, so none of it comes to me. The <a href=\"/docs/privacy\">privacy docs</a> have the rest, including the switch that keeps pictures on your Mac."],
   // Self-hosting is step 8 of docs/setup-and-updates.md and isn't built, so setup can't do it. With
   // sync off the Mac app still works, since it talks to the runner (docs/protocol.md, "Sync").
   ["Do I have to use Convex?",
@@ -319,8 +338,13 @@ function fingerprint(name) {
   return `/${hashed}`;
 }
 
-rmSync(dist, { recursive: true, force: true });
-mkdirSync(dist, { recursive: true });
+// A check builds into the folder mkdtemp just made (mode 0700, this account's), never a remade one:
+// removing it and making it again let another account on a shared /tmp put its own folder at that
+// name in between, with symlinks at the names written below (Daybreak, 13 Nov).
+if (!CHECK) {
+  rmSync(dist, { recursive: true, force: true });
+  mkdirSync(dist, { recursive: true });
+}
 cpSync(join(root, "public"), dist, { recursive: true, filter: (from) => !from.endsWith(".DS_Store") });
 
 const styles = fingerprint("styles.css");
@@ -349,6 +373,7 @@ function writePage(name, page, content, label = `${name}.html`) {
     homeCurrent: name === "index" ? ' aria-current="page"' : "",
     privacyCurrent: name === "privacy" ? ' aria-current="page"' : "",
     supportCurrent: name === "support" ? ' aria-current="page"' : "",
+    changelogCurrent: name === "changelog" ? ' aria-current="page"' : "",
     // Every docs page is under Docs in the nav, so it's marked there too (the index only in
     // the docs list, where it's the page itself).
     docsCurrent: inDocs ? ' aria-current="page"' : "",
@@ -385,11 +410,18 @@ for (const file of pages) {
 const appDocSlugs = JSON.parse(readFileSync(join(root, "app-doc-slugs.json"), "utf8"));
 const guide = readGuide(join(root, ".."), appDocSlugs);
 const docSlugs = new Set(guide.sections.map((s) => s.slug));
+// Each docs page's icon (docs-icons.json, a slug to a Phosphor icon in src/icons): beside its name
+// in the list and on its title. A section added to the guide without one stops the build.
+const docIcons = JSON.parse(readFileSync(join(root, "docs-icons.json"), "utf8"));
+const docIcon = (slug) => {
+  if (!docIcons[slug]) throw new Error(`docs/guide.md's section ${slug} has no icon in site/docs-icons.json`);
+  return icon(docIcons[slug]);
+};
 function docsNav(current) {
   const items = guide.sections.map(({ slug, title }) =>
-    `          <li><a href="/docs/${slug}"${slug === current ? ' aria-current="page"' : ""}>${escape(title)}</a></li>`);
+    `          <li><a href="/docs/${slug}"${slug === current ? ' aria-current="page"' : ""}>${docIcon(slug)}<span>${escape(title)}</span></a></li>`);
   return `      <nav class="docs-nav" aria-label="Docs">
-        <a class="docs-home" href="/docs"${current ? "" : ' aria-current="page"'}>${escape(guide.title)}</a>
+        <a class="docs-home" href="/docs"${current ? "" : ' aria-current="page"'}>${icon("book-open")}<span>${escape(guide.title)}</span></a>
         <ol>
 ${items.join("\n")}
         </ol>
@@ -407,7 +439,7 @@ ${docsNav(null)}
 ${markdown(guide.intro, docSlugs)}
         </div>
         <ol class="doc-index">
-${guide.sections.map(({ slug, title }) => `          <li><a href="/docs/${slug}">${escape(title)}</a></li>`).join("\n")}
+${guide.sections.map(({ slug, title }) => `          <li><a href="/docs/${slug}">${docIcon(slug)}<span>${escape(title)}</span></a></li>`).join("\n")}
         </ol>
       </article>
     </div>`);
@@ -416,12 +448,19 @@ guide.sections.forEach(({ slug, title, body }, index) => {
   writePage(`docs/${slug}`, { title: `${title} · Threadbear docs`, description: summary(body) || `${title}, from the Threadbear guide.`, path: `/docs/${slug}` }, `    <div class="docs">
 ${docsNav(slug)}
       <article class="legal doc">
-        <h1>${escape(title)}</h1>
+        <h1 class="doc-title"><span class="doc-title-icon">${docIcon(slug)}</span>${escape(title)}</h1>
 ${markdown(body, docSlugs)}
         ${next ? `<p class="doc-next"><a href="/docs/${next.slug}">Next: ${escape(next.title)}</a></p>` : `<p class="doc-next"><a href="/docs">All the docs</a></p>`}
       </article>
     </div>`, `docs/${slug} (docs/guide.md)`);
 });
+
+// The changelog (scripts/changelog.mjs): a section per release from site/changelog/.
+writePage("changelog", {
+  title: "What's new · Threadbear",
+  description: "What's new in Threadbear, a release at a time, with a look at the biggest changes.",
+  path: "/changelog",
+}, changelogPage({ releases: readReleases(join(root, "changelog")), githubUrl: GITHUB_URL, people: readPeople(join(root, "changelog")) }));
 
 // Every link and image that stays on the site has to land somewhere: a page, a file, and the
 // #anchor on it if there is one.
@@ -430,8 +469,11 @@ for (const [name, { html }] of built) {
     const [path, anchor] = target.split("#");
     const clean = path.split("?")[0];
     const pageName = clean === "/" ? "index" : clean.slice(1);
+    // The changelog's pictures and clips are in R2, served by the Worker, not in dist.
+    // `npm run media -- check` checks they're up.
+    if (clean.startsWith("/media/")) continue;
     const page = built.get(pageName);
-    if (!page && !existsSync(join(dist, clean))) throw new Error(`${name}.html: ${attr}="${target}" goes nowhere`);
+    if (!page && !existsSync(join(dist, clean)) && !leftOut.has(clean)) throw new Error(`${name}.html: ${attr}="${target}" goes nowhere`);
     if (anchor && !(page ?? built.get(name)).html.includes(` id="${anchor}"`)) throw new Error(`${name}.html: ${target} has no #${anchor}`);
   }
 }
@@ -439,4 +481,6 @@ for (const [name, { html }] of built) {
 const urls = [...built.values()].map(({ page }) => page.path).filter(Boolean).sort()
   .map((p) => `  <url><loc>${SITE_URL}${p}</loc></url>`).join("\n");
 writeFileSync(join(dist, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`);
-console.log(`Built ${pages.length} pages and ${guide.sections.length + 1} docs pages into site/dist (${commits} commits since ${firstDay}).`);
+console.log(CHECK
+  ? `Checked ${pages.length} pages, ${guide.sections.length + 1} docs pages and the changelog: they build.`
+  : `Built ${pages.length} pages and ${guide.sections.length + 1} docs pages into site/dist (${commits} commits since ${firstDay}).`);

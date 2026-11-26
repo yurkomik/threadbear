@@ -39,41 +39,50 @@ extension AppModel {
 
     /// The usage popover's buttons. Each returns at once; progress comes
     /// through `clis.updated`.
-    func checkClis() { cliCall("clis.check") { try await $0.checkClis() } }
+    /// The button spins until the runner takes it.
+    func checkClis() { cliCall(BusyKey.checkClis) { try await $0.checkClis() } }
 
-    func updateCli(_ provider: String, version: String? = nil, force: Bool = false) {
-        cliCall("clis.update") { try await $0.updateCli(provider: provider, version: version, force: force) }
-    }
-
-    /// The Updates panel's Install, for a runner update waiting on
-    /// askBeforeUpdating. Progress comes through `runner.updates`.
-    func installRunnerUpdate() {
+    func installRunnerUpdate(commit: String?) {
         guard let client else { return }
         Task {
             do {
-                _ = try await client.installRunnerUpdate()
+                _ = try await client.installRunnerUpdate(commit: commit)
             } catch {
                 AppLog.write("rpc", "runner.installUpdate failed: \(error.localizedDescription)")
             }
         }
     }
 
-    func setCliPolicy(_ provider: String, _ policy: String) {
-        cliCall("clis.setPolicy") { try await $0.setCliPolicy(provider: provider, policy: policy) }
+    func updateCli(_ provider: String, version: String? = nil, force: Bool = false) {
+        cliCall(BusyKey.updateCli(provider)) { try await $0.updateCli(provider: provider, version: version, force: force) }
     }
 
-    private func cliCall(_ method: String, _ call: @escaping (RPCClient) async throws -> [CliStatus]) {
-        guard let client else { return }
-        Task {
+    /// The menu says the new setting at once, and goes back if it's refused.
+    func setCliPolicy(_ provider: String, _ policy: String) {
+        guard let index = clis.firstIndex(where: { $0.provider == provider }) else {
+            return cliCall(BusyKey.cliPolicy(provider)) { try await $0.setCliPolicy(provider: provider, policy: policy) }
+        }
+        let before = clis[index].policy
+        clis[index].policy = policy
+        cliCall(BusyKey.cliPolicy(provider), failed: { [self] in
+            if let now = clis.firstIndex(where: { $0.provider == provider }), clis[now].policy == policy { clis[now].policy = before }
+        }) { try await $0.setCliPolicy(provider: provider, policy: policy) }
+    }
+
+    private func cliCall(_ key: String, failed: @escaping @MainActor () -> Void = {}, _ call: @escaping (RPCClient) async throws -> [CliStatus]) {
+        guard let client else { return failed() }
+        guard whileBusy(key, { [self] in
             do {
                 clis = try await call(client)
                 clisSupported = true
             } catch RPCError.server(let code, _) where code == RPCError.methodNotFound {
+                failed()
                 clisSupported = false
             } catch {
+                failed()
                 show(error)
             }
-        }
+        }) else { return failed() }
     }
 
     /// An update under way, or one that failed and hasn't been dismissed,
@@ -105,6 +114,16 @@ extension AppModel {
     struct LimitAdvice: Equatable {
         var text: String
         var target: Account?
+        /// A turn stopped at the limit (or the thread is waiting for room),
+        /// so there's something to carry on: the box offers to do it by
+        /// itself. Not for another Mac's thread, whose runner the setting
+        /// can't reach through the backend yet.
+        var stopped = false
+        /// It's waiting and will carry on by itself at this time.
+        var carriesOnAt: Date?
+        /// Its pool will move it rather than wait for this login, so the
+        /// Switch button pins it outside the pool.
+        var pool = false
     }
 
     func limitAdvice(for thread: ThreadSummary) -> LimitAdvice? {
@@ -113,10 +132,12 @@ extension AppModel {
         // has a login with room, and say when it carries on once it's
         // waiting. The button still offers a login outside the pool, which
         // pins it there.
+        let target = AccountUsageText.switchTarget(accounts, from: thread.accountId)
+        let local = !thread.isRemote
         if usesPools, let poolId = thread.poolId, let pool = pool(poolId) {
             if let waiting = thread.waitingForRoom {
-                return LimitAdvice(text: Pools.waitingSentence(poolTitle: pool.title, waiting, now: now),
-                                   target: AccountUsageText.switchTarget(accounts, from: thread.accountId))
+                return LimitAdvice(text: "Every login in \(pool.title) is out of room.", target: target,
+                                   stopped: local, carriesOnAt: waiting.until, pool: true)
             }
             if Pools.logins(pool, accounts: accounts).contains(where: Pools.hasRoom) { return nil }
         }
@@ -126,12 +147,21 @@ extension AppModel {
         // turn, and the line blamed the new account.
         let failedOnLimit = thread.status == .error && failedOnAccount[thread.id] == thread.accountId
             && loadedSession(thread.id)?.lastTurnErrorKind == .usageLimit
-        guard blocked || failedOnLimit else { return nil }
+        let waiting = thread.waitingForRoom
+        guard blocked || failedOnLimit || waiting != nil else { return nil }
         var text = "\(accountShortTitle(thread.accountId)) has reached its limit"
         if let reset = AccountUsageText.mainWindows(account?.usage).filter({ $0.remainingPercent < 1 }).compactMap(\.resetsAt).min() {
             text += ", resets " + AccountUsageText.resetTime(reset, now: now)
         }
-        return LimitAdvice(text: text + ".", target: AccountUsageText.switchTarget(accounts, from: thread.accountId))
+        return LimitAdvice(text: text + ".", target: target, stopped: local && (failedOnLimit || waiting != nil),
+                           carriesOnAt: waiting?.until, pool: thread.poolId != nil && usesPools)
+    }
+
+    /// The limit box's Carry on menu: whether the thread carries on by
+    /// itself once its login (or its pool) has room. Shows at once; the
+    /// runner's answer says when it'll carry on.
+    func setCarryOnAtReset(_ threadId: String, _ on: Bool) {
+        update(threadId, ThreadUpdate(carryOnAtReset: on))
     }
 
     // MARK: Signed out
@@ -139,10 +169,38 @@ extension AppModel {
     /// The open thread's last turn failed because its login was refused
     /// (`errorKind` auth: signed out, or the session ran out and couldn't
     /// be refreshed). The login to sign in again, for the sign-in line.
+    ///
+    /// Only for this Mac's own threads: another Mac's login is signed in on
+    /// that Mac (Terminal here would sign in this Mac's CLI), and nothing
+    /// that runner says about its thread may pick what runs here. Its
+    /// provider once went into the script as the login's name, shell and
+    /// all (Daybreak, 7 Nov). An unknown login falls back to the main one
+    /// of a provider there is, named in fixed words.
     func signInAccount(for thread: ThreadSummary) -> Account? {
-        guard thread.status == .error, loadedSession(thread.id)?.lastTurnErrorKind == .auth else { return nil }
-        return account(thread.accountId)
-            ?? Account(id: thread.provider == "codex" ? "codex-main" : "claude-main", provider: thread.provider, title: thread.provider)
+        guard signInNeeded(thread) else { return nil }
+        return Self.signInAccount(for: thread, known: account(thread.accountId))
+    }
+
+    /// The choice itself: `known` is this Mac's login with the thread's id.
+    nonisolated static func signInAccount(for thread: ThreadSummary, known: Account?) -> Account? {
+        guard !thread.isRemote else { return nil }
+        if let known { return known }
+        switch thread.provider {
+        case "claude": return Account(id: "claude-main", provider: "claude", title: "Claude")
+        case "codex": return Account(id: "codex-main", provider: "codex", title: "Codex")
+        default: return nil
+        }
+    }
+
+    /// Another Mac's thread whose login was refused: the runner it's
+    /// signed in on, for a line that says to sign in there.
+    func remoteSignInRunner(for thread: ThreadSummary) -> String? {
+        guard thread.isRemote, signInNeeded(thread) else { return nil }
+        return runnerName(of: thread) ?? "the other Mac"
+    }
+
+    private func signInNeeded(_ thread: ThreadSummary) -> Bool {
+        thread.status == .error && loadedSession(thread.id)?.lastTurnErrorKind == .auth
     }
 
     /// Opens Terminal on the CLI's own sign-in for that login, the same
@@ -152,11 +210,12 @@ extension AppModel {
     /// AppleScript, so macOS doesn't ask to let Threadbear control Terminal.
     func signIn(_ account: Account) {
         let path = clis.first { $0.provider == account.provider }?.path ?? ""
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("threadbear-sign-in-\(account.id).command")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("threadbear-sign-in-\(SignIn.fileSafe(account.id)).command")
         do {
             try SignIn.script(account, cliPath: path).write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-            NSWorkspace.shared.open(url)
+            // The script this app just wrote, every word of it quoted.
+            OpenGate.openOwn(url)
         } catch {
             errorMessage = "Couldn't open Terminal to sign in: \(error.localizedDescription)"
         }
@@ -217,20 +276,35 @@ enum AppWindow {
 enum SignIn {
     static func quoted(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
+    /// A login's name on one line, for the script's first line of output:
+    /// data printed by printf, never shell source (Daybreak, 7 Nov).
+    static func oneLine(_ s: String) -> String {
+        String(s.map { $0.isNewline || ($0.unicodeScalars.first.map { CharacterSet.controlCharacters.contains($0) } ?? false) ? " " : $0 }.prefix(200))
+    }
+
+    /// An account id as part of a file name: letters, digits, - and _.
+    static func fileSafe(_ id: String) -> String {
+        String(id.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" }.prefix(64))
+    }
+
     /// `cliPath` is the binary the runner starts for new sessions (Codex is
     /// often Threadbear's own copy, not on the PATH); empty uses the PATH's.
     static func script(_ account: Account, cliPath: String) -> String {
         let codex = account.provider == "codex"
         var env = ""
         if codex, !account.configDir.isEmpty { env = "CODEX_HOME=\(quoted(account.configDir)) " }
-        if !codex, account.id != "claude-main", !account.configDir.isEmpty { env = "CLAUDE_CONFIG_DIR=\(quoted(account.configDir)) " }
-        let binary = cliPath.isEmpty ? (codex ? "codex" : "claude") : quoted(cliPath)
+        if account.provider == "claude" || account.provider.isEmpty, account.id != "claude-main", !account.configDir.isEmpty { env = "CLAUDE_CONFIG_DIR=\(quoted(account.configDir)) " }
+        let info = Providers.info(account.provider)
+        // "opencode auth login": the program, then what it's asked to do.
+        let words = info.loginCommand.split(separator: " ").map(String.init)
+        let binary = cliPath.isEmpty ? (words.first ?? "claude") : quoted(cliPath)
+        let command = words.dropFirst().joined(separator: " ")
         return """
         #!/bin/zsh -l
         export PATH="$HOME/.local/bin:$PATH"
-        echo "Signing in to \(codex ? "Codex" : "Claude") for Threadbear (\(account.title))."
+        printf '%s\\n' \(quoted("Signing in to \(info.name) for Threadbear (\(Self.oneLine(account.title)))."))
         echo
-        \(env)\(binary) \(codex ? "login" : "auth login")
+        \(env)\(binary) \(command)
         echo
         echo "Done. Go back to Threadbear and press Send again. You can close this window."
 

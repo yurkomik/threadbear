@@ -43,10 +43,12 @@ The order Mike agreed on 26 Oct, and what became of each step:
   bigger than planned: Threadbear got its own iPhone app (1.0 in App
   Review) and a website with sharing, rather than a Threads tab in Quick
   Ask.
-- **Step 6: a second runner, then cloud sandboxes.** Not started. The plan
-  said Tinker Desk; on 29 Oct Mike moved it to Bruce, keeping Tinker Desk
-  for testing clean Threadbear installs. Cloud sandboxes were only ever this
-  line; nothing is designed.
+- **Step 6: a second runner, then cloud sandboxes.** The second runner is
+  done and supported: Bruce since 29 Oct, then a Linux server. Set one up
+  with INSTALL.md; the guide's "If you run Threadbear on more than one Mac"
+  says how it behaves. The plan said Tinker Desk; on 29 Oct Mike moved it
+  to Bruce, keeping Tinker Desk for testing clean Threadbear installs. Cloud
+  sandboxes were a separate idea, not settled.
 
 Much was added outside this order: schedules, hibernate, projects and the
 librarian, the dockable window (BearDock), patches and panels, the asks card,
@@ -55,9 +57,8 @@ docs are in `docs/` and the contracts in `docs/protocol.md`.
 
 ## Step 6: a second runner (Bruce)
 
-Draft design in `docs/step6-plan.md` (29 Oct), with open questions for
-Mike. Convex already handles several runners (`docs/convex-backend.md`);
-the gap is the Mac app, which talks to one runner on this Mac.
+Built. `docs/step6-plan.md` is the 29 Oct design it started from; for how
+it works today read the guide and `docs/protocol.md`, "Runner keys".
 
 ## Behaviour Mike asked for
 
@@ -93,8 +94,9 @@ the gap is the Mac app, which talks to one runner on this Mac.
   token in the secrets file by a challenge both sides answer, so the token
   itself never goes over the socket (docs/protocol.md, "Auth").
 - launchd LaunchAgent `com.mikerosoft.threadbear.runner`, KeepAlive, with the
-  Node path pinned in the plist (`~/.nvm/versions/node/v24.22.1/bin/node`
-  today; make it configurable). Its program is `~/Applications/Threadbear
+  Node path pinned in the plist (`--node`, `THREADBEAR_NODE`, else the
+  node on PATH or nvm's newest Node 24 or Homebrew's, by
+  `runner/scripts/find-node.sh`). Its program is `~/Applications/Threadbear
   Runner.app`, a small signed app (`runner/launcher/`) that runs `node
   launch.mjs` as its child: macOS attributes privacy prompts (Desktop,
   Documents, Dropbox, ...) to the LaunchAgent's program and everything under
@@ -127,8 +129,11 @@ the gap is the Mac app, which talks to one runner on this Mac.
   - Interrupt with `query.interrupt()`.
   - Idle release: 30 minutes after a turn ends with nothing pending, or
     immediately on snooze/archive, end the input so the CLI exits. The next
-    send starts a new `query()` with `resume`. Never run two live queries on
-    one session. Kill the CLI's process group if the runner exits.
+    send starts a new `query()` with `resume`. A fresh CLI asked for at the
+    end of a turn (another login or folder, `/clear`) waits, like the idle
+    countdown, for background shells and sub-agents to finish; only
+    snoozing, archiving or Mike's next message stops them. Never run two
+    live queries on one session. Kill the CLI's process group if the runner exits.
   - Title: first line of the first message, trimmed to 60 characters,
     then a small model's title, on a Claude login in the small-jobs pool
     (src/models/).

@@ -18,6 +18,9 @@ struct ThreadbearApp: App {
             RootView()
                 .environment(model)
                 .environment(quick)
+                // Every link in the app: a web page opens, another app's
+                // link asks first (LinkGate).
+                .linksThroughGate()
                 .onAppear {
                     delegate.model = model
                     delegate.pushTaps.open = { [model] threadId in model.openThreadId = threadId }
@@ -42,11 +45,17 @@ struct ThreadbearApp: App {
                     // Not for a scripted quick ask: the prompt would keep the app from going
                     // active, which is when the debug question is asked.
                     if paired, !model.isFake, !ProcessInfo.processInfo.arguments.contains("-QuickAskDebugQuestion") {
-                        delegate.askForNotifications()
+                        // Not for a backend that can't send any (a self-hosted one):
+                        // the permission would be for nothing.
+                        Task {
+                            if await model.backendSendsNotifications() { delegate.askForNotifications() }
+                        }
                     }
                 }
-                // The Camera opens threadbear://pair links from the QR code, and
-                // threadbear://quickask ones with the archive server for quick ask.
+                // threadbear://quickask links carry the archive server for quick ask.
+                // threadbear://pair links are never taken from here: any app can
+                // claim the scheme, so the Mac's code is read by the app's own
+                // scanner instead (Daybreak 127), and an opened one says so.
                 // threadbear://open is Voice Type's keyboard button: coming forward is all
                 // it wants, and passing it on would show a "not a pairing link" error.
                 .onOpenURL { url in
@@ -55,11 +64,9 @@ struct ThreadbearApp: App {
                     case .success(let link): confirmQuickAsk = link
                     case .failure(.unusable): refusedQuickAsk = true
                     case .failure(.notQuickAsk):
-                        // Any web page can open a link, so every pairing link is asked
-                        // about, paired or not: an expired token leaves the phone
-                        // unpaired, and that mustn't let a link in unasked.
-                        // Anything else gets "not a pairing link".
-                        model.askToPair(url)
+                        // A pairing link from outside is refused, saying to scan
+                        // the code in the app; anything else is "not a pairing code".
+                        model.askToPair(url.absoluteString, from: .opened)
                     }
                 }
                 .alert(confirmQuickAsk.map { "Use Quick Ask on \($0.hostName)?" } ?? "",

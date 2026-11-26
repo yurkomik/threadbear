@@ -139,14 +139,17 @@ public struct ApprovalRequest: Sendable, Hashable, Decodable {
     public var title: String
     public var input: JSONValue
     public var options: [ApprovalOption]
+    /// Why the CLI asked (Auto's safety check, a rule, a hook), when it said.
+    public var reason: String?
 
-    public init(approvalId: String, itemId: String? = nil, name: String, title: String, input: JSONValue = .object([:]), options: [ApprovalOption] = [.allow, .allowAlways, .deny]) {
+    public init(approvalId: String, itemId: String? = nil, name: String, title: String, input: JSONValue = .object([:]), options: [ApprovalOption] = [.allow, .allowAlways, .deny], reason: String? = nil) {
         self.approvalId = approvalId
         self.itemId = itemId
         self.name = name
         self.title = title
         self.input = input
         self.options = options
+        self.reason = reason
     }
 
     public init(from decoder: Decoder) throws {
@@ -157,11 +160,15 @@ public struct ApprovalRequest: Sendable, Hashable, Decodable {
         title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? name
         input = (try? c.decodeIfPresent(JSONValue.self, forKey: .input)) ?? .object([:])
         // Unknown option strings are dropped rather than failing the event.
+        // A card left with none (a newer runner's names only) still gets
+        // Allow and Deny, which every runner takes, rather than no buttons.
         let raw = (try? c.decodeIfPresent(LossyArray<String>.self, forKey: .options))??.elements ?? ["allow", "deny"]
-        options = raw.compactMap(ApprovalOption.init(rawValue:))
+        let known = raw.compactMap(ApprovalOption.init(rawValue:))
+        options = known.isEmpty ? [.allow, .deny] : known
+        reason = try? c.decodeIfPresent(String.self, forKey: .reason)
     }
 
-    enum CodingKeys: String, CodingKey { case approvalId, itemId, name, title, input, options }
+    enum CodingKeys: String, CodingKey { case approvalId, itemId, name, title, input, options, reason }
 }
 
 public struct QuestionOption: Sendable, Hashable, Codable {
@@ -220,20 +227,24 @@ public struct Question: Sendable, Hashable, Decodable {
 
 public struct QuestionRequest: Sendable, Hashable, Decodable {
     public var approvalId: String
+    /// Absent for a background subagent's.
+    public var itemId: String?
     public var questions: [Question]
 
-    public init(approvalId: String, questions: [Question]) {
+    public init(approvalId: String, itemId: String? = nil, questions: [Question]) {
         self.approvalId = approvalId
+        self.itemId = itemId
         self.questions = questions
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         approvalId = (try? c.decodeIfPresent(String.self, forKey: .approvalId)) ?? ""
+        itemId = try? c.decodeIfPresent(String.self, forKey: .itemId)
         questions = c.lossyArray(Question.self, forKey: .questions)
     }
 
-    enum CodingKeys: String, CodingKey { case approvalId, questions }
+    enum CodingKeys: String, CodingKey { case approvalId, itemId, questions }
 }
 
 /// An agent's `ask_secret` (docs/protocol.md, "Secrets"): a card asking
@@ -279,6 +290,37 @@ public enum ApprovalDecision: String, Sendable, Hashable, Codable {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = ApprovalDecision(rawValue: raw) ?? .expired
     }
+}
+
+/// The agent's other calls from the same reply, waiting behind an approval
+/// card (docs/protocol.md, "Queued calls"). Each is shaped as its own card
+/// would be, with its tool call's id as both ids.
+public struct ApprovalQueue: Sendable, Hashable, Decodable {
+    public var approvalId: String
+    public var calls: [ApprovalRequest]
+
+    public init(approvalId: String, calls: [ApprovalRequest]) {
+        self.approvalId = approvalId
+        self.calls = calls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        approvalId = (try? c.decodeIfPresent(String.self, forKey: .approvalId)) ?? ""
+        let raw = (try? c.decodeIfPresent(LossyArray<Call>.self, forKey: .calls))??.elements ?? []
+        calls = raw.filter { !$0.itemId.isEmpty }.map {
+            ApprovalRequest(approvalId: $0.itemId, itemId: $0.itemId, name: $0.name ?? "Tool", title: $0.title ?? $0.name ?? "Tool", input: $0.input ?? .object([:]), options: [.allow, .deny])
+        }
+    }
+
+    struct Call: Decodable {
+        var itemId: String
+        var name: String?
+        var title: String?
+        var input: JSONValue?
+    }
+
+    enum CodingKeys: String, CodingKey { case approvalId, calls }
 }
 
 public struct ApprovalResolution: Sendable, Hashable, Decodable {
@@ -373,11 +415,14 @@ public struct TurnCompletion: Sendable, Hashable, Decodable {
     /// With needs "nothing": follow-ups the agent suggested, each the
     /// message that would start it, as buttons on the done card.
     public var next: [String]
+    /// Review by another lab's ledger, on the turn that answered a round.
+    public var review: LabReview?
 
     public init(
         turnId: String, outcome: TurnOutcome, durationMs: Double, costUsd: Double? = nil, usage: JSONValue? = nil, error: String? = nil,
-        errorKind: TurnErrorKind? = nil, needs: String? = nil, asks: [Ask] = [], next: [String] = []
+        errorKind: TurnErrorKind? = nil, needs: String? = nil, asks: [Ask] = [], next: [String] = [], review: LabReview? = nil
     ) {
+        self.review = review
         self.needs = needs
         self.asks = asks
         self.next = next
@@ -401,6 +446,7 @@ public struct TurnCompletion: Sendable, Hashable, Decodable {
         needs = (try? c.decodeIfPresent(String.self, forKey: .needs)) ?? nil
         asks = c.lossyArray(Ask.self, forKey: .asks)
         next = c.lossyArray(String.self, forKey: .next)
+        review = (try? c.decodeIfPresent(LabReview.self, forKey: .review)) ?? nil
         // `error` may be a string or an object depending on the runner version.
         if let text = try? c.decodeIfPresent(String.self, forKey: .error) {
             error = text
@@ -411,7 +457,7 @@ public struct TurnCompletion: Sendable, Hashable, Decodable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case turnId, outcome, durationMs, costUsd, usage, error, errorKind, needs, asks, next }
+    enum CodingKeys: String, CodingKey { case turnId, outcome, durationMs, costUsd, usage, error, errorKind, needs, asks, next, review }
 }
 
 /// A command action that ran (`action.run`): what it printed, outside any
@@ -494,8 +540,17 @@ public enum EventPayload: Sendable, Hashable {
     case questionRequested(QuestionRequest)
     case secretRequested(SecretRequest)
     case reviewUpdated(DesignReview)
+    /// A reply button made, pressed or failed (docs/protocol.md, "Reply
+    /// buttons"): the whole button each time.
+    case buttonUpdated(ReplyButton)
     case approvalResolved(ApprovalResolution)
+    /// The calls queued on an approval card, the whole list each time.
+    case approvalQueued(ApprovalQueue)
     case planUpdated([PlanEntry])
+    /// "Plan first": the agent's plan, waiting for Mike, and what became of
+    /// it (`go` approved, `revise` sent back).
+    case planProposed(itemId: String, text: String)
+    case planResolved(itemId: String, go: Bool)
     /// `wokeBy`: what finished and started a turn the agent began by itself.
     case turnStarted(wokeBy: [BackgroundTask] = [])
     case turnCompleted(TurnCompletion)
@@ -583,6 +638,12 @@ public struct Event: Sendable, Hashable, Decodable {
         enum CodingKeys: String, CodingKey { case itemId, text, images, message, origin, answers, editOf, reviewId, reviewResponse, summary, narration, givesWay, final }
     }
 
+    private struct PlanCardFields: Decodable {
+        var itemId: String
+        var text: String?
+        var decision: String?
+    }
+
     private struct PlanFields: Decodable {
         var entries: [PlanEntry]
 
@@ -644,10 +705,21 @@ public struct Event: Sendable, Hashable, Decodable {
         case "review.updated":
             let c = try decoder.container(keyedBy: ReviewFields.self)
             return .reviewUpdated(try c.decode(DesignReview.self, forKey: .review))
+        case "button.updated":
+            let c = try decoder.container(keyedBy: ButtonFields.self)
+            return .buttonUpdated(try c.decode(ReplyButton.self, forKey: .button))
         case "approval.resolved":
             return .approvalResolved(try ApprovalResolution(from: decoder))
+        case "approval.queued":
+            return .approvalQueued(try ApprovalQueue(from: decoder))
         case "plan.updated":
             return .planUpdated(try PlanFields(from: decoder).entries)
+        case "plan.proposed":
+            let fields = try PlanCardFields(from: decoder)
+            return .planProposed(itemId: fields.itemId, text: fields.text ?? "")
+        case "plan.resolved":
+            let fields = try PlanCardFields(from: decoder)
+            return .planResolved(itemId: fields.itemId, go: fields.decision == "go")
         case "turn.started":
             let c = try decoder.container(keyedBy: TurnStartedFields.self)
             return .turnStarted(wokeBy: (try? c.decodeIfPresent([BackgroundTask].self, forKey: .wokeBy)) ?? [])
@@ -680,6 +752,7 @@ public struct Event: Sendable, Hashable, Decodable {
     }
 
     private enum ReviewFields: String, CodingKey { case review }
+    private enum ButtonFields: String, CodingKey { case button }
     private enum TurnStartedFields: String, CodingKey { case wokeBy }
 }
 
@@ -752,11 +825,16 @@ extension KeyedDecodingContainer {
         ((try? decodeIfPresent(LossyArray<Element>.self, forKey: key)) ?? nil)?.elements ?? []
     }
 
-    /// An integer sent as a whole number or a numeric string.
+    /// An integer sent as a whole number or a numeric string, within what
+    /// JavaScript counts exactly (±2^53), as every number here comes from
+    /// the runner or Convex. Past that it's nil: a seq of Int.max from
+    /// another runner made `seq + 1` trap, as `Int(1e100)` would have.
     func lenientInt(forKey key: Key) -> Int? {
-        if let value = try? decodeIfPresent(Int.self, forKey: key) { return value }
-        if let value = try? decodeIfPresent(Double.self, forKey: key), value.isFinite { return Int(value) }
-        if let text = try? decodeIfPresent(String.self, forKey: key) { return Int(text) }
+        let most = 9_007_199_254_740_991
+        func held(_ value: Int?) -> Int? { value.flatMap { (-most...most).contains($0) ? $0 : nil } }
+        if let value = try? decodeIfPresent(Int.self, forKey: key) { return held(value) }
+        if let value = try? decodeIfPresent(Double.self, forKey: key) { return held(Int(checked: value)) }
+        if let text = try? decodeIfPresent(String.self, forKey: key) { return held(Int(text)) }
         return nil
     }
 }

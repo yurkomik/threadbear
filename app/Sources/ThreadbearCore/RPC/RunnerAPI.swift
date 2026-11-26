@@ -19,6 +19,17 @@ public extension RPCClient {
         return try await call("threads.list", params, as: ThreadsResult.self).threads
     }
 
+    /// One thread's summary, whichever list it's in; nil if the runner
+    /// doesn't have it. An older runner ignores `ids`, so it's picked out.
+    func threadSummary(_ threadId: String) async throws -> ThreadSummary? {
+        let params: JSONValue = .object(["include": .array(ThreadListScope.allCases.map { .string($0.rawValue) }), "ids": .array([.string(threadId)])])
+        return try await call("threads.list", params, as: ThreadsResult.self).threads.first { $0.id == threadId }
+    }
+
+    func deleteThread(_ threadId: String) async throws {
+        _ = try await call("threads.delete", .object(["threadId": .string(threadId)]), as: EmptyResult.self)
+    }
+
     func searchThreads(_ query: String, limit: Int? = nil) async throws -> [ThreadSummary] {
         var params: [String: JSONValue] = ["query": .string(query)]
         if let limit { params["limit"] = .number(Double(limit)) }
@@ -33,9 +44,10 @@ public extension RPCClient {
         if let poolId = request.poolId { params["poolId"] = .string(poolId) }
         if let model = request.model { params["model"] = .string(model) }
         if let effort = request.effort { params["effort"] = .string(effort) }
-        if let mode = request.permissionMode { params["permissionMode"] = .string(mode.rawValue) }
+        if let mode = request.permissionMode { params["permissionMode"] = .string(mode.sent.rawValue) }
         if let title = request.title { params["title"] = .string(title) }
         if let runnerId = request.runnerId { params["runnerId"] = .string(runnerId) }
+        if !request.projectIds.isEmpty { params["projectIds"] = .array(request.projectIds.map { .string($0) }) }
         return try await call("threads.create", .object(params), as: ThreadResult.self, timeout: RPCClient.sendTimeout).thread
     }
 
@@ -120,6 +132,32 @@ public extension RPCClient {
         try await call("threads.highlights", .object(["threadId": .string(threadId)]), as: ThreadHighlights.self)
     }
 
+    /// The slash commands the thread can run, for the composer's palette
+    /// (docs/protocol.md, "Slash commands"). The first ask for a folder
+    /// starts a CLI to list them, which takes a second or two.
+    func threadCommands(threadId: String) async throws -> [SlashCommand] {
+        try await call("threads.commands", .object(["threadId": .string(threadId)]), as: SlashCommandList.self, timeout: .seconds(30)).commands
+    }
+
+    /// What fills the thread's context, in Claude's own words, for the
+    /// composer ring's popover (docs/protocol.md, "Context breakdown").
+    /// Asked of the thread's running CLI, about a second; without one, the
+    /// breakdown the runner kept. Codex threads have none.
+    func contextUsage(threadId: String) async throws -> ContextUsageAnswer {
+        try await call("threads.contextUsage", .object(["threadId": .string(threadId)]), as: ContextUsageAnswer.self, timeout: .seconds(30))
+    }
+
+    /// The same list for a new thread's box, before the thread exists: the
+    /// login, folder and mode it would start with (`folders.commands`).
+    /// Nil ones default as `threads.create` does.
+    func folderCommands(cwd: String?, accountId: String?, permissionMode: PermissionMode?) async throws -> [SlashCommand] {
+        var params: [String: JSONValue] = [:]
+        if let cwd { params["cwd"] = .string(cwd) }
+        if let accountId { params["accountId"] = .string(accountId) }
+        if let permissionMode { params["permissionMode"] = .string(permissionMode.rawValue) }
+        return try await call("folders.commands", .object(params), as: SlashCommandList.self, timeout: .seconds(30)).commands
+    }
+
     /// Asks the small model about words selected in the thread (see
     /// "Explain"). The pool's CLI can take a few seconds to start.
     func explain(_ session: ExplainSession, threadId: String, turn index: Int) async throws -> ExplainResult {
@@ -146,9 +184,11 @@ public extension RPCClient {
     }
 
     /// Runs an action from the thread's patches. A command action answers
-    /// when the command has finished (the runner stops it after 10 minutes).
+    /// when the command has finished. Land has an hour for queueing and
+    /// checking; other commands have ten minutes. Allow a minute for the reply.
     func runAction(threadId: String, actionId: String) async throws -> ActionRunResult {
-        try await call("actions.run", .object(["threadId": .string(threadId), "actionId": .string(actionId)]), as: ActionRunResult.self, timeout: .seconds(11 * 60))
+        let minutes = actionId == "worktree.land" ? 61 : 11
+        return try await call("actions.run", .object(["threadId": .string(threadId), "actionId": .string(actionId)]), as: ActionRunResult.self, timeout: .seconds(minutes * 60))
     }
 
     /// Trusts the versions of the thread's waiting patch files that were
@@ -213,7 +253,9 @@ public extension RPCClient {
         ]), as: ThreadResult.self).thread
     }
 
-    func respond(threadId: String, approvalId: String, decision: ApprovalDecision, message: String? = nil, answers: [String: String]? = nil) async throws {
+    /// `queued`: answers to the calls queued on the card, by item id
+    /// (docs/protocol.md, "Queued calls").
+    func respond(threadId: String, approvalId: String, decision: ApprovalDecision, message: String? = nil, answers: [String: String]? = nil, queued: [String: ApprovalDecision]? = nil) async throws {
         var params: [String: JSONValue] = [
             "threadId": .string(threadId),
             "approvalId": .string(approvalId),
@@ -221,7 +263,28 @@ public extension RPCClient {
         ]
         if let message { params["message"] = .string(message) }
         if let answers { params["answers"] = .object(answers.mapValues { .string($0) }) }
+        if let queued, !queued.isEmpty { params["queued"] = .object(queued.mapValues { .string($0.rawValue) }) }
         _ = try await call("approvals.respond", .object(params), as: EmptyResult.self)
+    }
+
+    /// Another runner's request for a new thread, as it was filed
+    /// (docs/protocol.md, "Asking another runner"). Only this Mac's own
+    /// runner, with the owner key, can read and answer it.
+    func startRequest(threadId: String, approvalId: String) async throws -> StartRequest {
+        try await call("requests.get", .object(["threadId": .string(threadId), "approvalId": .string(approvalId)]), as: StartRequest.self)
+    }
+
+    /// Starts it (on `runnerId`) or says no, then answers its card.
+    func answerStartRequest(threadId: String, approvalId: String, allow: Bool, runnerId: String?, fingerprint: String?) async throws {
+        var params: [String: JSONValue] = ["threadId": .string(threadId), "approvalId": .string(approvalId), "allow": .bool(allow)]
+        if let runnerId { params["runnerId"] = .string(runnerId) }
+        if let fingerprint { params["fingerprint"] = .string(fingerprint) }
+        _ = try await call("requests.answer", .object(params), as: JSONValue.self)
+    }
+
+    /// Go ahead on a "Plan first" plan (docs/protocol.md, "Plan first").
+    func approvePlan(threadId: String, itemId: String) async throws {
+        _ = try await call("plans.approve", .object(["threadId": .string(threadId), "itemId": .string(itemId)]), as: EmptyResult.self)
     }
 
     /// Answers a `secret.requested` card (docs/protocol.md, "Secrets").
@@ -275,8 +338,9 @@ public extension RPCClient {
 
     /// Installs the runner update main has waiting (askBeforeUpdating); false
     /// when nothing was waiting.
-    func installRunnerUpdate() async throws -> Bool {
-        try await call("runner.installUpdate", .object([:]), as: InstallUpdateResult.self).started
+    func installRunnerUpdate(commit: String? = nil) async throws -> Bool {
+        let params = commit.map { ["commit": JSONValue.string($0)] } ?? [:]
+        return try await call("runner.installUpdate", .object(params), as: InstallUpdateResult.self).started
     }
 
     /// "auto", "notify" or "off".
@@ -319,6 +383,9 @@ public struct NewThreadRequest: Sendable, Hashable {
     /// Another runner, when this Mac's runner makes it there through
     /// Convex (docs/protocol.md, "Other runners' threads through the backend").
     public var runnerId: String?
+    /// Projects it starts in, joined before its first turn (New Thread on
+    /// a project's page).
+    public var projectIds: [String] = []
 
     public init(text: String, images: [ImageRef] = [], cwd: String? = nil, accountId: String? = nil, poolId: String? = nil, model: String? = nil, effort: String? = nil, permissionMode: PermissionMode? = nil, title: String? = nil) {
         self.text = text
@@ -378,8 +445,12 @@ public struct ThreadUpdate: Sendable, Hashable {
     /// logins at once if its current one isn't in it); `.some(nil)` sends
     /// null, which pins it to the login it's on. `accountId` pins too.
     public var poolId: String??
+    /// Whether a turn that hits its login's limit waits for room and
+    /// carries on by itself (the limit box's menu). false also ends a wait.
+    public var carryOnAtReset: Bool?
 
-    public init(title: String? = nil, cwd: String? = nil, accountId: String? = nil, model: String?? = nil, effort: String?? = nil, permissionMode: PermissionMode? = nil, snoozedUntil: Date?? = nil, snoozeUntilRestart: Bool = false, archived: Bool? = nil, verdict: ArchiveVerdict? = nil, starred: Bool? = nil, poolId: String?? = nil) {
+    public init(title: String? = nil, cwd: String? = nil, accountId: String? = nil, model: String?? = nil, effort: String?? = nil, permissionMode: PermissionMode? = nil, snoozedUntil: Date?? = nil, snoozeUntilRestart: Bool = false, archived: Bool? = nil, verdict: ArchiveVerdict? = nil, starred: Bool? = nil, poolId: String?? = nil, carryOnAtReset: Bool? = nil) {
+        self.carryOnAtReset = carryOnAtReset
         self.verdict = verdict
         self.title = title
         self.cwd = cwd
@@ -401,7 +472,7 @@ public struct ThreadUpdate: Sendable, Hashable {
         if let accountId { params["accountId"] = .string(accountId) }
         if let model { params["model"] = model.map { .string($0) } ?? .null }
         if let effort { params["effort"] = effort.map { .string($0) } ?? .null }
-        if let permissionMode { params["permissionMode"] = .string(permissionMode.rawValue) }
+        if let permissionMode { params["permissionMode"] = .string(permissionMode.sent.rawValue) }
         if snoozeUntilRestart {
             params["snoozedUntil"] = .string("restart")
         } else if let snoozedUntil {
@@ -411,6 +482,7 @@ public struct ThreadUpdate: Sendable, Hashable {
         if archived == true, let verdict { params["verdict"] = .string(verdict.rawValue) }
         if let starred { params["starred"] = .bool(starred) }
         if let poolId { params["poolId"] = poolId.map { .string($0) } ?? .null }
+        if let carryOnAtReset { params["carryOnAtReset"] = .bool(carryOnAtReset) }
         return params
     }
 
@@ -438,6 +510,11 @@ public struct ThreadUpdate: Sendable, Hashable {
         }
         if let archived { thread.archivedAt = archived ? (thread.archivedAt ?? now) : nil }
         if let starred { thread.starredAt = starred ? (thread.starredAt ?? now) : nil }
+        // Off ends a wait at once; on may start one, which the runner says.
+        if let carryOnAtReset {
+            thread.carryOnAtReset = carryOnAtReset
+            if !carryOnAtReset { thread.waitingForRoom = nil }
+        }
         return thread
     }
 }
@@ -515,6 +592,30 @@ public extension RPCClient {
     /// The runners a schedule can be put on, this one first. A runner from
     /// before step 6 answers -32601, which means just itself: no choice to
     /// offer, so an empty list.
+    /// The Move sheet's guess (docs/protocol.md, "Moving a thread to
+    /// another runner"): where the thread would run on `runnerId` and on
+    /// which login, or, with `cwd` and `accountId`, whether those will do.
+    /// The target answers through Convex, so allow it time.
+    func movePreview(threadId: String, runnerId: String, cwd: String? = nil, accountId: String? = nil) async throws -> MovePreview {
+        var params: [String: JSONValue] = ["threadId": .string(threadId), "runnerId": .string(runnerId)]
+        if let cwd, !cwd.isEmpty { params["cwd"] = .string(cwd) }
+        if let accountId, !accountId.isEmpty { params["accountId"] = .string(accountId) }
+        return try await call("threads.movePreview", .object(params), as: MovePreview.self, timeout: .seconds(75))
+    }
+
+    /// Starts the move. It goes once the thread's turn ends; the row's
+    /// `moving` says how it's getting on.
+    func moveThread(threadId: String, runnerId: String, cwd: String?, accountId: String?) async throws {
+        var params: [String: JSONValue] = ["threadId": .string(threadId), "runnerId": .string(runnerId)]
+        if let cwd, !cwd.isEmpty { params["cwd"] = .string(cwd) }
+        if let accountId, !accountId.isEmpty { params["accountId"] = .string(accountId) }
+        _ = try await call("threads.move", .object(params), as: EmptyResult.self, timeout: .seconds(30))
+    }
+
+    func cancelMove(threadId: String) async throws {
+        _ = try await call("threads.moveCancel", .object(["threadId": .string(threadId)]), as: EmptyResult.self, timeout: .seconds(30))
+    }
+
     func listRunners() async throws -> [RunnerInfo] {
         do {
             return try await call("runners.list", .object([:]), as: RunnersResult.self).runners
@@ -544,6 +645,13 @@ public extension RPCClient {
         } catch RPCError.server(let code, _) where code == RPCError.methodNotFound {
             return RemoteThreads()
         }
+    }
+
+    /// Puts the runners in this order (every runner's id, this one's too):
+    /// the one order the phone sets as well. It comes back in
+    /// `remoteThreads.updated`.
+    func setRunnerOrder(_ runnerIds: [String]) async throws {
+        _ = try await call("runners.setOrder", .object(["runnerIds": .array(runnerIds.map { .string($0) })]), as: EmptyResult.self)
     }
 
     /// Runs it now, as if it were due, even when paused. Another runner's
@@ -621,7 +729,7 @@ public struct NewScheduleRequest: Sendable, Hashable {
             if let poolId { params["poolId"] = .string(poolId) } else if let accountId { params["accountId"] = .string(accountId) }
             if let model { params["model"] = .string(model) }
             if let effort { params["effort"] = .string(effort) }
-            if let permissionMode { params["permissionMode"] = .string(permissionMode.rawValue) }
+            if let permissionMode { params["permissionMode"] = .string(permissionMode.sent.rawValue) }
             if let runnerId { params["runnerId"] = .string(runnerId) }
         }
         return params
@@ -636,13 +744,19 @@ public struct ScheduleUpdate: Sendable, Hashable {
     public var when: ScheduleWhen?
     public var paused: Bool?
     public var cwd: String?
+    /// Left out: unchanged. `.some(nil)`: back to the default (sent as null).
+    public var model: String??
+    public var effort: String??
 
-    public init(title: String? = nil, text: String? = nil, when: ScheduleWhen? = nil, paused: Bool? = nil, cwd: String? = nil) {
+    public init(title: String? = nil, text: String? = nil, when: ScheduleWhen? = nil, paused: Bool? = nil, cwd: String? = nil,
+                model: String?? = .none, effort: String?? = .none) {
         self.title = title
         self.text = text
         self.when = when
         self.paused = paused
         self.cwd = cwd
+        self.model = model
+        self.effort = effort
     }
 
     public var params: [String: JSONValue] {
@@ -651,6 +765,8 @@ public struct ScheduleUpdate: Sendable, Hashable {
         if let text { params["text"] = .string(text) }
         if let paused { params["paused"] = .bool(paused) }
         if let cwd { params["cwd"] = .string(cwd) }
+        if case .some(let model) = model { params["model"] = model.map(JSONValue.string) ?? .null }
+        if case .some(let effort) = effort { params["effort"] = effort.map(JSONValue.string) ?? .null }
         return params
     }
 }
@@ -821,8 +937,12 @@ public struct ProjectUpdate: Sendable, Hashable {
     public var archived: Bool?
     /// A Notion page with the project's task board; empty takes it off.
     public var notion: String?
+    /// The project it's to be a part of; empty makes it its own again
+    /// (docs/protocol.md, Projects, "Parts").
+    public var parentId: String?
 
-    public init(title: String? = nil, folders: [String]? = nil, goals: String? = nil, state: String? = nil, notes: String? = nil, archived: Bool? = nil, notion: String? = nil) {
+    public init(title: String? = nil, folders: [String]? = nil, goals: String? = nil, state: String? = nil, notes: String? = nil, archived: Bool? = nil, notion: String? = nil, parentId: String? = nil) {
+        self.parentId = parentId
         self.title = title
         self.folders = folders
         self.goals = goals
@@ -841,7 +961,32 @@ public struct ProjectUpdate: Sendable, Hashable {
         if let notes { params["notes"] = .string(notes) }
         if let archived { params["archived"] = .bool(archived) }
         if let notion { params["notion"] = .string(notion) }
+        if let parentId { params["parentId"] = .string(parentId) }
         return params
+    }
+
+    /// The project as it will be once the runner has made this change, so
+    /// a save shows straight away however slow the runner is. Its reply
+    /// replaces the guess. A different Notion page has a board nobody has
+    /// read yet, so the old one goes.
+    public func applied(to project: Project, now: Date = Date()) -> Project {
+        var project = project
+        if let title, !title.isEmpty { project.title = title }
+        if let folders { project.folders = folders }
+        if let goals { project.goals = goals }
+        if let state {
+            project.state = state
+            project.stateUpdatedAt = now
+        }
+        if let notes { project.notes = notes }
+        if let archived { project.archived = archived }
+        if let notion {
+            let link = notion.isEmpty ? nil : notion
+            if link != project.notion { project.tasks = nil }
+            project.notion = link
+        }
+        if let parentId { project.parentId = parentId.isEmpty ? nil : parentId }
+        return project
     }
 }
 

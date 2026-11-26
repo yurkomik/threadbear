@@ -1,33 +1,55 @@
 // settings.get and settings.update (docs/protocol.md): the runner's side
 // of the Settings window. Everything lives in runner.json.
+import { DEFAULT_LAB_REVIEWERS, labReviewerProblem, parseLabReviewers, type LabReviewer } from './lab-reviewers.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.ts';
-import { expandHome, readRunnerJson, writeRunnerJson } from './config.ts';
+import { expandHome, peekRunnerJson, readRunnerJson, writeRunnerJson } from './config.ts';
 import type { Clock } from './clock.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import type { Notification } from './runner.ts';
 import type { Models } from './models/index.ts';
 import type { BringInSetting } from './bring-in.ts';
 import { DEFAULT_BRING_IN_DAYS, parseBringIn } from './bring-in.ts';
+import { EXPERIMENTS, experimentOn, type Experiment } from './experiments.ts';
+
+// One experiment as Settings > General lists it, with its switch.
+export type ExperimentSetting = {
+  id: string;
+  name: string;
+  // The guide's paragraph (experiments/<id>.md, "What it does").
+  does: string;
+  on: boolean;
+};
 
 export type Settings = {
   defaultCwd: string;
   idleMinutes: number;
   maxLiveCLIs: number;
   followMain: boolean;
-  // Following main waits for Install rather than updating by itself, for
-  // the runner and the app (update.ts, AppUpdate.swift). Off unless set.
   askBeforeUpdating: boolean;
   bulletReplies: boolean;
   oneReply: boolean;
+  // Review by another lab (runner/lab-review.ts).
+  labReview: boolean;
+  // Who reviews, in order (lab-reviewers.ts): runner.json's list, or the
+  // default when it has none.
+  labReviewers: LabReviewer[];
+  // Keep the Mac awake while threads work (keep-awake.ts). Only on a Mac:
+  // left out elsewhere, so Settings shows no switch for it.
+  keepAwake?: boolean;
   // How often a fork's runner starts a thread to bring in Mike's releases
   // (bring-in.ts): every so many days, 'important' or 'off'.
   bringIn: BringInSetting;
+  // Full sync (docs/full-convex.md): tool output goes to Convex too. What
+  // runner.json says, which takes effect when the runner next starts.
+  fullSync: boolean;
   models: {
     pool: string | null;
     privateFolders: string[];
   };
+  // Every experiment there is, oldest first, and whether it's on here.
+  experiments: ExperimentSetting[];
 };
 
 export type SettingsUpdate = {
@@ -38,8 +60,14 @@ export type SettingsUpdate = {
   askBeforeUpdating?: boolean;
   bulletReplies?: boolean;
   oneReply?: boolean;
+  labReview?: boolean;
+  labReviewers?: LabReviewer[];
+  keepAwake?: boolean;
   bringIn?: BringInSetting;
+  fullSync?: boolean;
   models?: { pool?: string | null; privateFolders?: string[] };
+  // Experiment id to on or off, saved under runner.json `experiments`.
+  experiments?: Record<string, boolean>;
 };
 
 export class SettingsService {
@@ -47,28 +75,36 @@ export class SettingsService {
   private publish: (n: Notification) => void;
   // The pools there are, so models.pool can be checked; unchecked without.
   private poolIds?: () => string[];
+  private experimentList: readonly Experiment[];
 
-  constructor(opts: { config: Config; publish: (n: Notification) => void; poolIds?: () => string[] }) {
+  constructor(opts: { config: Config; publish: (n: Notification) => void; poolIds?: () => string[]; experiments?: readonly Experiment[] }) {
     this.cfg = opts.config;
+    this.experimentList = opts.experiments ?? EXPERIMENTS;
     this.poolIds = opts.poolIds;
     this.publish = opts.publish;
   }
 
   get(): Settings {
+    const json = peekRunnerJson(this.cfg.home);
     return {
       defaultCwd: this.cfg.defaults.cwd,
       idleMinutes: Math.round((this.cfg.idleMs / 60_000) * 100) / 100,
       maxLiveCLIs: this.cfg.maxLive,
       // What the next start will do, which is what the switch means.
-      followMain: readRunnerJson(this.cfg.home).followMain !== false,
-      askBeforeUpdating: readRunnerJson(this.cfg.home).askBeforeUpdating === true,
+      followMain: json.followMain !== false,
+      askBeforeUpdating: json.askBeforeUpdating === true,
       bulletReplies: this.cfg.bulletReplies,
       oneReply: this.cfg.oneReply,
+      labReview: this.cfg.labReview,
+      labReviewers: (this.cfg.labReviewers ?? DEFAULT_LAB_REVIEWERS).map((r) => ({ ...r })),
+      ...(process.platform === 'darwin' ? { keepAwake: this.cfg.keepAwake } : {}),
       bringIn: bringInSetting(this.cfg.home),
+      fullSync: json.sync?.full === true,
       models: {
         pool: this.cfg.models.pool,
         privateFolders: [...this.cfg.models.privateFolders],
       },
+      experiments: this.experimentList.map((x) => ({ id: x.id, name: x.name, does: x.does, on: experimentOn(this.cfg.home, x.id, this.experimentList) })),
     };
   }
 
@@ -89,6 +125,10 @@ export class SettingsService {
     if (pool === '') throw bad('pool must be a pool id or null');
     const pools = pool ? this.poolIds?.() : undefined;
     if (pool && pools && !pools.includes(pool)) throw bad(`No pool called ${pool}. Pools: ${pools.join(', ') || 'none'}`);
+    const known = this.experimentList.map((x) => x.id);
+    for (const id of Object.keys(u.experiments ?? {})) {
+      if (!known.includes(id)) throw bad(`No experiment called ${id}. Experiments: ${known.join(', ') || 'none'}`);
+    }
 
     const json = readRunnerJson(this.cfg.home);
     if (cwd !== undefined) {
@@ -105,17 +145,31 @@ export class SettingsService {
     }
     // Saved only: the updater reads it when the runner starts.
     if (u.followMain !== undefined) json.followMain = u.followMain;
-    // Read at each check (update.ts) and by the app, so it applies at once.
     if (u.askBeforeUpdating !== undefined) json.askBeforeUpdating = u.askBeforeUpdating;
     if (u.bulletReplies !== undefined) json.bulletReplies = this.cfg.bulletReplies = u.bulletReplies;
     if (u.oneReply !== undefined) json.oneReply = this.cfg.oneReply = u.oneReply;
+    if (u.labReview !== undefined) json.labReview = this.cfg.labReview = u.labReview;
+    if (u.labReviewers !== undefined) {
+      this.cfg.labReviewers = u.labReviewers.map((r) => ({ ...r }));
+      json.labReviewers = u.labReviewers;
+    }
+    if (u.keepAwake !== undefined) json.keepAwake = this.cfg.keepAwake = u.keepAwake;
     // Read each time it's needed (bring-in.ts), so this takes effect at once.
     if (u.bringIn !== undefined) json.releases = { ...json.releases, bringIn: u.bringIn };
+    // Saved only: the mirror reads it when the runner starts. Either answer is
+    // an answer, so the runner never asks about it again (convex-use.ts).
+    // And the question's thread can't answer it again (Daybreak 121).
+    if (u.fullSync !== undefined) {
+      const { fullAskedThread: _t, fullAskedQuestion: _q, ...sync } = json.sync ?? {};
+      json.sync = { ...sync, full: u.fullSync };
+    }
     if (folders !== undefined || pool !== undefined) {
       json.models = { ...json.models };
       if (pool !== undefined) json.models.pool = this.cfg.models.pool = pool;
       if (folders !== undefined) json.models.privateFolders = this.cfg.models.privateFolders = [...new Set(folders)];
     }
+    // Read at each use (experimentOn), so this takes effect at once.
+    if (u.experiments && Object.keys(u.experiments).length) json.experiments = { ...json.experiments, ...u.experiments };
     writeRunnerJson(this.cfg.home, json);
     return this.changed();
   }
@@ -151,6 +205,24 @@ export function settingsMethods(s: SettingsService): Record<string, (p: Record<s
         if (typeof p.oneReply !== 'boolean') throw bad('oneReply must be a boolean');
         u.oneReply = p.oneReply;
       }
+      if (p.labReview !== undefined) {
+        if (typeof p.labReview !== 'boolean') throw bad('labReview must be a boolean');
+        u.labReview = p.labReview;
+      }
+      if (p.labReviewers !== undefined) {
+        if (!Array.isArray(p.labReviewers)) throw bad('labReviewers must be a list');
+        const problem = p.labReviewers.map(labReviewerProblem).find(Boolean);
+        if (problem) throw bad(problem);
+        u.labReviewers = parseLabReviewers(p.labReviewers);
+      }
+      if (p.keepAwake !== undefined) {
+        if (typeof p.keepAwake !== 'boolean') throw bad('keepAwake must be a boolean');
+        u.keepAwake = p.keepAwake;
+      }
+      if (p.fullSync !== undefined) {
+        if (typeof p.fullSync !== 'boolean') throw bad('fullSync must be a boolean');
+        u.fullSync = p.fullSync;
+      }
       if (p.bringIn !== undefined) {
         const b = parseBringIn(p.bringIn);
         if (b === undefined) throw bad("bringIn must be a whole number of days from 1 to 365, 'important' or 'off'");
@@ -171,6 +243,13 @@ export function settingsMethods(s: SettingsService): Record<string, (p: Record<s
           }
           u.models.privateFolders = mm.privateFolders as string[];
         }
+      }
+      if (p.experiments !== undefined) {
+        const x = p.experiments;
+        if (!x || typeof x !== 'object' || Array.isArray(x) || Object.values(x).some((v) => typeof v !== 'boolean')) {
+          throw bad('experiments must map each experiment id to true or false');
+        }
+        u.experiments = x as Record<string, boolean>;
       }
       return { settings: s.update(u) };
     },
@@ -239,5 +318,5 @@ function maxTokens(p: Record<string, unknown>): { maxTokens?: number } {
 
 // runner.json `releases.bringIn`, or every 5 days.
 export function bringInSetting(home: string): BringInSetting {
-  return parseBringIn(readRunnerJson(home).releases?.bringIn) ?? DEFAULT_BRING_IN_DAYS;
+  return parseBringIn(peekRunnerJson(home).releases?.bringIn) ?? DEFAULT_BRING_IN_DAYS;
 }

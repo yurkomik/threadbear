@@ -7,7 +7,10 @@ import assert from 'node:assert/strict';
 import { FakeAccounts, makeHarness, tick, withCodex } from '../helpers/fakes.ts';
 import { commandList, parseCommand, planCommand } from '../../src/slash-commands.ts';
 import { pickModel } from '../../src/runner/commands.ts';
-import { claudeCommands } from '../../src/adapters/claude/adapter.ts';
+import { claudeCommands, commandScope } from '../../src/adapters/claude/adapter.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { codexSkillCommands, skillMap } from '../../src/adapters/codex/adapter.ts';
 
 const notes = (h: { events(id: string): any[] }, id: string): string[] => h.events(id).filter((e) => e.type === 'system.note').map((e) => e.text);
@@ -22,7 +25,7 @@ test('parseCommand reads a command and its arguments, and leaves paths alone', (
   assert.deepEqual(parseCommand('  /model opus  '), { name: 'model', args: 'opus' });
   assert.deepEqual(parseCommand('/code-review high\nthe auth bit'), { name: 'code-review', args: 'high\nthe auth bit' });
   assert.deepEqual(parseCommand('/plugin:skill x'), { name: 'plugin:skill', args: 'x' });
-  assert.equal(parseCommand('/Users/mike/notes.md'), undefined);
+  assert.equal(parseCommand('/Users/alex/notes.md'), undefined);
   assert.equal(parseCommand('/tmp/x is full'), undefined);
   assert.equal(parseCommand('compact /now'), undefined);
   assert.equal(parseCommand('/'), undefined);
@@ -67,9 +70,31 @@ test('claudeCommands keeps the builtin row of a shared name and marks the rest s
     { name: 'deslop', description: 'clean', argumentHint: '' },
   ]);
   assert.deepEqual(out, [
-    { name: 'review', source: 'cli', description: 'theirs', argumentHint: '<pr>' },
+    { name: 'review', source: 'cli', description: 'theirs', argumentHint: '<pr>', scope: 'system' },
     { name: 'deslop', source: 'skill', description: 'clean' },
   ]);
+});
+
+test('claudeCommands marks a skill with disable-model-invocation as userOnly', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-useronly-'));
+  const skill = (name: string, front: string) => {
+    fs.mkdirSync(path.join(home, 'skills', name), { recursive: true });
+    fs.writeFileSync(path.join(home, 'skills', name, 'SKILL.md'), `---\nname: ${name}\n${front}---\nDo it.\n`);
+  };
+  skill('alert-duty', 'description: >-\n  Weekly duty.\ndisable-model-invocation: true\n');
+  skill('tdd', 'description: Test first.\n');
+  skill('quoted', "disable-model-invocation: 'true'\n");
+  const rows = claudeCommands(
+    [
+      { name: 'alert-duty', description: 'Weekly duty. (user)' },
+      { name: 'tdd', description: 'Test first. (user)' },
+      { name: 'quoted', description: 'Q (user)' },
+      { name: 'compact', description: 'Compact', builtin: true },
+    ],
+    { cwd: home, configDir: home },
+  );
+  const by = Object.fromEntries(rows.map((r) => [r.name, r.userOnly]));
+  assert.deepEqual(by, { 'alert-duty': true, tdd: undefined, quoted: true, compact: undefined });
 });
 
 test('Codex skills become picker rows and a name-to-path map, without disabled ones', () => {
@@ -77,7 +102,7 @@ test('Codex skills become picker rows and a name-to-path map, without disabled o
     { name: 'deslop', description: 'long', shortDescription: 'short', path: '/s/deslop/SKILL.md', enabled: true },
     { name: 'off', description: 'x', path: '/s/off/SKILL.md', enabled: false },
   ] }] };
-  assert.deepEqual(codexSkillCommands(r), [{ name: 'deslop', source: 'skill', description: 'short' }]);
+  assert.deepEqual(codexSkillCommands(r), [{ name: 'deslop', source: 'skill', description: 'short', path: '/s/deslop/SKILL.md' }]);
   assert.deepEqual([...skillMap(r)], [['deslop', '/s/deslop/SKILL.md']]);
 });
 
@@ -106,7 +131,7 @@ test('a Claude command reaches the CLI as typed, with no phone line or project n
   s.result();
   h.runner.send(thread.id, 'and now?', [], { origin: 'phone' });
   await tick();
-  assert.match(s.sent.at(-1)!.text, /^\[Sent from the iPhone app/);
+  assert.match(s.sent.at(-1)!.text, /^\[Sent from the phone app/);
 });
 
 test('a command sent during a turn waits for it rather than going into it', async () => {
@@ -220,6 +245,36 @@ test('threads.commands lists the CLI\'s commands for the thread\'s folder, cache
   assert.equal(asked, 1);
 });
 
+test('folders.commands lists a new thread\'s commands before it exists, sharing the folder\'s cache', async () => {
+  const h = harness();
+  const asked: { account: string; cwd: string }[] = [];
+  h.adapter.commands = async (a, cwd) => {
+    asked.push({ account: a.id, cwd });
+    return [{ name: 'alert-duty', source: 'skill', description: 'Weekly alert duty' }];
+  };
+  const before = await h.runner.folderCommands({ accountId: 'claude-main', cwd: '/tmp' });
+  assert.deepEqual(before.commands.map((c) => c.name), ['model', 'effort', 'alert-duty']);
+  assert.deepEqual(asked, [{ account: 'claude-main', cwd: '/tmp' }]);
+  // The thread it becomes has the list already.
+  const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-main', cwd: '/tmp' });
+  const after = await h.runner.threadCommands(thread.id);
+  assert.deepEqual(after.commands.map((c) => c.name), ['model', 'effort', 'alert-duty']);
+  assert.equal(asked.length, 1);
+});
+
+test('folders.commands with no login or folder uses the ones a new thread would', async () => {
+  const h = harness();
+  let got: { account?: string; cwd?: string } = {};
+  h.adapter.commands = async (a, cwd) => {
+    got = { account: a.id, cwd };
+    return [];
+  };
+  await h.runner.folderCommands({});
+  assert.equal(got.account, h.runner.defaultAccountId());
+  assert.equal(got.cwd, (h.runner as any).cfg.defaults.cwd);
+  await assert.rejects(h.runner.folderCommands({ accountId: 'nobody' }), /No account called nobody/);
+});
+
 test('a CLI command\'s output leaves no card, as it asks nothing', async () => {
   const h = harness();
   const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-main' });
@@ -307,4 +362,33 @@ test('words go into a skill\'s turn, as into any other', async () => {
   h.runner.send(thread.id, 'only runner/src/foo.ts');
   await tick();
   assert.equal(s.sent.length, 2);
+});
+
+test('commandScope takes the CLI\'s tag off a description and says where it came from', () => {
+  assert.deepEqual(commandScope('Alex voice. (user)'), { text: 'Alex voice.', scope: 'user' });
+  assert.deepEqual(commandScope('Docs (claude.ai sync)'), { text: 'Docs', scope: 'claude.ai' });
+  assert.deepEqual(commandScope('Ship it (ship-tools)'), { text: 'Ship it', scope: 'plugin', plugin: 'ship-tools' });
+  assert.deepEqual(commandScope('Read it (see below)'), { text: 'Read it (see below)' }, 'words in brackets stay');
+  assert.deepEqual(commandScope('Plain'), { text: 'Plain' });
+});
+
+test('claudeCommands finds a user skill\'s file and a project command\'s, and keeps aliases', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-cmds-'));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-cmds-cwd-'));
+  fs.mkdirSync(path.join(home, 'skills', 'voice'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'skills', 'voice', 'SKILL.md'), 'x');
+  fs.mkdirSync(path.join(cwd, '.claude', 'commands', 'ops'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.claude', 'commands', 'ops', 'deploy.md'), 'x');
+  const out = claudeCommands([
+    { name: 'usage', description: 'Usage', argumentHint: '', builtin: true, aliases: ['cost', 'stats'] },
+    { name: 'voice', description: 'Write as Alex (user)', argumentHint: '' },
+    { name: 'ops:deploy', description: 'Deploy (project)', argumentHint: '' },
+    { name: 'gone', description: 'Missing (user)', argumentHint: '' },
+  ], { cwd, configDir: home });
+  assert.deepEqual(out[0], { name: 'usage', source: 'cli', description: 'Usage', aliases: ['cost', 'stats'], scope: 'system' });
+  assert.deepEqual(out[1], { name: 'voice', source: 'skill', description: 'Write as Alex', scope: 'user', path: path.join(home, 'skills', 'voice', 'SKILL.md') });
+  assert.equal(out[2].path, path.join(cwd, '.claude', 'commands', 'ops', 'deploy.md'));
+  assert.equal(out[3].path, undefined);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(cwd, { recursive: true, force: true });
 });

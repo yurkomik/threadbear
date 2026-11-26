@@ -13,18 +13,42 @@ struct ThreadView: View {
     @State private var draft = ""
     /// The last command sent from here, until the runner has taken it.
     @State private var sent: (id: String, status: CommandStatus?)?
+    /// From API 57: every message from the phone the runner hasn't applied
+    /// yet, from here or another phone, each shown dimmed with a Cancel.
+    @State private var waiting: [WaitingSend] = []
+    /// Cancels on their way, so the button can't be tapped twice.
+    @State private var cancelling: Set<String> = []
+    /// Ones that have left the waiting list, kept faded as "Sending…" until
+    /// their message is in the transcript (30 s at most), as the transcript
+    /// can come a moment later, or until settle() finds they failed.
+    @State private var gone: [WaitingSend] = []
     @State private var hibernateTarget: PhoneThread?
     @State private var markedSeen = false
     /// The oldest seq when "Load earlier" was tapped, until older messages
     /// arrive (the oldest seq changes) or the runner says it couldn't.
     /// (A backend before API 2.)
     @State private var loadingBefore: Int?
-    /// From API 2: the newest `limit` messages and tool lines, from Convex.
-    @State private var page: MessagePage?
-    @State private var limit = ThreadView.firstPage
-    /// The rows on screen when older ones were asked for, to stay on once they
-    /// arrive above them.
-    @State private var keepAbove: [Int]?
+    /// From API 2: the newest `firstPage` messages and tool lines live from
+    /// Convex, and older chunks read once as you scroll back (MessageHistory).
+    @State private var history = MessageHistory()
+    /// A chunk of older rows has been asked for and hasn't come yet.
+    @State private var loadingChunk = false
+    /// A finger's on the list, or it's still gliding from a flick.
+    @State private var scrolling = false
+    /// Older rows that came while `scrolling`, put in once it stops: a live
+    /// page reaching further back than the rows shown, or a chunk (with the
+    /// seq it comes before).
+    @State private var heldPage: MessagePage?
+    @State private var heldChunk: (page: MessagePage, before: Int)?
+    /// Older rows have just gone in above: until then, the list's next growth
+    /// is theirs, and the view moves down by it to stay on the same rows.
+    /// Older rows that fold into what's there (more of a cut-off turn's work)
+    /// may not change the height, so it doesn't wait forever. Not half a
+    /// second either: a chunk of long replies took longer than that to lay
+    /// out on 8 Nov and left the view at the top. A new message arriving in
+    /// the meantime scrolls to the bottom anyway.
+    @State private var prependedUntil: Date?
+    @State private var scrollPosition = ScrollPosition()
     /// Answers picked on the open card of asks (ask index to choice), until
     /// they're sent; the composer sends them along with what's typed.
     @State private var picks: [Int: Int] = [:]
@@ -32,8 +56,22 @@ struct ThreadView: View {
     /// Follow-ups ticked on the done card, and the reply it's under.
     @State private var nextPicks: Set<Int> = []
     @State private var nextPickedFor: Int?
+    /// A card's answer is on its way to the backend: it spins and can't be
+    /// pressed again. Uploading first can take a while.
+    @State private var sendingCard = false
+    /// That answer's command, watched to its end, as an older backend's
+    /// refusal comes after `taken`, when `sent` has already gone.
+    @State private var answeredCommand: String?
+    /// The card of asks, and the reply under a done card, that's been answered
+    /// from here. `sent` goes when the runner takes the message, which is before
+    /// the thread's row says so, and the card coming back live for that moment
+    /// could be pressed twice.
+    @State private var answeredAsks: Double?
+    @State private var answeredDone: Int?
     /// The working a work: link opened.
     @State private var workLink: ThreadLinks.Hit?
+    /// The plan open in its sheet, from its card or the card it waits on.
+    @State private var planShown: PhoneMessage?
     @Environment(\.pushThread) private var pushThread
     static let firstPage = 80
     static let morePerPage = 200
@@ -66,26 +104,46 @@ struct ThreadView: View {
                 menu(thread)
             }
         }
-        .hibernateDialog(for: $hibernateTarget)
+        .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         // model.connection in each id: a fresh Convex client after the app
         // comes back from the background, so these follow it, not the old one.
         .task(id: "\(threadId):\(model.connection)") { await follow() }
-        .task(id: "\(threadId):\(limit):\(model.hasMessagePages):\(model.connection)") { await followMessages() }
+        .task {
+            // For sim-shots.sh: a reply box with something typed in.
+            if let text = model.draftText {
+                draft = text
+                model.draftText = nil
+            }
+        }
+        // hasLoginNotes too: the page is asked for with or without the notes,
+        // and a watch begun on the backend version kept from last time stays
+        // as it was asked when the real one arrives (Codex's review, 13 Nov).
+        .task(id: "\(threadId):\(model.hasMessagePages):\(model.hasLoginNotes):\(model.connection)") { await followMessages() }
+        .task(id: "\(threadId):\(history.lateImagesFrom ?? -1):\(model.connection):\(model.apiVersion ?? 0)") { await followLateImages() }
         .task(id: "\(sent?.id ?? ""):\(model.connection)") { await followCommand() }
+        .task(id: answeredCommand) {
+            guard let id = answeredCommand, let status = await model.commandOutcome(id), status.state == .failed,
+                  answeredCommand == id else { return }
+            // Refused, even after the runner took it: its card comes back.
+            answeredAsks = nil
+            answeredDone = nil
+        }
+        .task(id: "\(threadId):\(model.canSeeWaiting):\(model.connection)") { await followWaiting() }
     }
 
     private func content(_ detail: ThreadDetail) -> some View {
         let thread = detail.thread
         // From API 2 the page from phone:messages (tool lines included);
         // until it arrives, and on an older backend, phone:thread's messages.
-        let messages = page?.messages ?? detail.messages
+        let messages = history.live != nil ? history.messages : detail.messages
         let items = Turns.fold(messages, busy: thread.isBusy)
-        let pictures = ThreadPictures(page?.images ?? [])
+        let pictures = ThreadPictures(history.images)
         let pins = pictures.pinned(in: items)
-        let paged = model.hasMessagePages && page != nil
-        let canLoadMore = paged ? page?.hasMore == true : thread.hasEarlier(than: detail.messages.first?.seq)
-        // Paged: a bigger page has been asked for and hasn't arrived yet.
-        let loadingMore = paged ? (page?.hasMore == true && messages.count < limit) : loadingBefore == detail.messages.first?.seq
+        let paged = model.hasMessagePages && history.live != nil
+        let canLoadMore = paged ? history.hasMore : thread.hasEarlier(than: detail.messages.first?.seq)
+        // Paged: a chunk has been asked for, or is waiting for the list to
+        // stop, and isn't shown yet.
+        let loadingMore = paged ? (loadingChunk || heldPage != nil || heldChunk != nil) : loadingBefore == detail.messages.first?.seq
         return ScrollViewReader { proxy in
             ScrollView {
                 // Not a LazyVStack. Opening a long thread left the screen blank
@@ -98,7 +156,6 @@ struct ThreadView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if canLoadMore {
                         EarlierButton(loading: loadingMore, fromMac: !paged) {
-                            keepAbove = items.map(\.id)
                             loadMore(thread, detail: detail, paged: paged)
                         }
                         // Scrolling up to it loads by itself, like any chat.
@@ -110,32 +167,50 @@ struct ThreadView: View {
                         // wherever the row is.
                         .onScrollVisibilityChange { visible in
                             guard visible, items.count >= 20 else { return }
-                            keepAbove = items.map(\.id)
                             loadMore(thread, detail: detail, paged: paged)
                         }
                     }
+                    // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
+                    let reviewAt = thread.review == nil ? nil : LabReviewText.replySeq(in: messages, cardTurn: thread.cardTurn)
                     ForEach(items) { item in
                         switch item {
+                        case let .message(message) where message.plan: PlanCard(message: message)
+                        case let .message(message) where message.seq == reviewAt:
+                            if let review = thread.review { ReviewRow(review: review, openThread: { pushThread($0) }) }
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [])
                         case let .message(message): MessageView(message: message, pinned: pins.under[message.seq] ?? [])
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
                         case let .gap(gap): GapView(gap: gap)
+                        case let .note(note): LoginNoteView(text: note.text)
                         }
                     }
                     ForEach(pins.trailing) { PinnedPicture(image: $0) }
+                    let offline = model.offlineRunner(of: thread)
+                    let shown = WaitingSends.shown(waiting + gone, messages: messages)
+                    ForEach(shown) { send in
+                        // Why they're waiting goes under the last one only, not repeated down the column.
+                        WaitingMessageView(send: send, offlineRunner: offline, says: send.id == shown.last?.id,
+                                           cancelling: cancelling.contains(send.id)) { cancel(send) }
+                    }
                     if let pending = thread.pendingApproval {
-                        PendingCard(threadId: thread.threadId, runnerId: thread.runnerId, pending: pending) { sent = ($0, nil) }
+                        PendingCard(threadId: thread.threadId, runnerId: thread.runnerId, pending: pending,
+                                    plan: Plans.plan(for: pending, in: messages)) { sent = ($0, nil) }
+                            // Its own state per question: a tapped button doesn't carry over to the next.
+                            .id(pending.id)
+                            .transition(Juice.cardGoes)
                     } else if thread.isBusy || thread.working != nil {
                         WorkingLine(text: thread.working)
                             .id("working:\(thread.status == .running)")
-                    } else if let asks = thread.asks, !asks.isEmpty, sent == nil {
-                        AsksCard(asks: asks, picks: $picks, busy: sent != nil) {
-                            Task { _ = await send("", to: thread) }
+                    } else if let asks = thread.asks, !asks.isEmpty, showsAsks(thread) {
+                        AsksCard(asks: asks, picks: $picks, busy: sendingCard) {
+                            sendCard(thread, lastSeq: messages.last?.seq)
                         }
                         .onChange(of: thread.asksSeq, initial: true) {
                             // A new card starts with nothing picked.
                             if pickedFor != thread.asksSeq { picks = [:]; pickedFor = thread.asksSeq }
                         }
+                        .transition(Juice.cardGoes)
                     } else if thread.status == .error {
                         Label("The last turn failed. Send a message to try again.", systemImage: "exclamationmark.triangle")
                             .font(.subheadline)
@@ -143,8 +218,8 @@ struct ThreadView: View {
                     } else if isDone(thread, messages: messages) {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
-                        DoneCard(next: thread.next ?? [], picked: $nextPicks, busy: sent != nil) {
-                            Task { _ = await send("", to: thread) }
+                        DoneCard(next: thread.next ?? [], looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard) {
+                            sendCard(thread, lastSeq: messages.last?.seq)
                         } archive: {
                             archive()
                         }
@@ -152,6 +227,7 @@ struct ThreadView: View {
                             // A new reply's card starts with nothing ticked.
                             if nextPickedFor != messages.last?.seq { nextPicks = []; nextPickedFor = messages.last?.seq }
                         }
+                        .transition(Juice.cardGoes)
                     }
                     if let note = sentNote {
                         Text(note).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
@@ -160,26 +236,66 @@ struct ThreadView: View {
                 }
                 .padding(.horizontal)
                 .padding(.top, 8)
+                // A tap opens or closes a row, which changes the height too:
+                // older rows that went in without changing it (folded into a
+                // line already there) mustn't take that for theirs.
+                .simultaneousGesture(TapGesture().onEnded { prependedUntil = nil })
+                // Only when the card changes: the rest of what comes in just appears.
+                .animation(Juice.card, value: cardShowing(thread, messages: messages))
             }
             .defaultScrollAnchor(.bottom)
+            .scrollPosition($scrollPosition)
+            .onScrollPhaseChange { _, phase in
+                scrolling = phase.isScrolling
+                guard !scrolling else { return }
+                // The chunk first: it was asked for before the rows shown now,
+                // and a page reaching further back would make it too late.
+                if let held = heldChunk { putIn(chunk: held.page, before: held.before) }
+                if let held = heldPage { putIn(held) }
+            }
+            // Older rows have gone in above: down by their height, so the rows
+            // on screen stay put. By height rather than back to a row, as a
+            // row can be cut in two by the page's edge and get a new id once
+            // more of its turn comes, and a long one may be half on screen.
+            // Only growth: if a turn folds below in the same moment and the
+            // list comes out shorter, it stays where it is rather than going up.
+            .onScrollGeometryChange(for: ScrollGeometry.self, of: { $0 }) { old, new in
+                let grew = new.contentSize.height - old.contentSize.height
+                guard let until = prependedUntil, grew != 0 else { return }
+                prependedUntil = nil
+                guard grew > 0, Date.now < until else { return }
+                scrollPosition.scrollTo(y: new.contentOffset.y + new.contentInsets.top + grew)
+            }
+            // A backend before API 2: older text messages come in through
+            // phone:thread, not as a page.
+            .onChange(of: messages.first?.seq) { old, new in
+                guard !paged, let old, let new, new < old else { return }
+                prependedUntil = .now + 5
+            }
             .scrollDismissesKeyboard(.interactively)
+            // Swipe left for Forward (and right for Back before iOS 26).
+            .pageSwipes()
             .environment(\.threadPictures, pictures)
             .environment(\.picturesWaitUntilSeen, true)
             .environment(\.threadLink) { url, seq in follow(url, from: seq, in: items) }
+            .environment(\.buttonThreadId, threadId)
             .sheet(item: $workLink) { WorkingSheet(link: $0).environment(\.threadPictures, pictures) }
+            .environment(\.openPlan) { planShown = $0 }
+            .sheet(item: $planShown) { plan in
+                let pending = thread.pendingApproval
+                // Go ahead only on the card that waits on this very plan, when it can be allowed from here.
+                let waitsOnIt = Plans.plan(for: pending, in: messages)?.seq == plan.seq
+                PlanSheet(plan: plan, approvalId: waitsOnIt && Plans.canGoAhead(pending) ? pending?.id : nil, canSendBack: Plans.canSendBack(plan, pending: pending, in: messages)) { approvalId in
+                    goAhead(approvalId)
+                } sendBack: { text in
+                    await send(text, to: thread)
+                }
+                .environment(\.threadPictures, pictures)
+            }
             .onChange(of: messages.last?.seq) { proxy.scrollTo("bottom", anchor: .bottom) }
             // The first page takes over from phone:thread's newest text
             // messages, usually at a different height. Stay on the newest.
-            .onChange(of: page != nil) { proxy.scrollTo("bottom", anchor: .bottom) }
-            // Older rows have arrived above: back to the row that was at the
-            // top. The first one still here, as a turn cut off by the page's
-            // edge gets a new id once more of it has come.
-            .onChange(of: items.first?.id) {
-                guard let keep = keepAbove else { return }
-                keepAbove = nil
-                let now = Set(items.map(\.id))
-                if let row = keep.first(where: now.contains) { proxy.scrollTo(row, anchor: .top) }
-            }
+            .onChange(of: history.live != nil) { proxy.scrollTo("bottom", anchor: .bottom) }
             // A voice follow-up's reply is read out once the turn's over, so it's the answer and
             // not a line the agent wrote on the way.
             .onChange(of: "\(messages.last?.seq ?? 0):\(thread.isBusy)", initial: true) {
@@ -190,8 +306,14 @@ struct ThreadView: View {
                 if quick.voiceThreadId == threadId, !typing {
                     VoiceBar(threadId: threadId, afterSeq: messages.last?.seq ?? 0, working: thread.isBusy) { typing = true }
                 } else {
-                    Composer(text: $draft, placeholder: thread.isBusy ? "Steer the agent" : "Reply", links: thread.links ?? []) { text, photos in
+                    Composer(text: $draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [], threadId: thread.id, provider: thread.provider,
+                             running: thread.isBusy, stopping: model.stopping.contains(thread.threadId),
+                             onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil) { text, photos in
                         await send(text, photos: photos, to: thread)
+                    }
+                    // The turn is over (stopped, or finished first): Stop's spinner goes.
+                    .onChange(of: thread.isBusy) { _, busy in
+                        if !busy { model.stopped(thread.threadId) }
                     }
                 }
             }
@@ -205,12 +327,26 @@ struct ThreadView: View {
     private func follow(_ url: URL, from seq: Int?, in items: [ThreadItem]) -> OpenURLAction.Result {
         switch ThreadLinks.target(of: url) {
         case nil:
-            return .systemAction
+            // A relative link (`[plan](shorts-plan/candidates.md)`) is a
+            // file in the thread's folder on the Mac; iOS can't open it.
+            guard url.scheme != nil, !url.isFileURL else {
+                model.report(TransportError.server("That file opens on the Mac."))
+                return .handled
+            }
+            // A web page, or another app's link only once Mike says yes.
+            return LinkGate.shared.decide(url)
         case let .thread(id):
             // Agents may give only the start of the id.
             pushThread(model.inbox.first { $0.threadId.hasPrefix(id) }?.threadId ?? id)
         case .review:
             model.report(TransportError.server("That review opens on the Mac."))
+        case let .button(id):
+            // One partway through a line, drawn as a link (ReplyButtons.trailing
+            // only takes the ones at the end). An id the row doesn't carry is
+            // just its words.
+            let buttons = (history.live != nil ? history.messages : detail?.messages ?? []).first { $0.seq == seq }?.buttons ?? []
+            guard let button = buttons.first(where: { $0.id == id }) else { return .discarded }
+            model.tap(button, in: threadId, pushThread: pushThread)
         case let .step(quote):
             guard let hit = ThreadLinks.find(quote: quote, from: seq, in: items) else { return .discarded }
             workLink = hit
@@ -219,13 +355,98 @@ struct ThreadView: View {
     }
 
     /// "Waiting for the Mac" while a command sits in the queue, so a
-    /// message sent with the lid shut doesn't look lost.
+    /// message sent with the lid shut doesn't look lost. From API 57 the
+    /// waiting messages say that themselves, so this is only for a failure.
     private var sentNote: String? {
         guard let sent else { return nil }
         switch sent.status?.state {
+        // An answer to a card is tracked here too, so a failure always shows.
         case .failed: return "Didn't go through: \(sent.status?.note ?? "the runner refused it")"
         case .done, .taken: return nil
-        default: return model.offlineText != nil ? "Waiting for the Mac to wake up" : "Sending…"
+        default:
+            // Each waiting message says how it's getting on itself.
+            if model.canSeeWaiting { return nil }
+            guard let thread = detail?.thread, let name = model.offlineRunner(of: thread) else { return "Sending…" }
+            return "Waiting for \(name) to come back"
+        }
+    }
+
+    /// Says the runner's offline before anything's typed, so it's no
+    /// surprise that the message waits.
+    private func composerPlaceholder(_ thread: PhoneThread) -> String {
+        if let name = model.offlineRunner(of: thread) { return "\(name) is offline, this will wait" }
+        return thread.isBusy ? "Steer the agent" : "Reply"
+    }
+
+    private func followWaiting() async {
+        guard model.canSeeWaiting, let backend = model.backend else { waiting = []; return }
+        do {
+            for try await list in backend.waiting(threadId) {
+                // Off the list: done, failed, or cancelled from another phone.
+                // One being cancelled here is this phone's own doing.
+                let left = waiting.filter { old in !list.contains { $0.id == old.id } && !cancelling.contains(old.id) }
+                // Kept in place while settle() finds out which, so it doesn't blink out.
+                gone += left.map { var s = $0; s.state = .taken; return s }
+                waiting = list
+                for send in left { Task { await settle(send) } }
+            }
+        } catch {
+            model.report(error)
+        }
+    }
+
+    /// How a send that's left the waiting list ended. Done: it stays faded
+    /// until its message is in the transcript. Failed after the runner took
+    /// it (a photo it couldn't fetch, the thread gone): say why and put the
+    /// words back in the box, rather than letting it vanish.
+    private func settle(_ send: WaitingSend) async {
+        var status: CommandStatus?
+        if let backend = model.backend {
+            do {
+                for try await value in backend.command(send.commandId) { status = value; break }
+            } catch {}
+        }
+        if status?.state == .failed {
+            gone.removeAll { $0.id == send.id }
+            // Refused after the runner took it: a card it answered comes back.
+            answeredAsks = nil
+            answeredDone = nil
+            guard status?.note != "Cancelled" else { return }
+            // The last one sent from here already says so under the transcript.
+            if sent?.id != send.commandId {
+                model.report(TransportError.server("Didn't go through: \(status?.note ?? "the runner refused it")"))
+            }
+            if draft.isEmpty { draft = send.text }
+            return
+        }
+        // Done (or unreadable, pruned while the phone was away): until its
+        // message is in the transcript, which takes it out of `shown` first.
+        try? await Task.sleep(for: .seconds(30))
+        gone.removeAll { $0.id == send.id }
+    }
+
+    /// Takes a waiting message back. Its words go back in the box if that's
+    /// empty, so a change of mind is an edit rather than typing it again.
+    private func cancel(_ send: WaitingSend) {
+        guard let backend = model.backend, !cancelling.contains(send.id) else { return }
+        cancelling.insert(send.id)
+        Task {
+            defer { cancelling.remove(send.id) }
+            do {
+                if try await backend.cancel(send.commandId) {
+                    // Gone from the list straight away rather than on the next update.
+                    waiting.removeAll { $0.id == send.id }
+                    if sent?.id == send.commandId { sent = nil }
+                    // Taken back, so a card it answered is there again.
+                    answeredAsks = nil
+                    answeredDone = nil
+                    if draft.isEmpty { draft = send.text }
+                } else {
+                    model.report(TransportError.server("Too late to cancel: it's already gone to the Mac."))
+                }
+            } catch {
+                model.report(error)
+            }
         }
     }
 
@@ -247,6 +468,11 @@ struct ThreadView: View {
                             Label(starred ? "Remove Star" : "Star", systemImage: starred ? "star.slash" : "star")
                         }
                     }
+                }
+                Section {
+                    // To point another thread at this one: pasted into a
+                    // message here or on the Mac, it goes in as a link to it.
+                    Button { UIPasteboard.general.string = thread.threadId } label: { Label("Copy Thread ID", systemImage: "number") }
                 }
                 Section {
                     Label(thread.cwd, systemImage: "folder")
@@ -291,22 +517,81 @@ struct ThreadView: View {
         }
     }
 
-    /// API 2: the thread's newest `limit` messages, live from Convex.
+    /// API 2: the thread's newest `firstPage` messages, live from Convex.
+    /// Only those: a live query reads its whole page again for each new
+    /// message, so older rows come once each in chunks (loadChunk).
     private func followMessages() async {
         guard model.hasMessagePages, let backend = model.backend else { return }
         do {
-            for try await value in backend.messages(threadId, limit: limit) { page = value }
+            for try await value in backend.messages(threadId, limit: ThreadView.firstPage, notes: model.hasLoginNotes) { receive(value) }
         } catch {
             model.report(error)
         }
     }
 
-    /// Older messages: from API 2 a bigger page from Convex (works with the
-    /// Mac asleep); before that, the runner pages them in.
+    /// The page reaching further back than the rows shown (big rows above
+    /// its byte cap that got smaller) puts rows in above. Those wait while
+    /// the list is moving, as a chunk does: a scroll made mid-flick to keep
+    /// the place is ignored. The rows already shown keep up meanwhile.
+    private func receive(_ value: MessagePage) {
+        guard let shown = history.firstSeq, let first = value.messages.first?.seq, first < shown else {
+            heldPage = nil
+            history.takeLive(value)
+            return
+        }
+        if scrolling {
+            heldPage = value
+            history.takeLive(MessagePage(messages: value.messages.filter { $0.seq >= shown }, hasMore: true, images: value.images.filter { $0.seq >= shown }))
+        } else {
+            putIn(value)
+        }
+    }
+
+    private func putIn(_ value: MessagePage) {
+        heldPage = nil
+        prependedUntil = .now + 5
+        history.takeLive(value)
+    }
+
+    /// API 37: pictures of rows read once. A picture can finish uploading
+    /// after its row went into a chunk or slid off the live page, and neither
+    /// is read again. This re-runs only when a picture row changes.
+    private func followLateImages() async {
+        guard let from = history.lateImagesFrom, let backend = model.backend,
+              model.isFake || (model.apiVersion ?? 0) >= BackendCompatibility.imagesAPIVersion else { return }
+        do {
+            for try await images in backend.images(threadId, from: from) { history.takeLateImages(images) }
+        } catch {
+            model.report(error)
+        }
+    }
+
+    /// Older rows than the live page holds, read once (MessageHistory).
+    private func loadChunk(before seq: Int) {
+        guard let backend = model.backend else { return }
+        loadingChunk = true
+        Task {
+            defer { loadingChunk = false }
+            do {
+                let chunk = try await backend.olderMessages(threadId, beforeSeq: seq, limit: ThreadView.morePerPage, notes: model.hasLoginNotes)
+                if scrolling { heldChunk = (chunk, seq) } else { putIn(chunk: chunk, before: seq) }
+            } catch {
+                model.report(error)
+            }
+        }
+    }
+
+    private func putIn(chunk: MessagePage, before seq: Int) {
+        heldChunk = nil
+        if history.takeOlder(chunk, before: seq) { prependedUntil = .now + 5 }
+    }
+
+    /// Older messages: from API 2 a chunk from Convex (works with the Mac
+    /// asleep); before that, the runner pages them in.
     private func loadMore(_ thread: PhoneThread, detail: ThreadDetail, paged: Bool) {
         if paged {
-            guard let page, page.hasMore, page.messages.count >= limit else { return }
-            limit += ThreadView.morePerPage
+            guard heldPage == nil, heldChunk == nil, !loadingChunk, let before = history.nextBefore else { return }
+            loadChunk(before: before)
         } else {
             loadEarlier(thread, before: detail.messages.first?.seq)
         }
@@ -318,15 +603,59 @@ struct ThreadView: View {
             for try await status in backend.command(id) {
                 guard sent?.id == id else { return }
                 sent?.status = status
+                if status?.state == .failed {
+                    // Its card comes back, with why under it.
+                    answeredAsks = nil
+                    answeredDone = nil
+                }
                 if status?.state == .done || status?.state == .taken { sent = nil; return }
             }
         } catch {}
     }
 
+    /// Nothing's on its way that would replace a card. A refused one doesn't
+    /// count: it says why under the transcript, and the card's there to try again.
+    private var nothingOnItsWay: Bool {
+        (sent == nil || sent?.status?.state == .failed) && waiting.isEmpty
+    }
+
+    private func showsAsks(_ thread: PhoneThread) -> Bool {
+        nothingOnItsWay && (answeredAsks == nil || answeredAsks != thread.asksSeq)
+    }
+
     /// A finished turn that needs nothing from Mike: the done card's place.
     private func isDone(_ thread: PhoneThread, messages: [PhoneMessage]) -> Bool {
         thread.status == .idle && !thread.needsYou && thread.archivedAt == nil && thread.working == nil
-            && messages.last?.role == .assistant && sent == nil
+            && Turns.lastShown(messages)?.role == .assistant && nothingOnItsWay
+            && (answeredDone == nil || answeredDone != messages.last?.seq)
+    }
+
+    /// Which card is showing, so it's only that changing that animates.
+    private func cardShowing(_ thread: PhoneThread, messages: [PhoneMessage]) -> String {
+        if let pending = thread.pendingApproval { return pending.id }
+        if thread.isBusy || thread.working != nil { return "working" }
+        if !(thread.asks ?? []).isEmpty, showsAsks(thread) { return "asks" }
+        return isDone(thread, messages: messages) ? "done" : "none"
+    }
+
+    /// A tap on a card of asks' answer, or Send on either card. Spinning from
+    /// the tap, and a single ask's chip goes back if it couldn't be sent.
+    private func sendCard(_ thread: PhoneThread, lastSeq: Int?) {
+        guard !sendingCard else { return }
+        sendingCard = true
+        Task {
+            // No deadline here, unlike an approval: a second tap after one
+            // would send the message twice, as nothing on the backend joins
+            // them up. Leaving the thread and coming back resets it.
+            defer { sendingCard = false }
+            if await send("", to: thread) {
+                answeredAsks = thread.asksSeq
+                answeredDone = lastSeq
+                answeredCommand = sent?.id
+            } else if thread.asks?.count == 1 {
+                picks = [:]
+            }
+        }
     }
 
     /// Sends what's typed, with any answers picked on the card of asks
@@ -338,7 +667,7 @@ struct ThreadView: View {
         let answers = AskAnswer.answers(asks: asks, picks: picks).map(\.answer)
         let next = thread.next ?? []
         // Only while the card they were ticked on is the last reply's.
-        let lastSeq = (page?.messages ?? detail?.messages)?.last?.seq
+        let lastSeq = (history.live?.messages ?? detail?.messages)?.last?.seq
         let followUps = nextPickedFor == lastSeq ? next.indices.filter { nextPicks.contains($0) }.map { next[$0] } : []
         let message = !followUps.isEmpty ? AskAnswer.followUpMessage(followUps, extra: text)
             : answers.isEmpty ? text : AskAnswer.message(asks: asks, picks: picks, extra: text)
@@ -355,6 +684,15 @@ struct ThreadView: View {
             model.report(error)
             return false
         }
+    }
+
+    /// Go ahead on a waiting plan from its sheet: Allow on its card, as the
+    /// card's own button does, spinning until the card goes.
+    private func goAhead(_ approvalId: String) {
+        let threadId = threadId
+        _ = model.answerCard(approvalId, choice: ApprovalOption.allow.rawValue, send: { backend in
+            try await backend.respond(threadId: threadId, approvalId: approvalId, decision: .allow)
+        }, sent: { sent = ($0, nil) })
     }
 
     private func loadEarlier(_ thread: PhoneThread, before seq: Int?) {
@@ -499,12 +837,54 @@ struct EarlierButton: View {
     }
 }
 
+/// A message the runner hasn't taken yet: the bubble dimmed, and under it
+/// why it's waiting and a Cancel while it can still be stopped.
+struct WaitingMessageView: View {
+    var send: WaitingSend
+    var offlineRunner: String?
+    /// Whether the line says why it's waiting (the last one), or only has its Cancel.
+    var says = true
+    var cancelling: Bool
+    var cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            MessageView(message: PhoneMessage(seq: -1, role: .user, text: text, at: Date(timeIntervalSince1970: send.createdAt / 1000)))
+                .opacity(0.55)
+            HStack(spacing: 5) {
+                if says || !send.canCancel {
+                    Image(systemName: offlineRunner != nil && send.canCancel ? "clock" : "arrow.up.circle")
+                    Text(WaitingSends.note(send, offlineRunner: offlineRunner))
+                    if send.canCancel { Text("·") }
+                }
+                if send.canCancel {
+                    if cancelling {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Button("Cancel", action: cancel)
+                            .buttonStyle(.borderless)
+                            // The one thing on the line to tap.
+                            .foregroundStyle(.tint)
+                            .accessibilityHint("Takes this message back before it's sent")
+                    }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private var text: String { WaitingSends.mirrored(send) }
+}
+
 struct MessageView: View {
     var message: PhoneMessage
     /// Pictures the agent pinned during the turn this replies to.
     var pinned: [MessageImage] = []
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.threadPictures) private var pictures
 
     var body: some View {
         switch message.role {
@@ -512,11 +892,21 @@ struct MessageView: View {
             AgentMessageCard(header: message.agentHeader!, seq: message.seq)
         case .user:
             VStack(alignment: .trailing, spacing: 4) {
-                userText
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(BubbleBackground().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)))
+                // The photos he sent, over his words as the Mac shows them,
+                // from the copies the runner put up for his website (Mike,
+                // 8 Nov: a bare "[2 pictures]" looked like they'd been lost).
+                ForEach(pictures.pasted(seq: message.seq)) { image in
+                    if let url = URL(string: image.url) {
+                        ReplyPicture(url: url, alt: "", width: image.width, height: image.height, tallest: 220, alignment: .trailing)
+                    }
+                }
+                if !shownText.isEmpty {
+                    userText
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(BubbleBackground().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)))
+                }
                 if message.origin == "phone" {
                     PhoneMark()
                 } else if let origin = originText {
@@ -527,13 +917,17 @@ struct MessageView: View {
             .padding(.leading, 40)
         case .assistant:
             VStack(alignment: .leading, spacing: 8) {
-                MarkdownText(message.text, seq: message.seq)
+                MarkdownText(message.text, seq: message.seq, buttons: message.buttons)
                     .textSelection(.enabled)
                 ForEach(pinned) { PinnedPicture(image: $0) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         case .tool:
             ToolRunView(items: [message])
+        // Drawn by the thread as an item of its own (ThreadItem.note); here
+        // only if one is ever handed a message view.
+        case .note:
+            LoginNoteView(text: message.text)
         }
     }
 
@@ -557,12 +951,15 @@ struct MessageView: View {
             }
         } else {
             // Its [Picture N] markers as chips, as the Mac draws them.
-            PhotoChip.text(message.text, font: .preferredFont(forTextStyle: .body), traits: UITraitCollection { traits in
+            PhotoChip.text(shownText, font: .preferredFont(forTextStyle: .body), traits: UITraitCollection { traits in
                 traits.userInterfaceStyle = colorScheme == .dark ? .dark : .light
                 traits.displayScale = displayScale
             })
         }
     }
+
+    /// Without the "[2 pictures]" line once the photos are over it.
+    private var shownText: String { pictures.words(of: message.text, seq: message.seq) }
 
     private var originText: String? {
         switch message.origin {
@@ -697,17 +1094,43 @@ struct MarkdownText: View {
     let blocks: [MarkdownBlock]
     /// The message's seq, which says which upload a picture's address means.
     var seq: Int?
+    /// The reply buttons the message links (backend API 59). Nil: its button
+    /// links are just their titles.
+    var buttons: [MessageButton]?
     @Environment(\.threadPictures) private var pictures
     @Environment(\.threadLink) private var threadLink
 
-    init(_ text: String, seq: Int? = nil) {
+    init(_ text: String, seq: Int? = nil, buttons: [MessageButton]? = nil) {
         blocks = MarkdownBlock.parse(text)
         self.seq = seq
+        self.buttons = buttons
     }
 
-    init(blocks: [MarkdownBlock], seq: Int? = nil) {
+    init(blocks: [MarkdownBlock], seq: Int? = nil, buttons: [MessageButton]? = nil) {
         self.blocks = blocks
         self.seq = seq
+        self.buttons = buttons
+    }
+
+    /// A line's words, then the buttons it ends with as real buttons. A
+    /// button link whose id the row doesn't carry is its title, as text.
+    @ViewBuilder private func line(_ written: String) -> some View {
+        let text = ReplyButtons.unlinking(written, except: Set((buttons ?? []).map(\.id)))
+        let split = ReplyButtons.trailing(in: text)
+        if split.links.isEmpty {
+            Text(Self.inline(text))
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                if !split.text.isEmpty { Text(Self.inline(split.text)) }
+                FlowLayout(spacing: 6) {
+                    ForEach(split.links, id: \.id) { link in
+                        if let button = buttons?.first(where: { $0.id == link.id }) {
+                            ReplyButtonPill(button: button)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -722,7 +1145,7 @@ struct MarkdownText: View {
     @ViewBuilder private func view(for block: MarkdownBlock) -> some View {
         switch block {
         case let .paragraph(text):
-            Text(Self.inline(text))
+            line(text)
         case let .heading(level, text):
             Text(Self.inline(text)).font(level <= 2 ? .headline : .subheadline.weight(.semibold))
         case let .listItem(text, marker, depth, task):
@@ -732,7 +1155,7 @@ struct MarkdownText: View {
                 } else {
                     Text(marker).foregroundStyle(.secondary).monospacedDigit()
                 }
-                Text(Self.inline(text))
+                line(text)
             }
             .padding(.leading, CGFloat(depth) * 18)
         case let .code(text):
@@ -741,8 +1164,12 @@ struct MarkdownText: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        case let .rich(kind, source):
+            RichBlockView(kind: kind, source: source)
+        case let .draft(draft):
+            DraftBlockView(draft: draft)
         case let .quote(inner):
-            MarkdownText(blocks: inner, seq: seq)
+            MarkdownText(blocks: inner, seq: seq, buttons: buttons)
                 .foregroundStyle(.secondary)
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) {
@@ -755,8 +1182,10 @@ struct MarkdownText: View {
         case let .image(alt, src):
             if let image = pictures.image(src: src, seq: seq), let url = URL(string: image.url) {
                 ReplyPicture(url: url, alt: alt, width: image.width, height: image.height)
-            } else if let url = ThreadPictures.webURL(src) {
-                ReplyPicture(url: url, alt: alt)
+            } else if let url = ThreadPictures.webLink(src) {
+                // Never fetched here: a link, like any other in the reply
+                // (Daybreak findings 129 and 133).
+                WebPictureLink(alt: alt, url: url)
             } else {
                 PictureOnMac(alt: alt)
             }
@@ -834,10 +1263,12 @@ private struct StepLine: ViewModifier {
 extension EnvironmentValues {
     /// What a tap on a link in message `seq` does, set by the open thread.
     /// Outside one, the system opens it.
-    @Entry var threadLink: @MainActor (URL, Int?) -> OpenURLAction.Result = { _, _ in .systemAction }
+    @Entry var threadLink: @MainActor (URL, Int?) -> OpenURLAction.Result = { url, _ in LinkGate.shared.decide(url) }
     @Entry var litStep: Int?
     /// Opens a thread on top of this one, so Back comes back here.
     @Entry var pushThread: @MainActor (String) -> Void = { _ in }
+    /// The open thread, whose reply buttons a tap presses. Nil outside one.
+    @Entry var buttonThreadId: String?
 }
 
 extension ThreadLinks.Hit: Identifiable {

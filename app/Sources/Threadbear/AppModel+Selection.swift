@@ -26,9 +26,11 @@ extension AppModel {
         if session.state == .idle || session.state.isFailed {
             session.open(width: transcript.width > 0 ? transcript.width : transcript.currentTableWidth)
         } else if isRemote(threadId), !session.subscribed {
-            // Its runner's connection closed while it was away.
+            // Its subscription went while it was away.
             reconnectRemote(for: threadId)
         }
+        // Looked at now, so `woke` is on its way out: the note's bear needs telling first.
+        if threads[threadId]?.woke != nil { session.wakeUpPending = true }
         if let thread = threads[threadId], thread.needsYou || thread.lastSeq > thread.lastSeenSeq {
             scheduleMarkSeen(threadId)
         }
@@ -47,6 +49,30 @@ extension AppModel {
             sidebarMode = .inbox
         }
         select(threadId)
+    }
+
+    /// Next Inbox Thread (⌥⌘↓): the thread below the open one in the Inbox
+    /// section, or the Inbox's first when the open one is elsewhere (Starred,
+    /// Running, put away, a project, nothing). Past the last one, or with an
+    /// empty Inbox, a note says so instead.
+    func nextInboxThread() {
+        let inbox = sections.inbox.map(\.id)
+        guard let next = SidebarOrder.nextInInbox(after: selection, inbox: inbox) else {
+            archivedNote = nil
+            milestoneNote = nil
+            inboxEndNote = InboxEndNote(empty: inbox.isEmpty)
+            return
+        }
+        inboxEndNote = nil
+        sidebarMode = .inbox
+        // A folded Inbox has no row to show it by.
+        collapsedSections.remove(.inbox)
+        select(next)
+        revealSelectionRequests &+= 1
+    }
+
+    func dismissInboxEndNote(_ id: UUID) {
+        if inboxEndNote?.id == id { inboxEndNote = nil }
     }
 
     /// Shows a sub-agent's transcript. Its thread becomes the selection.
@@ -121,14 +147,6 @@ extension AppModel {
     /// A thread's session if it's open already, without opening one.
     func loadedSession(_ threadId: String) -> ThreadSession? { sessions[threadId] }
 
-    /// Every open session, for RemoteRunners.swift.
-    var openSessions: [ThreadSession] { Array(sessions.values) }
-
-    /// Lets a session go, so the thread loads afresh next time it's opened.
-    func dropSession(_ threadId: String) {
-        sessions.removeValue(forKey: threadId)?.unsubscribe()
-    }
-
     private func evictSessions() {
         guard sessions.count > Self.maxSessions else { return }
         let victims = sessions.values
@@ -165,5 +183,13 @@ extension AppModel {
     func appBecameActive() {
         if subagentSelection == nil, let selection, let thread = threads[selection], thread.needsYou { scheduleMarkSeen(selection) }
         servePanelRequest()
+        // He's back: a milestone may have been waiting for him. The window
+        // isn't key yet at this point.
+        if milestones != nil {
+            Task {
+                try? await Task.sleep(for: .milliseconds(200))
+                considerMilestone()
+            }
+        }
     }
 }

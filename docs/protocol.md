@@ -4,12 +4,32 @@ The app and the runner talk JSON-RPC 2.0 over a WebSocket at
 `ws://127.0.0.1:8797/rpc`. One JSON object per WebSocket text message.
 Both sides must ignore unknown fields and unknown event types so either can be
 upgraded first. Times are ISO 8601 strings in UTC. Ids are strings.
+Strings are always well-formed: the runner sends half of a character past
+U+FFFF (a cut through an emoji, a `\ud83e` escape on its own) as U+FFFD, since
+strict JSON parsers (serde_json, Swift's) refuse the whole message over it.
+
+Readers keep valid fields and list entries when another field or entry has
+the wrong type. An unreadable identity drops that row. Routing and authorization
+fields also fail closed when recovery would change the account being used or
+hide what a Trust action or reply button permits. A missing login never selects
+a fallback login or guesses its credential folder. Reply buttons need exactly
+one readable action object; an unreadable action drops that button rather than
+becoming a different action. A run's command and folder stay required and
+nonempty. Other runners deliberately redact start/send briefs and destination
+ids: those may be empty strings, since a press routes by the owning thread and
+button ids to the runner's stored action.
+Decode diagnostics name
+only the type or position, never values or user text. A failed, empty or partly
+unreadable local thread list is not evidence that previously listed threads were
+deleted: clients keep those rows and must not run missing-thread cleanup.
+Other runners' indexes carry `ready`: a fully readable remote list that is
+ready may be empty after the last remote thread or runner was removed. Older
+runners omit `ready` once a list has arrived.
 
 ## Auth
 
 The token is the contents of
-`~/Library/Application Support/Threadbear/secrets/runner-token` (another
-Mac's: the copy in `secrets/runners/<id>.token`, see Other runners). It
+`~/Library/Application Support/Threadbear/secrets/runner-token`. It
 never travels: the client proves it has it, and the runner proves the same
 back, so the client knows it reached the real runner before it trusts
 anything it's told. Whoever holds the port while the runner is down (another
@@ -27,8 +47,8 @@ account on the Mac can bind 127.0.0.1:8797 then) learns nothing it can use.
    server, the one on its port that every client talks to, and `drain` for
    a draining runner's own (Handovers), which only a primary taking over
    from it means to reach. `port` is the one the client dialed when it
-   dialed a loopback address, and the challenge's `port` otherwise (another
-   Mac behind `tailscale serve`, where the dialed port is the proxy's).
+   dialed a loopback address, and the challenge's `port` otherwise (behind a
+   proxy, where the dialed port is the proxy's).
 3. The runner answers `{"result":{"proof":"<64 hex>"}}`: the same HMAC of
    `"threadbear-rpc-auth-v1 runner\n" + runnerNonce + "\n" + clientNonce + "\n" + server + " " + port`,
    with its own kind of server and its own listening port.
@@ -72,6 +92,54 @@ draining runner closes its server before its drain file goes, so its port
 can be someone else's while its pid lives on. Anything else counts as the
 draining runner gone.
 
+**A thread's own key.** A thread's CLI gets `THREADBEAR_THREAD_KEY` in its
+environment, never the runner's token: HMAC-SHA256, keyed with the token's
+UTF-8 bytes, of `"threadbear-thread-key-v1\n" + threadId`, lowercase hex. `tb`
+in a thread answers the challenge with the key in place of the token, and adds
+`"threadId"` to `auth.prove`'s params. The runner works the key out from the
+id, so it keeps nothing per thread and a key only ever names its own thread.
+`tb` falls back to the token only when it's pointed at another runner's data
+dir (a dev runner) or when it has no key. A sandboxed thread gets no key. A
+thread that started before this (an older runner's CLI still finishing a turn)
+has none either, and its older `tb` carries on as before until its next start.
+
+The connection then belongs to that thread: every request is checked against
+what the thread can do at that moment (`runner/src/rpc-gate.ts`), by the same
+rules as its threadbear tools ("Raising access"). A thread on Full access
+outside a sandbox isn't limited. Any other gets the reads, and the writes that
+don't reach past it: a thread or schedule at most as high as its own
+(`permissionMode` is filled in with the caller's when left out), a message to
+a thread no higher, lowering a mode, renaming, snoozing or archiving another
+thread, moving a thread no higher (`unconfine` is forced false). Anything else
+is refused with `-32060`, whose message says which tool to use instead. Unknown
+methods are refused too. In particular it can't answer a card
+(`approvals.respond`, `plans.approve`, `secrets.answer`), press a button, run
+an action, trust a patch, set instructions, delete a thread, restart the runner
+or change settings; these all need the Mac app or a thread with Full access.
+`auth.whoami` (any authenticated client) says who the runner took the caller
+for: `{}` for its owner, or `{"threadId", "mode", "limited"}`.
+
+**Who's really calling.** A key can be got round by wiping it from the
+environment and reading the token file, so the runner doesn't only go by what's
+presented. After auth it finds the process at the other end of the connection
+(`lsof` on the client's port) and walks up its parents; if one is a thread's
+CLI, the connection is that thread, whatever it authenticated with. So the token
+in a thread's shell, or a key lifted from another thread's environment with
+`ps eww`, is worth no more than the thread's own mode. A client that isn't under
+a CLI (the app, a terminal, a patch's action, the runner's own jobs) is what it
+says it is. If the lookup fails (no `lsof`), the runner goes by the credential.
+A process that has lost its parents (a `nohup`, a backgrounded subshell) still
+counts if it's in a process group a thread's tool command ran in, as the
+registry has noted them. One that deliberately starts a new session and reads
+the token can still pass as the owner, which is why outside Full access
+Claude's file and shell tools are denied the runner's `secrets` folder as well;
+that deny is defence in depth (`SECURITY.md` says what's out of scope). A
+draining runner's own server applies all of this too. `tb runner`
+uses this Mac's keys from disk, so the runner never sees them: from a thread they
+need the real runner to say it isn't limited. A CLI started by a runner older
+than this has no key and isn't recorded with its thread, so it keeps the old
+`tb` until its next start.
+
 **Limits before auth.** Until a connection has authenticated, a frame is at
 most 64 KiB (more closes it with 1009), there are 3 seconds to finish, and
 anything but `auth.prove` or `auth` (a binary frame, bad JSON, a wrong
@@ -88,7 +156,28 @@ upgrade with an `Authorization` header that's wrong is turned away with HTTP
 ## Types
 
 ```ts
-type Provider = "claude" | "codex"
+// cursor, opencode and grok: ACP agents, where their CLIs are installed and
+// logged in (see "ACP agents")
+type Provider = "claude" | "codex" | "cursor" | "opencode" | "grok"
+
+// What a provider is called and can do, from `hello`. A client asks this
+// rather than comparing provider names, so a provider it has never heard of
+// still gets the right menus.
+type ProviderInfo = {
+  id: Provider
+  name: string          // "Claude": in notes and menus
+  cliName: string       // "Claude Code": the program, in notes about its versions
+  loginCommand: string  // run in a Terminal to sign a login in ("claude auth login")
+  effort: "claude" | "codex" | "none" // which effort levels it offers: Claude's,
+                        // those plus Codex's ultra, or none of Threadbear's own
+                        // (Grok: "codex", each model's effortLevels narrowing it)
+  autoMode: "classifier" | "asks"     // Auto: a classifier judges each action, or
+                        // it behaves like Ask (Codex)
+  sandbox: boolean      // can run a sandboxed thread
+  rewind: boolean       // can go back to an earlier message
+  smallJobs: boolean    // can run small jobs (titles, summaries)
+  usageReadings: boolean // reports how much room a login has
+}
 
 type Account = {
   id: string            // "claude-main", "claude-1", "codex-main", "codex-1", ...
@@ -147,13 +236,13 @@ type AccountUsage = {
 type CliStatus = {
   provider: Provider
   path: string          // the binary new sessions start
-  managedBy: "threadbear" | "cli" | "none" // Codex: Threadbear's own copies;
-                        // Claude, and a codexPath that is Codex's own
-                        // standalone install: "cli", its own installer
-                        // (`claude update`, `codex update`); "none": any
-                        // other codexPath set by hand, never updated
+  managedBy: "threadbear" | "cli" | "none" // Threadbear's Codex copies,
+                        // a CLI's own installer (including standalone Codex),
+                        // or a custom binary left to the user
   installedVersion?: string // what new sessions start on
   latestVersion?: string
+  canUpdateNow?: boolean // an ACP agent: no version feed, so the row offers an
+                        // update on demand (`clis.update`) and never updates by itself
   status: "current" | "behind" | "held" | "unknown" | "missing"
   policy: "auto" | "notify" | "off"
   inUse: { version: string, threadIds: string[] }[] // versions live sessions run
@@ -198,6 +287,8 @@ type ThreadSummary = {
   waitingForRoom?: { until: string, accountId?: string } // every login in its
                         // pool is out of room; it carries on by itself at
                         // `until`. accountId: the login it's waiting on
+  carryOnAtReset?: false // Mike turned off carrying on by itself after a
+                        // limit (Pools, "Waiting"). Absent: on
   waitingForNetwork?: { since: string } // its last turn couldn't reach the
                         // API; it carries on by itself once the runner
                         // reaches it again (Pools, "A turn that lost the
@@ -207,7 +298,7 @@ type ThreadSummary = {
   effort?: EffortLevel  // undefined means the model's own level
   modelInUse?: string   // full id the CLI ran the last turn on, once one has run
   effortInUse?: EffortLevel // the level the CLI reported for the last turn
-  permissionMode: "full" | "ask"
+  permissionMode: "full" | "ask" | "auto" | "plan"  // "plan": Plan first
   status: ThreadStatus
   live: boolean         // a CLI process is attached right now
   needsYou: boolean     // waiting, or a turn finished after lastSeenSeq
@@ -233,8 +324,12 @@ type ThreadSummary = {
                         // while snoozedUntil is set
   startedBy?: { kind, label, icon?, threadId?, threadTitle?, why? } // who
                         // started it when Mike didn't (Who started a thread)
+  detached?: true       // a thread another thread started that doesn't
+                        // nest under it in the sidebar (Nested threads)
   asked?: string        // Mike's last message to it, one line, <= 140 chars
                         // (What Mike last asked)
+  keywords?: string     // the librarian's search words, lowercase and
+                        // space-separated, <= 200 chars (Search)
   woke?: { at: string, since?: string } // came back from hibernating by
                         // itself (its time, a restart, a topic) at `at`,
                         // put away at `since` when known; only until Mike
@@ -259,6 +354,7 @@ type ThreadSummary = {
   nativeSessionId?: string
   contextTokens?: number
   contextWindow?: number // the model's context window, when the CLI reports it
+                        // (Claude: its result's modelUsage, for the session's model)
   costUsd?: number      // total for the thread so far, if known (Codex reports none)
   panels?: Panel[]      // from the folder's patches (see Patches); absent when there are none
   actions?: Action[]    // likewise
@@ -377,6 +473,10 @@ type PatchInfo = {
   hash?: string         // with untrusted: the version patches.trust would trust
   helpers?: string[]    // with untrusted: the local files it imports or names
                         // (absolute), whose text the hash covers too
+  editsAsk?: string     // a patch that loads without a hash runs something
+                        // Threadbear can't follow, so threads in Ask and Auto
+                        // ask before every file edit: which, why, and what to
+                        // change (see "Agent writes that run as code")
 }
 
 type Panel = {
@@ -439,6 +539,9 @@ type Project = {
   stateUpdatedAt?: string
   archived?: boolean
   icon?: ProjectIcon    // absent until the librarian has found or picked one
+  parentId?: string     // the project it's a part of (see Projects,
+                        // "Parts"); absent for a project of its own, and
+                        // from a runner before parts
   threadCount: number   // threads in it, put away ones included
   lastActivityAt?: string // its newest thread's lastActivityAt
 }
@@ -511,6 +614,9 @@ type LibrarianEntry = {
   text: string          // "Put it in Threadbear", "Made Poddle and put it there",
                         // "Threadbear's state", "No key", the model's error
   projectIds?: string[]
+  reasons?: Record<string, string> // why it joined each project, by id; only
+                        // on a look that filed the thread somewhere
+  why?: string          // that look's line overall
   costUsd?: number
 }
 
@@ -525,6 +631,11 @@ type Subagent = {
                         // started by a sub-agent rather than the thread's agent
   description: string   // its brief's title: "Review the runner changes"
   agentType?: string    // "general-purpose", "Explore", "fork"
+  model?: string        // the model it runs on, from its own replies
+                        // ("claude-opus-5-5"); absent before its first one.
+                        // The latest reply's, as a fallback can take over
+  effort?: string       // its effort level ("high"), filled in once
+                        // threads.subagent has read its transcript
   status: "running" | "completed" | "failed" | "stopped"
                         // clients treat a status they don't know as stopped
   background: boolean   // the agent carried on while it ran
@@ -576,7 +687,16 @@ type Schedule = {
                         // as threads.create picks it
   model?: string
   effort?: EffortLevel
-  permissionMode?: "full" | "ask"
+  permissionMode?: "full" | "ask" | "auto" // absent: the runner's
+                        // defaults.permissionMode when it runs, else full
+  defaultMode?: "full" | "ask" | "auto" | "plan" // set by the runner on a
+                        // new-thread one with no permissionMode that runs
+                        // here: the mode it inherits. Absent for another
+                        // runner's, whose default isn't known here. An Ask or
+                        // Auto thread raising a schedule's mode is checked
+                        // against this; one not known counts as Ask for
+                        // raising it and Full for what its runs reach.
+                        // Never stored.
   paused: boolean
   createdAt: string
   updatedAt: string
@@ -627,18 +747,33 @@ type Settings = {
   maxLiveCLIs: number   // most CLIs kept live at once
   followMain: boolean   // build and restart onto main by itself; a change
                         // takes effect when the runner next restarts
-  askBeforeUpdating: boolean // following main waits for Install (the
-                        // runner, runner.installUpdate) and Restart to
-                        // Update (the app) instead of going by itself;
-                        // runner.json, read at each check. Off when absent
+  askBeforeUpdating?: boolean // wait for Install; false if absent
   bulletReplies: boolean // a turn's reply is end_turn's bullets; false: the
                         // agent's own message (see "The summary")
   oneReply: boolean     // end_turn first, then the agent's message as the
                         // reply (see "Needs you", One reply); on by default
+  labReview?: boolean   // review a code change on the other provider
+                        // before the thread is done (Review by another
+                        // lab); on unless runner.json has labReview: false.
+                        // Absent from an older runner, where it was an
+                        // experiment, so a client shows no switch
+  labReviewers?: { provider: Provider, model?: string, effort?: EffortLevel }[]
+                        // who reviews, in order (Settings > General > Code review): the
+                        // first of another lab with a login that has room,
+                        // on its model and effort when it names them.
+                        // runner.json's labReviewers, else Codex then Claude.
+                        // Absent from an older runner: no list to show
+  keepAwake?: boolean   // keep the Mac out of idle sleep while threads
+                        // work (keep-awake.ts); on by default, sent only by
+                        // a runner on a Mac, so clients show no switch
+                        // without it
   bringIn: number | "important" | "off" // a fork: how often a thread starts
                         // to bring in Mike's releases, in days (1 to 365;
                         // 5 by default), only for important ones, or never
                         // (runner.json releases.bringIn; "Mike's releases")
+  fullSync: boolean     // full sync, as runner.json's sync.full says; it
+                        // takes effect when the runner next starts
+                        // (docs/full-convex.md; `tb settings full on|off`)
   models: {
     pool: string | null      // the pool whose Claude logins answer small
                              // jobs; "claude" by default, null: none, so
@@ -653,7 +788,8 @@ type Settings = {
 
 ### Design reviews
 
-`show_options` gives the calling thread a durable image review. It returns
+`show_options` gives the calling thread a durable review of pictures,
+videos and pages. It returns
 promptly, with the review's id and the `review:<id>` link that opens it
 from an ask or a message (see Needs you); the agent may finish its turn
 while Mike reviews the options.
@@ -668,24 +804,33 @@ their own (A2, A3) that couldn't be picked; Mike also picked more than one
 or none, and answered most reviews in the thread in his own words (4 Nov
 2026), hence several picks, `none` and `reply`.
 
+`recommended` is the agent's own pick, marked with a star and "Recommended" in the rail and
+over its picture, worded as an asks card marks `suggested`. Both notes are
+inline markdown. Mike, 7 Nov 2026: the note was drawn raw in grey, so
+backticks showed, nothing stood out, and "I'd pick C" sat halfway through
+a paragraph.
+
 ```ts
 // pickedIds lists every pick in the review's option order, only when there
 // are two or more; pickedId is always the first pick, for older clients.
 // Clients send pickedIds (it wins over pickedId); a client that sends only
 // pickedId still works. none: none of them will do, never with picks.
 type ReviewDraft = { pickedId?: string, pickedIds?: string[], notes: Record<string, string>, reply?: string, none?: true }
-type ReviewShot = { title?: string, image: ImageRef }
+// media: a video (video/mp4, video/quicktime) or an HTML page (text/html)
+// the window plays or shows in place of image, which is then its still.
+type ReviewShot = { title?: string, image: ImageRef, media?: ImageRef }
 type DesignReview = {
   id: string
   title: string
-  note?: string
+  note?: string        // markdown (bold, code, links), drawn in the text colour
+  recommended?: string // the option id the agent would pick: marked with a star and "Recommended", as on an asks card
   options: {
     id: string          // stable within this review
     title: string
     note?: string
     reference?: boolean // can have notes, cannot be picked
     image: ImageRef     // the first shot: a copy owned by the thread, never the source path
-    shots?: ReviewShot[] // every shot in order, image first; only when more than one or the one has a title
+    shots?: ReviewShot[] // every shot in order, image first; only when more than one, the one has a title, or it has media
     url?: string        // http(s): where it runs live
   }[]
   status: "pending" | "answered" | "cancelled" | "superseded"
@@ -709,21 +854,41 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 | `reviews.respond` | `{ threadId, reviewId, revision, draft: ReviewDraft }` | `{ review: DesignReview, turnId?: string }` |
 | `reviews.cancel` | `{ threadId, reviewId, revision }` | `{ review: DesignReview }` |
 
-Creation validates the whole request and imports supported image files
-before publishing the card. Paths can be absolute, home-relative or
+Creation validates the whole request and imports supported files before
+publishing the card. A shot's `path` is a picture (PNG, JPEG, GIF, WebP), a
+video (MP4 or QuickTime, by its header) or a page (`.html`/`.htm`). Agents
+had to hand Mike stills of clips that only made sense moving (6 Nov 2026).
+A video or page is copied in as the shot's `media`, and its still, made by
+Quick Look on a Mac or ffmpeg for a video elsewhere (a plain dark card when
+neither can), is its `image`, which thumbnails and older clients show. A
+page comes in a folder of its own with the files it names (`src`, `href`,
+`url()`, a stylesheet's own) from its folder down, at most 100 files and
+50 MB; never anything above its folder, nor other pages it links to. The
+Mac window shows the page the way the side pane does: scripts off, nothing
+loaded from outside, and Open in Browser for a page with scripts. A video
+loops. On the stage it has controls and plays with sound; side by side
+with the others in the grid it's muted. Paths can be absolute, home-relative or
 relative to the thread's folder. An option's shots are `path` then
 `shots`, or `shots` alone; it needs at least one. Limit: 12 options, 8
-shots each and 40 in all, each image at most 25 MB, nonempty unique option
+shots each and 40 in all, each image at most 25 MB, video 200 MB and page
+5 MB (videos and pages 500 MB in all), nonempty unique option
 IDs and titles, title/note at most 200/4000 characters, `url` http or https.
 Draft notes are at most 4000 characters per option and the reply 8000;
 unknown option IDs, picks of reference options and `none` with picks are
 invalid. A response needs a pick, `none`, a reply or a nonblank note.
 Saving an empty draft is allowed. The agent's message reads `Picked A.
 <title>.` or `Picked A + D. <title> + <title>.`, or `Picked none of them.`,
-then the reply as written, then any notes; the Mac and phone read that
-wording back for Mike's bubble (`ReviewAnswer`), so change them with it.
+then the reply as written, then any notes. With a pick, a last paragraph
+names the pickable options passed over (`Passed over: B. <title>; C.
+<title>.` and a fixed sentence, `PASSED_OVER_TAIL`), so the agent doesn't
+later offer one as a new follow-up. The Mac, phone and GPUI apps read that
+wording back for Mike's bubble (`ReviewAnswer`), leaving the passed-over
+paragraph out, so change them with it.
 
 Every change persists a `review.updated` event with `{ review: DesignReview }`.
+An option's `url` is an http or https page; the Mac app drops any other
+(a `file:` URL, another app's link) as it decodes one, whatever runner
+sent it, and Open live opens only a web page.
 Its stable card ID is the review ID; later snapshots update that card in
 place even when the original event is outside the loaded transcript page.
 `ThreadSummary.pendingReviews?: number` counts pending reviews and makes
@@ -760,8 +925,121 @@ MCP tool definitions, bound to the calling thread. Its schema matches
 `reviews.create` without `threadId`; it returns the review ID and explains
 that the choice/notes will arrive as a later message. The existing URL
 patch panels are independent of these review windows. Reviews take
-images, with a live `url` per option opened in the browser; HTML previews
-and overlays are deferred.
+pictures, videos and pages, with a live `url` per option opened in the
+browser; overlays are deferred.
+
+### Reply buttons
+
+Standard since 11 Nov 2026 (it was the `replyButtons` experiment). Mike asked on 7 Nov 2026
+for buttons partway through a long reply (the Daily brief's "Needs
+attention" lines) that start a background thread with a brief the agent
+wrote, or send a message to a thread that's already going, so he can set
+jobs off as he reads without typing. He picked a tool that makes the
+button over a link that carries the brief: the runner checks the folder,
+login and target thread when the button is made, so a mistake reaches the
+agent while it can still fix it, not Mike as a dead button the next
+morning, and the brief lives in the thread rather than in the reply's
+text.
+
+The thread's agent calls `add_button`,
+which stores a `ReplyButton` on the thread and returns its link,
+`button:<id>`. The agent puts `[title](button:<id>)` in its reply where
+it belongs; the apps draw that link as a button. A button the reply never
+links isn't shown anywhere. Nothing runs until Mike presses it.
+
+```ts
+type ReplyButton = {
+  id: string            // 8 lower-case letters and digits, unique in the thread
+  title: string         // what the button says, at most 60 characters
+  createdAt: string
+  turnId?: string       // the turn that made it
+  // Exactly one of start and send.
+  start?: {             // a new thread, as create_thread would make it
+    text: string        // the brief, at most 20,000 characters
+    title?: string
+    cwd: string         // checked to be a folder when made
+    accountId?: string  // checked to be a login when made
+    poolId?: string     // checked to be a pool when made
+    model?: string
+    effort?: EffortLevel
+    permissionMode: PermissionMode
+    why?: string
+  }
+  send?: {              // a message to a thread of this runner's
+    threadId: string    // checked to exist, and not to be this thread
+    threadTitle: string // its title when made
+    text: string        // at most 20,000 characters
+  }
+  pressed?: { at: string, threadId: string } // the thread it started, or the one it messaged
+  failed?: { at: string, error: string }     // the last press failed; it can be pressed again
+}
+```
+
+| method | params | result |
+|---|---|---|
+| `buttons.press` | `{ threadId, buttonId }` | `{ button: ReplyButton }` Starts the thread or sends the message, once. A button already pressed returns as it is, with nothing run again, so a dropped reply or a second click (or a press from the phone and the Mac) never fires twice. A press that fails (the folder has gone, the target thread was deleted) is saved as `failed`, and the error comes back as `-32602` |
+| `buttons.list` | `{ threadId }` | `{ buttons: ReplyButton[] }` every button the thread has, oldest first |
+
+Every change persists a `button.updated` event with `{ button }`; clients
+keep the latest per id, as for reviews, and redraw any link to it. A
+press marks the started thread as started by this thread (`startedBy`
+`{ kind: "thread", label: "Button" }`) and its first message, or the message
+sent, begins with the usual `[Sent by the agent in the thread ...]` line,
+as the agent wrote the words and Mike only chose to send them.
+
+The thread whose reply had the button hears of the press before Mike's
+next message to it: a line from Threadbear naming each button pressed
+since, the thread it started or messaged and the start of what it sent,
+so its agent doesn't send the same job again (on 8 Nov 2026 the Daily
+brief did, after Mike pressed RSVP yes and then said go ahead in his
+reply). The line is kept on the thread (`presses` in thread.json, the
+last 20) from the press, so it outlives the button. Read from disk (a
+moved thread's thread.json is the old runner's), only well-formed notes
+are kept, at most 220, each line at most 2,000 characters. Every list and
+object in a record that the runner walks is put in the shape it expects
+as it's read (`normaliseRecord` in store.ts: a `queue` that isn't a list
+is empty, entries of the wrong kind go, a wait needs a thread id), a
+record whose folder isn't a string is rebuilt, and every step of a start
+that goes through the threads (recovery, summaries, stopped work, waits,
+owed reviews) takes them one at a time: a thread that throws is said in a
+notice and left as it is, rather than stopping the runner. A turn that doesn't
+complete (a failure, Stop, a restart part way) hears it again, so does a
+fresh session that replays the message, and so does an edit back past
+the message that carried it. A run's press already tells the agent how
+its command went, so it isn't in that line.
+
+Safety. Only a thread's own agent can make its buttons: `add_button` is
+bound to the calling thread like the other threadbear tools, and there's
+no RPC that makes one. Pressing (Mike's click on the Mac, phone or
+website) is the only thing that runs one. A thread that isn't in full
+access can't make a button for more than it has: a new thread's
+`permissionMode` defaults to the maker's and can't be above it, and a
+message to a thread with more access is refused (send_message, which
+asks first, is for that). A thread keeps its last 200 buttons.
+
+Run on the card (asks carrying a `run` command with a Run button) was
+taken out on 14 Nov 2026. `end_turn` ignores an ask's `run`, a button left
+over from it (one with `run` and neither `start` nor `send`) refuses a
+press, and clients ignore `run` on an ask. Backend API 71 still lets an
+ask carry it, for rows written then.
+
+On the phone and the website (Sync, backend API 59), pressing calls
+`phone:press({ threadId, buttonId })`, which queues a `press` command with
+`{ buttonId }` for the thread's runner; the runner calls `buttons.press`
+and finishes the command with the thread it started or messaged as
+`resultThreadId`, so `phone:command` hands the phone its id to open.
+Each mirrored assistant message carries the state of the buttons its text
+links, in the order it links them (`buttons?: { id, title, kind: "start" |
+"send", target?: string, pressedThreadId?: string, failed?: string }[]`;
+`target` is the new thread's folder name or the messaged thread's title,
+and never the brief or message itself). A `button.updated` that presses or
+fails a button sends the row that links it again (found among the thread's
+recent events after a restart), and the backend changes only its
+`buttons`. A link whose id the row doesn't carry is drawn as its title. A
+shared page draws every button link as its title: whoever it's shared
+with can't press Mike's buttons, and the share query doesn't return
+`buttons`. The phone draws the buttons a line ends with as real buttons
+after its words, and one partway through a line as a link that presses it.
 
 Every persisted event has an envelope:
 
@@ -786,17 +1064,20 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 | `tool.call` | `itemId`, `name` (raw tool name), `kind` (`command` \| `read` \| `edit` \| `write` \| `search` \| `web` \| `mcp` \| `task` \| `todo` \| `image` \| `other`; `image` is image generation), `title` (one line, e.g. "npm test" or "Edit src/a.ts"), `input` (object, large strings truncated to 16 KB) |
 | `tool.result` | `itemId` (matches the call), `ok`, `text` (truncated to 64 KB), `truncated`, `blobPath?`, `images: ImageRef[]` |
 | `edit.diff` | `itemId`, `path`, `hunks: {oldStart, oldLines, newStart, newLines, lines: string[]}[]` (lines start with " ", "-" or "+"); sent after `tool.call` for Edit/MultiEdit/Write when the runner can compute it. One event per file: a tool that changes several files (a Codex patch) has one per path. A later `edit.diff` with the same `itemId` and `path` replaces that file's diff; a new path adds one |
-| `approval.requested` | `approvalId`, `itemId?` (absent for a subagent's tools, which have no `tool.call`), `name`, `title`, `input`, `options: ("allow" \| "allowAlways" \| "deny")[]` |
-| `question.requested` | `approvalId`, `questions: {question, header?, multiSelect, options: {label, description?}[]}[]` |
+| `approval.requested` | `approvalId`, `itemId?` (absent for a subagent's tools, which have no `tool.call`), `name`, `title`, `input` (a command, and every argument of an MCP tool or a file edit, whole: a call with one longer than 16 KB is refused with no card; other strings cut as in `tool.call`), `options: ("allow" \| "allowAlways" \| "deny")[]`, `reason?` (why it's asking, when Claude's CLI says: Auto's safety check couldn't clear the call, a rule or a hook asks; never the permission mode itself. Clients show it under the title. A call the CLI refuses without a card, such as one Auto's check stops, is a `system.note` saying why, when it gives a reason). A subagent's card (no `itemId`) needs no turn: it can come with no `turnId`, and it outlives the turn it came in ("A subagent's card") |
+| `question.requested` | `approvalId`, `itemId?` (absent for a subagent's), `questions: {question, header?, multiSelect, options: {label, description?}[]}[]` |
 | `secret.requested` | `approvalId`, `itemId?`, `label`, `reason`, `placeholder?`: an agent's `ask_secret` (Secrets). Answered with `secrets.answer`, never `approvals.respond` |
+| `approval.queued` | `approvalId`, `calls: {itemId, name, title, input}[]`: the agent's other tool calls from the same reply that are waiting behind this card and expected to ask too, in order, each with its input as a card would show it. A later one replaces the list (it grows as more calls stream in). A client that doesn't know it shows the card on its own, and each queued call asks with a card of its own later ("Queued calls") |
 | `approval.resolved` | `approvalId`, `decision` (`allow` \| `allowAlways` \| `deny` \| `answered` \| `expired`), `message?` |
 | `plan.updated` | `entries: {text, status: "pending" \| "in_progress" \| "completed"}[]` |
-| `turn.started` | `turnId`, `wokeBy?: {kind, description}[]`. A turn the agent starts by itself (a background task finished, or a background subagent needs an approval) has no `user.message` before it. `wokeBy` is on such a turn when background work finishing started it: each task that had finished since the last turn, `kind` as in `BackgroundTask` (`agent` \| `shell` \| `monitor` \| `other`), its `description` possibly empty. Clients mark the time between that turn and the one before it in the transcript (a "6 min later" divider, Mike 3 Nov). A `user.message` after `turn.started` was sent while the turn ran and went into it |
-| `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you) |
+| `plan.proposed` | `itemId`, `text` (Markdown): a "Plan first" plan waiting for Mike (see "Plan first") |
+| `plan.resolved` | `itemId`, `decision` (`go` \| `revise`): it was approved, or sent back for another go |
+| `turn.started` | `turnId`, `wokeBy?: {kind, description}[]`. A turn the agent starts by itself (a background task finished) has no `user.message` before it. `wokeBy` is on such a turn when background work finishing started it: each task that had finished since the last turn, `kind` as in `BackgroundTask` (`agent` \| `shell` \| `monitor` \| `other`), its `description` possibly empty. Clients mark the time between that turn and the one before it in the transcript (a "6 min later" divider, Mike 3 Nov). A `user.message` after `turn.started` was sent while the turn ran and went into it |
+| `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you), `review?: LabReviewLedger` (on the turn that answered a review by another lab's findings: see that) |
 | `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked). Outside any turn. The latest one for an `asksSeq` is that card's ticks |
-| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB.") |
+| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send. Login and saved-message notes go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them |
 | `error` | `message` |
-| `action.run` | `actionId`, `patch`, `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a hook ran it, `"worktree.setup"` for a new worktree's `setup` (see Worktrees); absent for a chip or `tb run`). A command that `actions.run` or a hook ran; outside any turn unless one was running, in which case it carries that `turnId` |
+| `action.run` | `actionId`, `patch`, `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a hook ran it, `"worktree.setup"` for a new worktree's `setup`, `"worktree.teardown"` for an archived thread's worktree `teardown` (see Worktrees); absent for a chip or `tb run`). A command that `actions.run` or a hook ran; outside any turn unless one was running, in which case it carries that `turnId` |
 | `thread.rewound` | `fromSeq`, `toSeq`, `files: { undone: string[], failed: { path, reason }[], how: "checkpoint" \| "diffs" \| "none" }`. Mike edited the message at `fromSeq` (see Editing a message): every event from `fromSeq` to `toSeq` (inclusive, always this event's `seq` - 1) is gone from the conversation, and clients hide them. Outside any turn. The edited message comes next, as a `user.message` with `editOf: fromSeq` |
 
 Transient events are only sent to subscribers, never persisted, and carry
@@ -836,26 +1117,27 @@ the summary and then the reply.
 
 | method | params | result |
 |---|---|---|
-| `hello` | `{ client: string, version: string, build?: { commit, short, tree } }` (`build`: the Mac app's own build, see App restarts) | `{ runnerVersion, protocol: 1, accounts: Account[], pools?: Pool[], defaults: { cwd, accountId, poolId?, model?, models?: { claude?, codex? }, efforts?: { claude?: EffortLevel, codex?: EffortLevel } }, clis?: CliStatus[], updates?: RunnerUpdates }`. `updates` is under Runner updates; `pools` and `defaults.poolId` under Pools. `defaults.accountId` is the account a `threads.create` with no `accountId` uses: the one with the most room among the last-used account's provider (skipping blocked ones, ones under 10% and ones with a note), worked out again as usage changes; a client keeps its own copy of the rule rather than asking again. `defaults.models[provider]` is the model a new thread on that provider gets when it names none (`runner.json`'s `defaults.models`; a dev runner sets the cheapest); `defaults.model` is the same for Claude, kept for older apps. Absent means the account's own default (`accounts[].defaultModel` names it, when known). `defaults.efforts[provider]` likewise for effort; absent means the model's own level. `runnerVersion` is `<package version>+<release id>` when the runner runs from a release, else `<package version>+source` |
-| `threads.list` | `{ include?: ("inbox" \| "snoozed" \| "archived")[] }` (default `["inbox"]`) | `{ threads: ThreadSummary[] }` newest activity first |
-| `threads.search` | `{ query: string, limit?: number }` | `{ threads: ThreadSummary[] }` matches title and preview across all threads, archived included |
-| `threads.create` | `{ text: string, images?: ImageRef[], cwd?: string, accountId?: string, poolId?: string, model?: string, effort?: EffortLevel, permissionMode?: "full" \| "ask", title?: string, worktree?: boolean, startedBy?: { kind, label, icon?, threadId?, why? } }` | `{ thread: ThreadSummary }` (the first turn starts straight away). In a repo that asks for worktrees (see Worktrees) the thread gets one of its own before its first turn; `worktree: false` starts it in the folder as it is. The thread's `provider` is its account's. With no `model`, the thread gets `defaults.models[provider]` from `hello`, or `defaults.model` for Claude, or else the account's own default. With no `effort`, `defaults.efforts[provider]`, or else the model's own level. See "Models and effort across providers" |
+| `hello` | `{ client: string, version: string, build?: { commit, short, tree }, pid?: number }` (`build`: the Mac apps' own builds, see App restarts; a draining runner's link to the primary says `client: "threadbear-drain"` with its `pid`, for the log) | `{ runnerVersion, protocol: 1, accounts: Account[], providers?: ProviderInfo[], pools?: Pool[], defaults: { cwd, accountId, poolId?, model?, models?: { claude?, codex? }, efforts?: { claude?: EffortLevel, codex?: EffortLevel }, permissionMode?: "full" \| "ask" \| "auto" }, clis?: CliStatus[], updates?: RunnerUpdates, experiments?: string[] }`. `providers` is what each provider this runner knows is called and can do, in its own order (`ProviderInfo` above; absent from older runners, when a client uses what it knows of Claude and Codex). `experiments` is the ids of the experiments on for this runner (docs/experiments.md), read at each `hello`, so the app shows what belongs to one (the Projects page's decisions for `projectDecisions`) from its next connect. `updates` is under Runner updates; `pools` and `defaults.poolId` under Pools. `defaults.accountId` is the account a `threads.create` with no `accountId` uses: the one with the most room among the last-used account's provider (skipping blocked ones, ones under 1% and ones with a note), worked out again as usage changes; a client keeps its own copy of the rule rather than asking again. `defaults.models[provider]` is the model a new thread on that provider gets when it names none (`runner.json`'s `defaults.models`; a dev runner sets the cheapest); `defaults.model` is the same for Claude, kept for older apps. Absent means the account's own default (`accounts[].defaultModel` names it, when known). `defaults.efforts[provider]` likewise for effort; absent means the model's own level. `defaults.permissionMode` is the mode a `threads.create` with none starts on, and the one the app's new-thread composer starts on and goes back to after each send (`runner.json`'s `defaults.permissionMode`, read at startup; `"plan"` or anything else there is ignored). Absent means `"full"`: setup writes `"auto"` into the `runner.json` it makes for a new install, and an install from before has none. A client that doesn't know the runner's (an older runner, or another runner reached through the backend) starts on `"full"`. `runnerVersion` is `<package version>+<release id>` when the runner runs from a release, else `<package version>+source` `client` is `threadbear-mac` for the Swift app and `threadbear-desktop` for the GPUI one; either counts as the app being open (the GPUI one not for a browser panel, which only the Swift app has) |
+| `threads.list` | `{ include?: ("inbox" \| "snoozed" \| "archived")[], ids?: string[] }` (default `["inbox"]`; a value the runner doesn't know is left out; `ids` keeps only those threads, unknown ones left out; an older runner ignores it, so pick yours out of the answer) | `{ threads: ThreadSummary[] }` newest activity first |
+| `threads.search` | `{ query: string, limit?: number }` | `{ threads: ThreadSummary[] }` matches title, preview and `keywords` across all threads, archived included (Search) |
+| `threads.create` | `{ text: string, images?: ImageRef[], cwd?: string, accountId?: string, poolId?: string, model?: string, effort?: EffortLevel, permissionMode?: "full" \| "ask", title?: string, worktree?: boolean, startedBy?: { kind, label, icon?, threadId?, why? }, detached?: true, projectIds?: string[], confined?: true, unconfine?: true }` | `{ thread: ThreadSummary }` (the first turn starts straight away). `confined` and `unconfine`: see Sandboxed threads (a thread started from a confined one is confined unless `unconfine` says Mike allowed it). `projectIds` (New Thread on a project's page) puts it in those projects before its first turn, pinned as Mike's, so that turn already has their brief; an unknown project is `-32602` and makes no thread. In a repo that asks for worktrees (see Worktrees) the thread gets one of its own before its first turn; `worktree: false` starts it in the folder as it is. The thread's `provider` is its account's. With no `model`, the thread gets `defaults.models[provider]` from `hello`, or `defaults.model` for Claude, or else the account's own default. With no `effort`, `defaults.efforts[provider]`, or else the model's own level. With no `permissionMode`, `defaults.permissionMode`, or else `"full"`; the runner's own threads (bringing in releases, fixing a failed update, a note about this Mac) always name `"full"`. See "Models and effort across providers" |
 | `threads.samples` | `{ cwd: string, remove?: boolean }` | `{ threads: ThreadSummary[] }`. The app's first-run tour's sample threads (`runner/src/samples.ts`): made up exchanges written as finished turns with no CLI, in `cwd` (the app's `~/ThreadbearThreads/Welcome`, where it writes an example patch), with `sample: true`; the first needs you, with a card of asks, and one is left unread. Asking again deletes any there are and makes them afresh (writing the patch again if it's gone, and trusting it as written). `remove: true` deletes them all, archived and hibernating ones too, and returns none. `threads.send` to a sample is `-32602` |
-| `threads.send` | `{ threadId, text, images?: ImageRef[], answers?: AskAnswer[], origin?: "phone" }` | `{ turnId }`. `text` can place the `images` among its words with `[Picture N]` markers (Pictures in a message). `origin: "phone"` is only for a phone command the primary passes on to a draining runner (Sync, "Commands"), so the message keeps its origin there; any other `origin` is `-32602`. If a turn is running and its CLI is live, the message goes into that turn straight away (a `user.message` under the running `turnId`, which is returned): the agent takes it at its next step, or right after its reply if that was already finishing, and the turn doesn't complete until it has been answered. If the thread was moved to another login (usually another provider) during the running turn, a message from Mike (or the phone) doesn't steer into the old CLI: the turn is stopped (`system.note` "Stopped here so <model> can take over.") and the message starts the next turn on the new login, with the handoff, as T3 Code does. If the agent is waiting on a card for its own tool call (an approval or a question, with an `itemId`), a message from Mike declines that card first (`approval.resolved` with `deny` and a `message` telling the agent he wrote instead), as the CLI reads nothing else until the card is answered; a background subagent's card is left open. Otherwise (the CLI is still starting or leaving, messages are already waiting, a move or fresh CLI is due on the next turn, Stop has been pressed, or the turn is only an approval for a background subagent) the message is queued and starts its own turn when the running one ends |
-| `threads.interrupt` | `{ threadId }` | `{}` |
-| `threads.edit` | `{ threadId, seq, text, images?: ImageRef[], stopBackground?: boolean }` | `{ turnId, rewound: { seq, fromSeq, toSeq, files } }`. Replaces the message at `seq` and carries on from there (see Editing a message): stops any turn, cuts the conversation back to just before it, undoes the agent's file changes since, and sends `text` as a new turn. Answers once the new turn has started, which can take a few seconds. `-32602` with the reason when the message can't be edited; `-32020` while another edit of the thread is under way or the runner is handing over; `-32050` while the thread has background work running and `stopBackground` isn't `true` (see Editing a message) |
-| `threads.update` | `{ threadId, title?, titleBy?: "mike" \| "agent", cwd?, accountId?, poolId?: string \| null, model?: string \| null, effort?: EffortLevel \| null, permissionMode?, snoozedUntil?: string \| null, archived?: boolean, archivedBy?: "mike" \| "agent" \| "threadbear", verdict?: "worked" \| "didntWork" \| "notNeeded", starred?: boolean }` | `{ thread: ThreadSummary }`. `archivedBy` and `verdict` go with `archived: true`; see "Who archived a thread". `starred` sets or clears `starredAt`; starring a thread that's already starred keeps its place, and neither stops a turn. A `title` is Mike's unless `titleBy` is `"agent"` (the `update_thread` tool, unless the agent says Mike asked for it). Once Mike has named a thread, an agent's different title is `-32602` and nothing in the call changes, and no model title replaces it. `snoozedUntil` is an ISO time, or `"restart"` for until the runner next starts (any start: a planned restart, a crash, a reboot), when the thread wakes before the restart's resume is sent, so a thread put away while its own restart waited is still carried on. `"release"` is the same but only a start (or taking it over from a draining runner) on another release than this runner's wakes it, so a crash or a restart on the same build leaves it asleep (`snoozedUntilRelease`); a runner from a source checkout has no release to tell apart, so there it is `"restart"`. `update_thread`, `end_turn`'s `snooze` and `tb snooze` take it too. Snoozing or archiving releases the CLI (and archives a Codex thread in Codex too). Changing account or cwd takes effect on the next turn; an account change during a turn says so in a `system.note` ("<model> takes over from your next message, which stops this turn."), see `threads.send`. A model or effort change reaches a live Claude CLI straight away (`null` goes back to the default); on Codex it applies from the next turn, with a `system.note` if a turn is running. A folder change on the same Claude account copies the native session's transcript to the new folder and resumes it; on the same Codex account the session carries on in the new folder from the next turn. Otherwise (or if that fails) it starts a new native session with a handoff note: the thread so far under a 16,000-character budget (runner/src/handoff-history.ts, after T3 Code's): messages, tool calls with a little of their output, edited files and errors; the last user message, the last reply and the first message first, then newest to oldest, with gaps marked and a pointer to `read_thread` for the rest. An account of the other provider switches `provider`, resets `model` and `effort` to that provider's defaults unless the same call sets them, and clears the thread's "Always allow" rules. `model` and `effort` are checked as in "Models and effort across providers". `accountId` pins the thread to that login (clearing `poolId`). `poolId: null` pins it to its current login; a pool id puts it in that pool, and moves it onto one of the pool's logins at once (from the next turn) if its current one isn't in it; an unknown one is `-32602`. A move from one Claude login to another copies the session's transcript into the new login's config folder and resumes it there, as a folder move does |
+| `threads.send` | `{ threadId, text, images?: ImageRef[], answers?: AskAnswer[], origin?: "phone", runnerId?: string \| null }` | `{ turnId }`. `runnerId` is the runner the client shows the thread on (`null` for this Mac's own): given, the primary refuses the message with `-32031` when it would reach any other runner (a thread still on the runner it's moving from, say), rather than passing it on; absent, it's routed as before, except that a message for another runner's thread is refused the same way while this runner knows of a move of it under way (an older app may have shown it as already moved). `text` can place the `images` among its words with `[Picture N]` markers (Pictures in a message). `origin: "phone"` is only for a phone command the primary passes on to a draining runner (Sync, "Commands"), so the message keeps its origin there; any other `origin` is `-32602`. If a turn is running and its CLI is live, the message goes into that turn straight away (a `user.message` under the running `turnId`, which is returned): the agent takes it at its next step, or right after its reply if that was already finishing, and the turn doesn't complete until it has been answered. If the thread was moved to another login (usually another provider) during the running turn, a message from Mike (or the phone) doesn't steer into the old CLI: the turn is stopped (`system.note` "Stopped here so <model> can take over.") and the message starts the next turn on the new login, with the handoff, as T3 Code does. If the agent is waiting on a card for its own tool call (an approval or a question, with an `itemId`), a message from Mike declines that card first (`approval.resolved` with `deny` and a `message` telling the agent he wrote instead), as the CLI reads nothing else until the card is answered; a background subagent's card is left open. Otherwise (the CLI is still starting or leaving, messages are already waiting, a move or fresh CLI is due on the next turn, Stop has been pressed, or the turn was opened only for a card) the message is queued and starts its own turn when the running one ends |
+| `threads.interrupt` | `{ threadId }` | `{}`. Stop ends the turn. Claude reports which user inputs it queued, started and cancelled. An input it never started is saved, including pictures, with a `system.note`; one it started is a deliberate cancel, even at zero tokens. With no receipt support, the fallback saves only a turn with no model output and zero input/output tokens, or one whose CLI never became ready. Saved inputs persist across restarts and precede the next ordinary user message in one model input, with pictures renumbered. Stop alone never retries them. `/clear` discards them; other slash commands and scheduled messages leave them saved. Editing a message discards saved rows in the cut history, and restores earlier saved rows when the edit cuts the input that carried them. A move to another runner drops automatic replay state (the original messages stay in its history). Missing pictures are marked unavailable; recovery only reads pictures inside this thread's own media folder |
+| `threads.edit` | `{ threadId, seq, text, images?: ImageRef[], stopBackground?: boolean, runnerId?: string \| null }` | `{ turnId, rewound: { seq, fromSeq, toSeq, files } }`. `runnerId` as for `threads.send`. Replaces the message at `seq` and carries on from there (see Editing a message): stops any turn, cuts the conversation back to just before it, undoes the agent's file changes since, and sends `text` as a new turn. Answers once the new turn has started, which can take a few seconds. `-32602` with the reason when the message can't be edited; `-32020` while another edit of the thread is under way or the runner is handing over; `-32050` while the thread has background work running and `stopBackground` isn't `true` (see Editing a message) |
+| `threads.update` | `{ threadId, title?, titleBy?: "mike" \| "agent", cwd?, accountId?, poolId?: string \| null, provider?: Provider, byAgent?: boolean, model?: string \| null, effort?: EffortLevel \| null, permissionMode?, snoozedUntil?: string \| null, archived?: boolean, archivedBy?: "mike" \| "agent" \| "threadbear", verdict?: "worked" \| "didntWork" \| "notNeeded", starred?: boolean, carryOnAtReset?: boolean, carryOn?: boolean, detached?: boolean }` | `{ thread: ThreadSummary }`. `detached` takes a thread out from under the thread that started it in the sidebar, or (`false`) puts it back (Nested threads). `carryOn` with an `accountId` on a thread whose last turn stopped at its login's limit carries on there at once with the runner's own carry-on message, rather than waiting for one from Mike (the limit box's Continue now on, since 12 Nov 2026); otherwise it's ignored. Since 13 Nov 2026 any move to another login (`accountId` or `poolId`) on an idle thread whose last turn stopped at a limit carries on the same way without `carryOn`, unless `carryOnAtReset` is `false` or the call is an agent's (`byAgent: true`, which the thread-key gate, `update_thread` and `move_thread` set, as the thread may have more access than the agent); a pool move picks a login of the provider it names (`provider`, which only goes with `poolId`: the menu's column), else of the named `model`'s, else of the thread's own, even when the thread's current login is in that pool (with none of that provider's logins free, the pool's usual pick, which may be the other provider's); an idle move with nothing to carry on gets a `system.note` ("<model> takes over from your next message."). `archivedBy` and `verdict` go with `archived: true`; see "Who archived a thread". `starred` sets or clears `starredAt`; starring a thread that's already starred keeps its place, and neither stops a turn. A `title` is Mike's unless `titleBy` is `"agent"` (the `update_thread` tool, unless the agent says Mike asked for it). Once Mike has named a thread, an agent's different title is `-32602` and nothing in the call changes, and no model title replaces it. `snoozedUntil` is an ISO time, or `"restart"` for until the runner next starts (any start: a planned restart, a crash, a reboot), when the thread wakes before the restart's resume is sent, so a thread put away while its own restart waited is still carried on. `"release"` is the same but only a start (or taking it over from a draining runner) on another release than this runner's wakes it, so a crash or a restart on the same build leaves it asleep (`snoozedUntilRelease`); a runner from a source checkout has no release to tell apart, so there it is `"restart"`. `update_thread`, `end_turn`'s `snooze` and `tb snooze` take it too. Snoozing or archiving releases the CLI (and archives a Codex thread in Codex too). Changing account or cwd takes effect on the next turn; an account change during a turn says so in a `system.note` ("<model> takes over from your next message, which stops this turn."), see `threads.send`. A model or effort change reaches a live Claude CLI straight away (`null` goes back to the default); on Codex it applies from the next turn, with a `system.note` if a turn is running. A folder change on the same Claude account copies the native session's transcript to the new folder and resumes it; on the same Codex account the session carries on in the new folder from the next turn. Otherwise (or if that fails) it starts a new native session with a handoff note: the thread so far under a 16,000-character budget (runner/src/handoff-history.ts, after T3 Code's): messages, tool calls with a little of their output, edited files and errors; the last user message, the last reply and the first message first, then newest to oldest, with gaps marked and a pointer to `read_thread` for the rest. An account of the other provider switches `provider`, resets `model` and `effort` to that provider's defaults unless the same call sets them, and clears the thread's "Always allow" rules. `model` and `effort` are checked as in "Models and effort across providers". `accountId` pins the thread to that login (clearing `poolId`). `poolId: null` pins it to its current login; a pool id puts it in that pool, and moves it onto one of the pool's logins at once (from the next turn) if its current one isn't in it; an unknown one is `-32602`. A move from one Claude login to another copies the session's transcript into the new login's config folder and resumes it there, as a folder move does |
 | `threads.retitle` | `{ dryRun?: boolean, threadIds?: string[] }` | `{ threads: { threadId, from: string, to?: string, reason?: string }[] }`. Gives a model title to every thread, archived and snoozed included, whose title is still its first message's first line and that nobody has named (`titleSet`); see "Titles" under "Settings and models". One entry per such thread: `to` when it was renamed, `reason` when it wasn't (no key, private folder, over budget, renamed meanwhile). With `threadIds`, those threads whatever their title (a poor model title can be asked for again), still never one named by hand. The model also gets the start of the thread's first reply. `dryRun` lists them without asking the model (`tb retitle`) |
 | `threads.delete` | `{ threadId }` | `{}`. Stops the thread's CLI and moves its folder to `trash/` in the data dir (a Codex thread is archived in Codex too). Every client gets `thread.deleted` |
 | `threads.events` | `{ threadId, afterSeq?: number, beforeSeq?: number, limit?: number }` (default: the newest 500) | `{ events: Event[], firstSeq, lastSeq, inProgress: { itemId, type: "assistant.text" \| "reasoning", text }[] }` |
 | `threads.heldBody` | `{ threadId, seq }` | `{ state }`. Another runner's thread only: one tool's output from the backend (see "Other runners' threads through the backend") |
-| `threads.subscribe` | `{ threadId, afterSeq?: number }` | `{ events: Event[], inProgress: { itemId, type, text }[] }` (everything after `afterSeq`, and the text streamed so far for items still streaming), then pushes `thread.event` notifications. Deltas pushed after the reply carry on from `inProgress` |
+| `threads.subscribe` | `{ threadId, afterSeq?: number, relaySeen?: [number, number][] }` | `{ events: Event[], inProgress: { itemId, type, text }[] }` (everything after `afterSeq`, and the text streamed so far for items still streaming), then pushes `thread.event` notifications. Deltas pushed after the reply carry on from `inProgress` |
 | `threads.unsubscribe` | `{ threadId }` | `{}` |
 | `threads.subagent` | `{ threadId, subagentId }` | `{ subagent?: Subagent, events: Event[] }`: what the sub-agent has done so far, read from the CLI's own record of it, as events (`user.message` for its brief, then `assistant.text`, `reasoning`, `tool.call`, `tool.result`, `edit.diff`) numbered from 1, with no `turnId`. Read again for more while it runs: thread.updated says when it has done something. `subagent` is absent once the thread's list has dropped it. `-32006` when there's no record of it (an older thread, or the CLI cleaned it up) |
 | `threads.markSeen` | `{ threadId, seq }` | `{ thread: ThreadSummary }` |
 | `threads.tickAsk` | `{ threadId, asksSeq, index, ticked: boolean }` | `{ thread: ThreadSummary }`. Ticks or unticks one of the open card's asks (Needs you), with an `asks.ticked` event. Sends nothing to the agent. `-32602` when `asksSeq` isn't the open card's or `index` is out of range |
 | `threads.share` | `{ threadId, access: "off" \| "link", newLink?: boolean }` | `{ thread: ThreadSummary }`. Whether anyone with the link can read the thread on the website (see Sharing). `newLink` makes a fresh slug, which stops the old link. Another access is `-32602` |
-| `approvals.respond` | `{ threadId, approvalId, decision: "allow" \| "allowAlways" \| "deny" \| "answered", message?: string, answers?: Record<string, string> }` | `{}`. `allowAlways` allows matching requests for the rest of this thread only; it never changes the thread's permission mode or saves anything in the project. With `answered`, the app sends the chosen answers in one line as `message` too: the runner keeps it in `approval.resolved` (only `answers` goes to the CLI), so the transcript can show what was chosen |
+| `approvals.respond` | `{ threadId, approvalId, decision: "allow" \| "allowAlways" \| "deny" \| "answered", message?: string, answers?: Record<string, string>, queued?: Record<string, "allow" \| "deny"> }` | `{}`. `queued` answers calls from the card's `approval.queued` list, by `itemId`, in the same click ("Queued calls"); ids not on the list are ignored, as is the whole of it from the phone or another Mac's view (`remote`). `allowAlways` on a card that didn't offer it counts as `allow`. `allowAlways` allows matching requests for the rest of this thread only; it never changes the thread's permission mode or saves anything in the project. With `answered`, the app sends the chosen answers in one line as `message` too: the runner keeps it in `approval.resolved` (only `answers` goes to the CLI), so the transcript can show what was chosen |
+| `plans.approve` | `{ threadId, itemId }` | `{}`. Go ahead on a waiting plan (see "Plan first"); `-32602` if that plan isn't waiting |
 | `secrets.answer` | `{ threadId, approvalId, secret?: string, decline?: true }` | `{}`. Answers a `secret.requested` card (Secrets). The runner never logs, emits or mirrors `secret` |
 | `media.import` | `{ path: string }` | `{ image: ImageRef }` copies a file into `inbox/` and reads its size; HEIC becomes JPEG and TIFF or BMP becomes PNG |
 | `patches.trust` | `{ threadId, files: { file, hash }[] }` | `{ trusted: string[] }`. Trusts those versions of the thread's waiting patch files (each a `file` its `patches` lists with `untrusted`, and the `hash` given there), then every thread's patches are read again, so the answer comes once they have been. The `claude` entry's file trusts the folder's Claude Code settings the same way. `-32602` for a file the thread isn't waiting on, or one whose hash has moved on since (look again). See "Trusting a folder's patches" |
@@ -865,27 +1147,32 @@ the summary and then the reply.
 | `panels.convexKey` | `{ threadId, panelId, deployment?: string, renew?: boolean }` | `{ deployment, deploymentUrl, adminKey }`, a deploy key for a panel with `convex`, for Convex's embedded dashboard. `deployment` defaults to the panel's configured deployment; any other name must be one returned by `panels.convexDeployments` for this panel's project. The runner makes it the first time (`convex deployment token create` in the project's folder, with the runner's own Convex CLI, so an older `convex` package in the project doesn't matter, on Mike's Convex CLI login) and keeps it in `secrets/convex-panels/<deployment>.json`; `renew` deletes that one from Convex and makes a fresh one. A kept key is first checked with the deployment's `/api/check_admin_key` (only at its own `<name>[.<region>].convex.cloud` address), and one Convex says no to (revoked) is replaced the same way; an unclear answer keeps it. Slow the first time. `-32602` for a panel the thread doesn't have or one without `convex`; `-32040` when the runner's Convex CLI isn't signed in (or its login expired), `-32041` when its login can't reach the deployment, otherwise `-32000` with the CLI's message, each in plain words |
 | `panels.convexLogin` | `{ threadId, panelId, check?: boolean, force?: boolean }` | `{ state: "idle" \| "waiting" \| "done" \| "failed", url?, code?, message? }`. Signs the runner's Convex CLI in (`convex login --no-open --login-flow poll`), for a panel that got `-32040` (or `-32041`, with `force`, to switch accounts). Answers once the CLI prints its device page: `url` to open in the browser on the Mac the person is at (any browser can approve it, so a remote runner's sign-in works from here), `code` what that page shows. A call while one is waiting joins it. `check` only reports: poll it until `done` (then the deployment list is fetched afresh) or `failed` (`message` says why, or that it wasn't approved within the code's five minutes) |
 | `threads.commands` | `{ threadId }` | `{ commands: SlashCommand[] }`: what the composer's picker offers for the thread (see Slash commands) |
+| `threads.contextUsage` | `{ threadId }` | `{ usage?: ContextUsage, live: boolean, note?: string }`: what fills the thread's context, in Claude's own words, for the composer ring's popover (see Context breakdown). Asked of the thread's running CLI; never starts one. Fast (about a second) |
+| `folders.commands` | `{ cwd?: string, accountId?: string, permissionMode?: PermissionMode }` | `{ commands: SlashCommand[] }`: the same list for a new thread's box, before the thread exists: the login and folder it would start on, each defaulting as `threads.create` does. `-32010` for an unknown login |
 | `threads.highlights` | `{ threadId }` | `ThreadHighlights` (see Highlights): what the thread has made, shared and pinned, read from its events since the last call and kept with the thread |
 | `threads.explain` | `{ threadId, selection: string, message?: string, question?: string, earlier?: { question?: string, answer: string }[] }` | `{ answer: string, model: string }`. Explains words Mike selected in the transcript, on the small model (see Explain). `message` is the whole message they came from, as the app shows it; `earlier` and `question` are a follow-up. Writes nothing to the thread. `-32000` with the reason when no model answers |
 | `threads.hibernateWhen` | `{ threadId, said: string }` (at most 300 characters) | `{ thread: ThreadSummary, until?: string, topic?: string, why: string }`. Hibernates the thread until when Mike said, in his own words (see Hibernate in words). It's away at once, with `wakeWhen.pending`, and the answer comes once the model has worked out when. `-32000` with the reason when it can't say, and the thread is back in the inbox |
 | `threads.removeHighlight` | `{ threadId, highlightId }` | `{ thread: ThreadSummary }` takes one off the list for good (a pin or a found one); a later mention doesn't bring it back. `-32602` for an id the thread doesn't have |
 | `threads.panelShown` | `{ threadId, requestId }` | `{ thread: ThreadSummary }`. The app has shown the thread's `panelRequest` (see Showing panels), which clears it. Another id (a newer request replaced it, or it's gone already) changes nothing |
-| `threads.showPanel` | `{ threadId, panel }` | `{ available, request?, shown? }`. Queues the same request as `show_panel` when the Mac app is connected. Otherwise returns `available: false` without queuing anything. Used by `tb show-panel` and BrowserBear handoff |
+| `threads.showPanel` | `{ threadId, panel, reload?: boolean }` | `{ available, request?, shown? }`. Queues the same request as `show_panel` when the Mac app is connected. Otherwise returns `available: false` without queuing anything. Used by `tb show-panel` and BrowserBear handoff |
 | `schedules.list` | `{ threadId?: string }` | `{ schedules: Schedule[] }`, soonest `nextRunAt` first, then the paused and finished ones. With `threadId`, only the ones that send to that thread or were made by it |
-| `schedules.create` | `{ text: string, title?: string, at?: string, cron?: string, timezone?: string, threadId?: string, cwd?, accountId?, poolId?, model?, effort?, permissionMode?, check?: string, paused?: boolean, createdBy?: string, runnerId?: string }` | `{ schedule: Schedule }`. Exactly one of `at` and `cron`. `check` (at most 2,000 characters): see "Schedule checks" below. `accountId` and `poolId` together, or a `poolId` this runner doesn't have, is `-32602`. An `at` in the past runs straight away. With `threadId` it sends there, otherwise it starts a new thread each time (`cwd` defaults like `threads.create`'s, checked now). A bad cron or zone is `-32602` with a message saying what's wrong. `runnerId` (an id or a name from `runners.list`) puts a new-thread schedule on another runner: its folder and account are checked there when it runs, and an absent `cwd` means that runner's default. Absent, it's this runner. Needs schedules in the backend (see Schedules, "Runners"); otherwise `-32602` |
-| `schedules.update` | `{ scheduleId, title?, text?, at?: string, cron?: string, timezone?: string \| null, paused?: boolean, cwd?, accountId?, poolId?: string \| null, model?: string \| null, effort?: EffortLevel \| null, permissionMode?, check?: string \| null }` | `{ schedule: Schedule }`. `check: null` or `""` takes the check off. Setting `at` drops `cron` and the other way round; setting `accountId` drops `poolId` and the other way round (`poolId: null` leaves neither). The folder, login and model are only for one that starts a new thread: on one that sends to a thread they're `-32602`. A new time works out `nextRunAt` again; so does unpausing. Setting `at` on a finished one-off makes it run again then. The target thread can't be changed (make a new schedule) |
+| `schedules.create` | `{ text: string, title?: string, at?: string, cron?: string, timezone?: string, threadId?: string, cwd?, accountId?, poolId?, model?, effort?, permissionMode?, check?: string, checkTimeoutSecs?: number, paused?: boolean, createdBy?: string, runnerId?: string }` | `{ schedule: Schedule }`. Exactly one of `at` and `cron`. `check` (at most 2,000 characters) and `checkTimeoutSecs` (1 to 300; 60 without): see "Schedule checks" below. `accountId` and `poolId` together, or a `poolId` this runner doesn't have, is `-32602`. An `at` in the past runs straight away. With `threadId` it sends there, otherwise it starts a new thread each time (`cwd` defaults like `threads.create`'s, checked now). A bad cron or zone is `-32602` with a message saying what's wrong. `runnerId` (an id or a name from `runners.list`) puts a new-thread schedule on another runner: its folder and account are checked there when it runs, and an absent `cwd` means that runner's default. Absent, it's this runner. Needs schedules in the backend (see Schedules, "Runners"); otherwise `-32602` |
+| `schedules.update` | `{ scheduleId, title?, text?, at?: string, cron?: string, timezone?: string \| null, paused?: boolean, cwd?, accountId?, poolId?: string \| null, model?: string \| null, effort?: EffortLevel \| null, permissionMode?, check?: string \| null, checkTimeoutSecs?: number \| null }` | `{ schedule: Schedule }`. `check: null` or `""` takes the check off (its `checkTimeoutSecs` stays); `checkTimeoutSecs: null` puts it back to 60. Setting `at` drops `cron` and the other way round; setting `accountId` drops `poolId` and the other way round (`poolId: null` leaves neither). The folder, login and model are only for one that starts a new thread: on one that sends to a thread they're `-32602`. A new time works out `nextRunAt` again; so does unpausing. Setting `at` on a finished one-off makes it run again then. The target thread can't be changed (make a new schedule) |
 | `schedules.delete` | `{ scheduleId }` | `{}` |
 | `schedules.run` | `{ scheduleId }` | `{ schedule: Schedule, threadId?: string, turnId?: string, queued?: boolean }` runs it now, as if it were due, even when paused. A repeating schedule keeps its `nextRunAt`; a one-off is finished. For a schedule on another runner it answers at once with `queued: true` and no thread: that runner runs it when it next hears (`runRequestedAt` is set until then) |
 | `runners.list` | `{}` | `{ runners: RunnerInfo[] }`, this runner first, then the rest by name. Without a backend, just this runner |
-| `runners.stats` | `{}` | `{ stats: RunnerMachineStats[] }`: each runner's latest machine figures, `{ runnerId, at, cpuPercent, cores, memUsed, memTotal, diskFree, diskTotal, load1?, uptimeSec, machine?, os? }` (bytes; `uptimeSec` is the machine's). Asking marks them wanted (`sync:watchRunnersFromMac`, at most every 20 s), so every runner reports every 10 s until nobody has asked for 45 s. The Mac app asks only while a runner's details are open in the Runners panel and its window can be seen. Empty with sync off, on an older backend, or on a runner key. A runner older than this answers `-32601` |
-| `remoteThreads.list` | `{}` | `RemoteThreads`: other runners' threads for the sidebar (see "Other runners' threads"). Empty with sync off, or before the backend (API 12) has answered. A runner older than this answers `-32601` |
+| `requests.get` | `{ threadId, approvalId }` | `{ request, target?, runners, fingerprint, missingFolder? }`: another runner's request for a new thread (Asking another runner), exactly as it was filed (`relay:runnerRequest`) but for a folder starting on this Mac, which is the folder it would start in here ("The folder" there), the runner it names if this runner can find it (`{ id, name, self }`), and every runner to pick from instead. `missingFolder` is the folder as filed when it would start here and isn't a folder on this Mac. Main Mac's runner only; `-32602` for no such request on that thread |
+| `requests.answer` | `{ threadId, approvalId, allow: boolean, runnerId?: string }` | `{ thread?: { id, runnerId, runnerName } }`. `allow` starts the filed request (on `runnerId` if given, else the runner it named), marks it allowed and answers its card; otherwise marks it denied and declines the card. `-32602` once the card has closed (answered, expired, declined from the phone) or the request was already answered. Main Mac's runner only |
+| `runners.stats` | `{}` | `{ stats: RunnerMachineStats[] }`: each runner's latest machine figures, `{ runnerId, at, cpuPercent, cores, memUsed, memTotal, diskFree, diskTotal, load1?, uptimeSec, machine?, os? }` (bytes; `uptimeSec` is the machine's). Asking marks them wanted (`sync:watchRunnersFromMac`, at most every 20 s), so every runner reports every 10 s until nobody has asked for 45 s. The Mac app asks only while a runner's details are open in the Runners panel and its window can be seen. Empty with sync off, on an older backend, or on a runner key. A runner older than this answers `-32601`. The app leaves out a row with a figure past `setRunnerStats`'s limits, as one stored before those were checked would be |
+| `remoteThreads.list` | `{ forTools?: boolean }` | `RemoteThreads`: other runners' threads for the sidebar (see "Other runners' threads"). `forTools` is a draining runner's agent tools asking the primary: it answers as for its own tools, waiting up to 3 seconds for the backend's rows (Agent tools). Empty with sync off, or before the backend (API 12) has answered. A runner older than this answers `-32601` |
+| `runners.setOrder` | `{ runnerIds: string[] }` | `{}`. Mike's runner order, every runner's id with this one's: the same order the phone sets (`phone:setRunnerOrder`), which a phone's new thread follows, saved with `sync:setRunnerOrder` (backend API 58, the owner key only). It comes back as `RemoteThreads.order` in `remoteThreads.updated`. `-32602` for a list that isn't one of strings; an error on a runner key or an older backend. A runner older than this answers `-32601` |
 | `files.read` | `{ path: string, maxBytes?: number, known?: { size, modifiedAt } }` | `{ path, size, modifiedAt, mediaType, data, truncated }` (`data` base64, at most `maxBytes`, default 16 MB, never over 48 MB; `truncated` when the file is longer), or `{ path, unchanged: true, size, modifiedAt }` when `known` matches the file. A file on this runner's Mac, for a Mac app showing one of its threads from another Mac (see "Other runners' threads"). `-32602` for a relative path, a missing file or a folder |
-| `files.list` | `{ path: string }` | `{ path, entries: [{ name, isFolder, hidden, size?, modifiedAt? }], truncated }` (`size` for a file only; `isFolder` follows a symlink; `hidden` is a dotfile; at most 5000 entries, in no set order, `truncated` when the folder has more). A folder on this runner's Mac, for the side pane's folder browser on another Mac (see "Other runners' threads"). `-32602` for a relative path, a missing folder or a file |
+| `files.list` | `{ path: string }` | `{ path, entries: [{ name, isFolder, hidden, size?, modifiedAt? }], truncated }` (`size` for a file only; `isFolder` follows a symlink; `hidden` is a dotfile; at most 5000 entries, in no set order, `truncated` when the folder has more; a `size` that isn't a whole number of bytes is read as none). A folder on this runner's Mac, for the side pane's folder browser on another Mac (see "Other runners' threads"). `-32602` for a relative path, a missing folder or a file |
 | `schedules.preview` | `{ cron?: string, at?: string, timezone?: string, count?: number }` | `{ whenText: string, runs: string[] }`, the next `count` (default 5, at most 20) times it would run, for an editor to show as someone types. `-32602` with the reason for a cron or zone it can't read |
 | `projects.list` | `{ archived?: boolean }` | `{ projects: Project[] }`, newest `lastActivityAt` first. Archived ones only with `archived: true` (then all of them) |
 | `projects.get` | `{ projectId }` | `{ project: Project, threadIds: string[] }`, its threads newest activity first, put away ones included |
-| `projects.create` | `{ title: string, folders?: string[], goals?, state?, notes?, links?: { title?, url }[], threadIds?: string[] }` | `{ project: Project }`, made by Mike (`createdBy: "mike"`). `threadIds` are put in it, pinned. Folders must exist (`-32602` otherwise) |
-| `projects.update` | `{ projectId, title?, folders?: string[], goals?, state?, notes?, links?: { title?, url }[], notion?: string, archived?: boolean }` | `{ project: Project }`. Replaces what's given. A new title is Mike's (`titleBy: "mike"`), so the librarian never renames it. A link that isn't http(s), or more than 8, is `-32602`. A change of folders reloads its threads' patches. `notion` is a Notion page or database address (notion.so, notion.site, notion.com, or a `collection://` data source), read straight away (see Project tasks); empty takes it off; anything else is `-32602` |
+| `projects.create` | `{ title: string, folders?: string[], goals?, state?, notes?, links?: { title?, url }[], threadIds?: string[], parentId?: string }` | `{ project: Project }`, made by Mike (`createdBy: "mike"`). `threadIds` are put in it, pinned. Folders must exist (`-32602` otherwise). `parentId` makes it a part of that project (Projects, "Parts") |
+| `projects.update` | `{ projectId, title?, folders?: string[], goals?, state?, notes?, links?: { title?, url }[], notion?: string, archived?: boolean }` | `{ project: Project }`. Replaces what's given. A new title is Mike's (`titleBy: "mike"`), so the librarian never renames it. A link that isn't http(s), or more than 8, is `-32602`. A change of folders reloads its threads' patches. `notion` is a Notion page or database address (notion.so, notion.site, notion.com, or a `collection://` data source), read straight away (see Project tasks); empty takes it off; anything else is `-32602`. `parentId` makes it a part of that project, or `""` (or `null`) its own project again (Projects, "Parts"); a parent that's itself or a part already, or a project that has parts of its own, is `-32602`, and one that doesn't exist `-32007` |
 | `projects.refreshTasks` | `{ projectId, force?: boolean }` | `{ project: Project }` once its Notion board has been read again, unless it was read in the last minute (`force` reads it anyway). The project page asks when it opens. `-32602` for a project with no `notion` |
 | `projects.setIcon` | `{ projectId, path?: string, symbol?: string }` | `{ project: Project }`. Mike's choice: `path` a picture on this Mac (PNG, JPEG, WebP, SVG, ICNS or ICO, copied in), or `symbol` an SF Symbol name; neither puts it back to automatic, and the librarian finds one again within seconds. `-32602` for a missing file or a name that isn't a symbol's |
 | `projects.merge` | `{ projectId, intoId }` | `{ project: Project }` (the one kept). Folders and threads move over, notes are joined, and `projectId` is deleted |
@@ -898,26 +1185,39 @@ the summary and then the reply.
 | `pools.list` | `{}` | `{ pools: Pool[] }` (see Pools) |
 | `pools.save` | `{ pools: Pool[] }` | `{ pools: Pool[] }`. Replaces the whole list in `runner.json` (`builtIn` is dropped; an empty list goes back to the built-in ones). `-32602` for a duplicate id, a blank id or title, an empty `accountIds`, or an account id the runner doesn't know. A blank or non-string `icon` is dropped. Every client gets `pools.updated` |
 | `settings.get` | `{}` | `{ settings: Settings }` |
-| `settings.update` | `{ defaultCwd?, idleMinutes?, maxLiveCLIs?, followMain?, bulletReplies?, oneReply?, bringIn?, models?: { pool?: string \| null, privateFolders? } }` | `{ settings: Settings }`. Saves what's given to `runner.json` and applies it straight away, except `followMain` (next restart). `defaultCwd` must be an existing folder, `idleMinutes` at least 1, `maxLiveCLIs` 1 to 20, `pool` a pool id or `null`; otherwise `-32602` saying which. Every client gets `settings.updated` |
+| `settings.update` | `{ defaultCwd?, idleMinutes?, maxLiveCLIs?, followMain?, bulletReplies?, oneReply?, labReview?, labReviewers?, keepAwake?, bringIn?, fullSync?, models?: { pool?: string \| null, privateFolders? }, experiments?: { [id]: boolean } }` | `{ settings: Settings }`. Saves what's given to `runner.json` and applies it straight away, except `followMain` and `fullSync` (next restart). `experiments` sets those switches under runner.json's `experiments`, keeping the rest; `Settings.experiments` lists every one as `{ id, name, does, on }`, oldest first. `defaultCwd` must be an existing folder, `idleMinutes` at least 1, `maxLiveCLIs` 1 to 20, `pool` a pool id or `null`, each `experiments` key an experiment's id, `labReviewers` a list of `{ provider, model?, effort? }` with known providers and efforts (a provider listed twice counts once); otherwise `-32602` saying which. Every client gets `settings.updated` |
+| `instructions.get` | `{}` | `{ instructions: StandingInstructions }` (see Standing instructions). `-32601` with the experiment off, and from an older runner: the app then shows no box |
+| `instructions.set` | `{ text: string }` | `{ instructions: StandingInstructions }`. Saves and signs the text, trimmed; an empty one clears them and removes both files. `-32602` for a `text` that isn't a string or is over 20,000 characters, `-32601` as for `instructions.get`. Every client gets `instructions.updated` |
 | `devices.list` | `{}` | `{ devices: Device[], site?: string, reason?: string }` (see Devices). `site` is the website's root while sync is on; `reason` says why nothing can pair when it's off |
-| `devices.pair` | `{ kind: "phone" \| "browser", name?: string, days?: number }` | `{ device: Device, pairingLink?: string, signInLink?: string }`. Issues a phone token for a new phone or browser (see Devices) and returns the link that carries it: a `threadbear://pair?url=…&token=…&key=<runnerId>:<key>` link for a phone, for the app to draw as a QR code (the `key` item is this runner's secret-box public key, see Secrets, "Trusting the key"; absent when the runner has none), or the website's sign-in link (`<site>/#token=…`) for a browser, for the app to open. `days` is 1 to 365 (default 90). `-32000` while sync is off, or while the backend is older than this |
+| `devices.pair` | `{ kind: "phone" \| "browser", name?: string, days?: number }` | `{ device: Device, pairingLink?: string, signInLink?: string }`. For a phone, a one-use pairing code (see Devices) in the text the app draws as a QR code, `TBPAIR1_<base64url of url=…&code=…&key=<runnerId>:<key>>` (the `key` item is this runner's secret-box public key, see Secrets, "Trusting the key"; absent when the runner has none); no token. For a browser, a phone token and the website's sign-in link (`<site>/#token=…`), for the app to open. `days` is 1 to 365 (default 90). `-32000` while sync is off, or while the backend is older than this |
 | `devices.revoke` | `{ deviceId }` | `{ devices: Device[] }`. The phone or browser is signed out at its next request. `-32602` for an id that isn't there |
 | `models.run` | `{ job: "classify" \| "extract" \| "summarize" \| "generate", text: string, labels?: string[], fields?: Record<string, string>, maxWords?: number, system?: string, cwd?: string, maxTokens?: number }` | `{ ok: true, value, model }` or `{ ok: false, reason: "no-pool" \| "off" \| "private" \| "no-room" \| "timeout" \| "provider", message }`. One model call by hand (`tb models try`), on the pool like any other, with `feature: "tb"`. `maxTokens` (generate only, 1 to 8000, default 500) caps the answer, reasoning included; `classify` needs 2 or more `labels` and answers one of them; `extract` needs `fields` (name to a plain description) and answers an object of them, `null` where the text doesn't say |
-| `runner.status` | `{}` | `{ version, release?, branch?, pid, startedAt, home, logFile, liveClis, running: string[], background: { threadId, tasks: string[] }[], pendingRestart?: { when, reason?, release?, resumeThreadId?, requestedAt, backgroundUntil?, waitingFor: string[] }, rolledBack?: { from, at }, draining?: { pid, version, release?, since, threads: string[] }[], update?: { state, checkout?, reason?, checkedAt?, commit?, release?, logFile?, launcherChanged?, launcherReason? }, macScreen?: { fullDiskAccess?, dialogs, dialogsSince? }, clis?: CliStatus[] }`. `running` lists the threads that are starting, running or waiting on an approval or a question; `background` the threads whose CLI is still running background shells or subagents (`tasks` describes each). A restart waits for both. `branch` is the branch the release was built from. `rolledBack` is set when this release is running because `launch.mjs` went back to it from `from`, which kept crashing at startup (and nobody has activated it on purpose since). `update` is the runner following main by itself (docs/dev-tools.md): `state` is `off` (`reason` says why), `idle`, `checking`, `available` (askBeforeUpdating is on and main has a runner, backend or website change waiting for `runner.installUpdate`), `building`, `waiting` (`release` is built and starts on the pending restart) or `failed` (`reason` is the error; `logFile` has the build's output); `commit` is main's tip at the last check (`checkedAt`) |
+| `runner.status` | `{}` | `{ version, release?, branch?, pid, startedAt, home, logFile, liveClis, running: string[], background: { threadId, tasks: string[] }[], busy?: string[], pendingRestart?: { when, reason?, release?, resumeThreadId?, requestedAt, backgroundUntil?, waitingFor: string[] }, rolledBack?: { from, at }, draining?: { pid, version, release?, since, threads: string[] }[], update?: { state, checkout?, reason?, checkedAt?, commit?, release?, logFile?, launcherChanged?, launcherReason?, followsOrigin?, followProblem? }, behindRunners?: { name, problem }[], macScreen?: { fullDiskAccess?, dialogs, dialogsSince? }, clis?: CliStatus[] }`. `running` lists the threads that are starting, running or waiting on an approval or a question; `background` the threads whose CLI is still running background shells or subagents (`tasks` describes each). A restart waits for both. `busy` is every thread a restart would wait for: those, plus a turn-end hook still running or a thread between turns (deploy.mjs `--check-idle` reads it). `branch` is the branch the release was built from. `rolledBack` is set when this release is running because `launch.mjs` went back to it from `from`, which kept crashing at startup (and nobody has activated it on purpose since). `update` is the runner following main by itself (docs/dev-tools.md): `state` is `off` (`reason` says why), `idle`, `checking`, `building`, `waiting` (`release` is built and starts on the pending restart) or `failed` (`reason` is the error; `logFile` has the build's output); `commit` is main's tip at the last check (`checkedAt`). `followsOrigin` is set while `followOrigin` is on in `runner.json` (docs/dev-tools.md); `followProblem` says what's wrong with following GitHub's main, when something is. `behindRunners` is the other runners saying that of themselves, on the main Mac's runner |
 | `runner.restart` | `{ when?: "idle" \| "now", resume?: { threadId, text }, reason?: string, release?: string, backgroundWaitMs?: number, cancel?: boolean }` | `{ scheduled: boolean, waitingFor: string[], background?: { threadId, tasks: string[] }[], note?: string, noResume?: string, handover?: { keeps: string[] } }`. See Restarts below; `handover` under Handovers. `scheduled` is true once the restart is saved; an empty `waitingFor` means it is happening now. `background` is the background work among `waitingFor`. `release` is the release the restart should come back on (the deploy script sets it). `backgroundWaitMs` limits how long background shells and subagents hold the restart. `cancel: true` withdraws a pending restart that hasn't begun and returns `scheduled: false` (`-32020` once it has begun), with a `note` when it also put `current` back. `noResume` says why the `resume` won't be sent as things stand (the thread has already been resumed 3 times in the last hour), so whoever asked can say so rather than wait for it. A runner older than this answers `-32601` |
+| `runner.reinstall` | `{}` | `{ reinstall: RunnerUpdates["reinstall"] \| null }`. The Updates panel's Update it and Try again: the runner runs `install-runner.sh --stage` as a launchd job of its own (runner/src/reinstall.ts) straight away, stopping nothing, and says how it's going in `runner.updates`. `null` when the LaunchAgent isn't behind main. Refused to a thread's own key (rpc-gate.ts). A runner older than 14 Nov 2026 answers `-32601` |
+| `runner.installUpdate` | `{ commit? }` | `{ started: boolean }`. Approves the offered update to the runner, backend and website with `askBeforeUpdating` enabled. `commit` is the full hash shown in `RunnerUpdates.installCommit`. An older client can omit it to approve the current offer. Returns false if the offer is missing or has changed. Only the owner client can call this. An older runner answers `-32601` |
 | `clis.list` | `{}` | `{ clis: CliStatus[] }` |
 | `clis.check` | `{ provider?: Provider }` | `{ clis: CliStatus[] }`. Starts a version check (both CLIs when `provider` is absent) and returns at once, with the state as it was when the call arrived; the result comes through `clis.updated` |
 | `clis.update` | `{ provider: Provider, version?: string, force?: boolean }` | `{ clis: CliStatus[] }`. Starts an update and returns at once, with `update.state` `running` or `waiting`; progress comes through `clis.updated`. `version` picks a kept Codex version (how "Go back" works). `force: true` installs a held version anyway |
 | `clis.setPolicy` | `{ provider: Provider, policy: "auto" \| "notify" \| "off" }` | `{ clis: CliStatus[] }` |
-| `runner.installUpdate` | `{}` | `{ started: boolean }`. With `askBeforeUpdating` on: deploys the backend and builds and switches to main's commit on show in `updates` (`state: "available"`), as following main does by itself without it. Only that commit: if main moves on before the build starts, it's `available` again. `started` is false when nothing was waiting. A runner older than this answers `-32601` |
 | `usage.stats` | `{ days?: number }` | `UsageStats` (see Usage history): each login's tokens by the hour and its limit readings over time, for the Usage panel's charts. `days` is 1 to 14 (default 8). A runner older than this answers `-32601` |
 
 Errors use JSON-RPC error objects: `-32602` bad params, `-32004` thread not
-found, `-32005` schedule not found, `-32006` sub-agent not found, `-32007` project not found, `-32010` account not found, `-32020` busy (e.g. two sends racing), `-32030` a draining runner no longer holds that thread (Handovers), `-32050` background work would be stopped (`threads.edit`),
+found, `-32005` schedule not found, `-32006` sub-agent not found, `-32007` project not found, `-32010` account not found, `-32020` busy (e.g. two sends racing), `-32030` a draining runner no longer holds that thread (Handovers), `-32031` the thread isn't on the runner the request named (`threads.send`'s `runnerId`), `-32050` background work would be stopped (`threads.edit`), `-32060` the calling thread doesn't have the access for this (A thread's own key),
 `-32601` a method this runner doesn't have (`clis.*` on a runner older than
 them), `-32000` anything else with a readable `message`.
 
 ### Models and effort across providers
+
+The Mac app offers **Continue with Codex Sol** above the composer when the
+latest failed Claude turn has the provider's safeguards refusal error and
+the thread's runner has an unrestricted Codex login with room and
+`gpt-6.1-sol` in its model list. This is a user action: it awaits
+`threads.update` with that login and model, then `threads.send` with a
+request to continue the task. The normal provider handoff carries the
+history. It pins the thread to that login, leaves any draft untouched and
+never switches automatically. It uses the existing RPCs and recognises the
+error text for transcripts from older runners too.
 
 The runner checks `model` and `effort` in `threads.create` and
 `threads.update` against the thread's provider, and corrects them rather than
@@ -934,6 +1234,102 @@ still `-32602`.)
   GPT-6.1-Sol").
 - An effort the model doesn't list in `effortLevels` (when known) is dropped
   with a note. `ultra` on a Claude thread always is.
+- An ACP agent's model counts only if that account's `models` lists it, never
+  by its name, and a Claude or Codex id goes to them first. OpenCode and
+  Cursor have no effort levels (`ProviderInfo.effort` is `"none"`): an
+  `effort` is dropped. Grok's models list theirs (`effortLevels`, from
+  `_meta.reasoningEfforts` in its `session/new`), and a thread's effort is set
+  as the session's `thought_level` config option, the model's own default for
+  none.
+
+## ACP agents
+
+Agents that speak the [Agent Client Protocol](https://agentclientprotocol.com)
+(runner/src/adapters/acp/) run as one process per live thread, over stdio.
+Where one's CLI isn't installed and logged in, no account or pool of its
+appears. `runner.json`'s `cursorPath`,
+`opencodePath` and `grokPath` set a binary by hand; otherwise each is found
+where it installs.
+
+- **One login each**, per machine, ids `opencode-main`, `cursor-main` and
+  `grok-main` (signed in: `~/.grok/auth.json` exists, never opened). No
+  usage readings, so a pool can't move a thread by room.
+- **Which program.** The process must say it's that agent in `initialize`, or
+  the thread doesn't start. `agent` is a generic name: a file only counts as
+  Cursor's by where it really lives (`~/.local/share/cursor-agent/...`), and
+  only as Grok's when that's named `grok` or `grok-<version>...`.
+- **Asking.** Every tool comes to the runner first. OpenCode gets `*: ask` as
+  inline config, with `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `--pure`: a
+  folder's `opencode.json` outranks inline config, and its plugins run when a
+  session opens. Each request is answered from the thread's mode when it comes
+  (Full: allow; otherwise the card). Only the once options are ever chosen, as
+  an agent remembers "always" past the thread; "Always allow" is the runner's
+  rule (`acp:edit`, or the exact plain command in the folder it runs in: the
+  call's `workdir`, `cwd`, `workingDirectory`, `directory` or `dir`, else the
+  thread's, as the disk has it: links followed before any `..`, so a link
+  pointed somewhere new isn't the folder its rule was for). A folder that
+  isn't there, or that reads differently tidied first (`link/..`), isn't
+  covered by a rule either. The card shows the folder resolved, and as the call
+  gave it when that differs, and an allow is refused if it resolves somewhere
+  else by the time it's answered. A command call naming two different folders, or carrying anything
+  but those, `command`, `description` and `timeout` (an env, a shell), isn't
+  covered by a rule and can't be always allowed, and its card shows all of it.
+  An edit of a file that runs as
+  code asks every time, and so does an edit whose arguments aren't the plain file
+  tools' (nothing can say where else it writes). Auto acts like Ask.
+- **Cursor** can't be told to always ask (its allow-list and a folder's
+  `.cursor/cli.json` can approve things), so Ask, Auto and Plan first run in its
+  read-only `ask` and `plan` modes; a thread that can't be put in one doesn't start.
+- **Grok** has no setting a client can force: its mode comes from its config
+  and from `~/.claude/settings.json` (`defaultMode: "auto"` there made 1.0.77
+  run a write and a command with no request, 15 Nov 2026). So it runs as
+  `grok agent --no-leader --plugin-dir <data dir>/grok-guard/threadbear-<16 hex>
+  stdio`, a plugin made for that start: its PreToolUse hook (`guard-ask.mjs`,
+  run by the runner's node, `failClosed`) answers `ask` for every call but a
+  read (`read_file`, `list_dir`, `grep`, its tool search, its to-do list, a
+  command's output) naming nothing outside the thread's folder, links
+  followed, with no `..` anywhere. A hook's `ask` reaches
+  `session/request_permission` whatever Grok's mode, saved grants, read-only
+  commands or a folder's rules say. Leader mode ignores `--plugin-dir`, hence
+  `--no-leader`. A folder can turn a plugin off by name (`[plugins] disabled`
+  in its `.grok/config.toml`, untrusted too), hence the random name, and the
+  plugin's UserPromptSubmit hook: Grok reports each hook it ran
+  (`_x.ai/session_notification`, `hook_execution`), and a turn where the
+  model says anything before that report names the plugin, or a
+  `user_prompt_submit` or `pre_tool_use` report without it, ends the process
+  there with an error (small jobs fail the same way). A folder Grok trusts
+  (`~/.grok/trusted_folders.toml`, or one above it, and always the home folder
+  and a disk's root) runs its own hooks, which can act at session start and
+  rewrite a call after the guard has looked: a Grok thread there starts only
+  on Full, and the guard asks for everything there. Trusted when the process
+  started stays so for its life (the start's plugin passes `trusted` to the
+  guard), so leaving Full stops it even if the folder has left the file since. Grok has no session modes, so nothing else changes with the
+  thread's mode; in its auto mode its classifier still looks first and may
+  refuse a call. Grok adds the hook to a request's title (`— hook '...'
+  asks: ...`), which the card leaves off, and its MCP calls go through
+  `use_tool` naming `<server>__<tool>`: one of the session's own
+  `threadbear__` tools is allowed as it comes, as the MCP server gates it. A
+  rejected call ends Grok's turn (`stopReason: "cancelled"`).
+- **Plan first** uses the agent's plan mode, and the last reply of a turn is
+  proposed as the plan.
+- **The threadbear tools** reach the agent as an MCP server over HTTP on
+  `127.0.0.1` (a port per live session), with a random bearer token in a
+  header; loopback `Host` and no `Origin` required. They go through the same
+  gate as a Codex thread's, so `delete_thread` always asks.
+- **Small jobs** (titles, summaries; `models.run`) run on OpenCode or Grok only when
+  Settings picks a pool with no Claude login in it (never on Cursor, whose read
+  tools can't be turned off), so the built-in `claude`
+  pool never becomes another agent. The agent starts in an empty folder with no
+  MCP servers and every tool denied (Grok: the `threadbear-deny` plugin, whose
+  hook denies every call, reads too), in its read-only mode where it has one;
+  every request it makes is refused, and the prompt goes over stdin, never in
+  its arguments.
+- **Updates.** Threadbear never updates these CLIs by itself, as they have no
+  version feed to compare with: `clis.list` has a row for each, and
+  `clis.update` runs the agent's own updater when asked. `clis.setPolicy` does
+  nothing for them, and `THREADBEAR_CLI_UPDATES=off` turns updating off.
+- **Not offered:** the sandbox (a confined thread is refused), rewind, steering
+  (a message sent during a turn runs next).
 
 ## Notifications (runner to app)
 
@@ -951,6 +1347,7 @@ still `-32602`.)
 | `librarian.updated` | `{ librarian: LibrarianStatus }` sent to every connected client when the librarian's status changes |
 | `connectors.updated` | `{ connectors: ConnectorsStatus }` sent to every connected client when what the Connectors panel would show changes (a service signs out or back in, the gateway stops or starts answering); not when only `checkedAt` moves |
 | `settings.updated` | `{ settings: Settings }` sent to every connected client when a setting or the key changes, and at most once a minute while model calls are adding to the spend |
+| `instructions.updated` | `{ instructions: StandingInstructions }` sent to every connected client when they're saved, or found changed outside Settings |
 | `runner.notice` | `{ level: "info" \| "warning" \| "error", message }`. Also sent straight after the `hello` result for things the client missed (startup problems, a missing `claude` binary) |
 | `runner.updates` | `{ updates: RunnerUpdates }` sent to every connected client when the runner's own update state changes (below). Replaces the one from `hello` |
 
@@ -963,10 +1360,9 @@ updating itself (docs/dev-tools.md, "The runner updating itself").
 ```ts
 type RunnerUpdates = {
   // The runner following main (runner.status's update.state).
-  // available: askBeforeUpdating, and main has something waiting for
-  // runner.installUpdate
   state: "off" | "idle" | "checking" | "available" | "building" | "waiting" | "failed"
   commit?: string       // main's short commit it last saw or is building
+  installCommit?: string // full commit to approve while state is available
   subject?: string      // that commit's subject line
   reason?: string       // off: why; failed: what went wrong
   // Runners that handed over and are still finishing turns (Handovers).
@@ -978,9 +1374,36 @@ type RunnerUpdates = {
   launcherChanged?: true
   // Which of those, in a sentence (for tb status and the Updates panel).
   launcherReason?: string
+  // The checkout this runner follows, whose install-runner.sh a reinstall runs.
+  checkout?: string
+  // What's being done about launcherChanged (runner/src/reinstall.ts). Left
+  // out while nothing is: the app offers Update it (runner.reinstall).
+  // waiting: about to start (auto: the runner does it by itself, the
+  // selfReinstall experiment, rather than because it was asked; from a
+  // runner of 14 Nov, waiting for busy threads);
+  // running: install-runner.sh --stage is going, as a launchd job of its own;
+  // staged: in place, but what's running is still behind until launchd next
+  // starts the job (the Mac restarting); nothing more to do until then;
+  // failed: it stopped, `reason` says why and `logFile` has its output.
+  // A failure is Mike's to look at (Try again); the rest sort themselves out.
+  reinstall?: { state: "waiting" | "running" | "staged" | "failed"; reason?: string; logFile?: string; auto?: true }
+  // Set with launcherChanged by runners whose runner.reinstall stages (from
+  // 15 Nov 2026). Without it the app offers no button and says nothing
+  // about it stopping nothing: the runner of 14 Nov reinstalled once idle.
+  launcherStages?: true
+  // This machine can't follow GitHub's main properly (followOrigin), and the
+  // other runners saying that of themselves, on the main Mac's runner.
+  followProblem?: string
+  // This release's CEF pin is over 14 days behind stable, or the daily
+  // check has failed for 3 days. Also on runner.status as webRuntimeProblem.
+  webRuntimeProblem?: string
+  behindRunners?: { name: string; problem: string }[]
   // Mike's releases, for a fork (below). Left out while off, except on
   // Mike's own runner once it has tagged one.
   upstream?: UpstreamStatus
+  // A fork's own changes to the old Swift app not yet rebuilt in the GPUI
+  // one ("Your changes to the old app", below). Left out while there are none.
+  swiftChanges?: SwiftChanges
 }
 ```
 
@@ -989,10 +1412,56 @@ type RunnerUpdates = {
 A copy of Threadbear that's someone's fork follows Mike's releases
 (`runner/src/upstream.ts`, docs/setup-and-updates.md section 2.3). Every six
 hours, and a couple of minutes after the release is marked good, the runner
-fetches `upstream`'s `release/*` tags into `refs/threadbear/upstream/*` in
-its checkout, and takes the newest that is signed with the key pinned in
-`<home>/upstream-signers` and names itself as the ref it came in as. It
-never changes main: bringing a release in is a thread (docs/bringing-in-updates.md).
+lists `upstream`'s `release/*` tags (`git ls-remote`) and fetches only a
+few of them: tag objects named for a date no later than two days from now,
+the newest 20 from the newest release already kept on (passing over any it
+already found unsigned) and the newest 9 before it, for their notes. They
+go into a folder of their own under `<home>/runner/upstream-fetch`, never
+the checkout: their objects through git's `GIT_OBJECT_DIRECTORY`, with no
+ref of the checkout's changed. They're read and verified there, and only
+one that verifies is copied into the checkout, as
+`refs/threadbear/upstream/<date>`; the newest there is the release. The
+folder is deleted when the check ends, however it ends, so a tag that
+didn't verify, or a fetch cut short, leaves nothing in the checkout. Every
+git command has a deadline (two minutes, five for one that talks to a
+remote) and is stopped with whatever it started, and the check fails and
+says so. A runner from before 7 Nov 2026 fetched every tag into
+`refs/threadbear/upstream-incoming/*`, unchecked; each check deletes
+anything left there. Verified
+means: the tag object is `object`, `type commit`, `tag <the name it came
+in as>` and `tagger` headers, a message, and exactly one SSH signature
+block at the end, with no other armor at the start of any line; and
+`ssh-keygen -Y verify -n git` finds that signature good, over the bytes
+before it, for a principal in `<home>/upstream-signers`. It never uses
+`git verify-tag`, which would hand a PGP or X.509 signature to gpg. Each
+check first (before the fetch, so a failing upstream can't stop it)
+removes any ref in `refs/threadbear/upstream/*` that doesn't verify (a
+runner from before this check fetched straight into it). A tag object over
+1 MB is never read and doesn't verify. Only tag objects
+whose names are a date (`release/YYYY-MM-DD`, as Mike's runner makes
+them), no later than two days from now and no earlier than the newest
+release already kept, are looked at, newest first, stopping at the first
+that verifies, and at most 20 not read before per check, so a flood of
+tags upstream costs a check almost nothing. Each tag object's answer is
+remembered while the runner runs; a read or an ssh-keygen that fails to
+run fails the check instead, and is tried again next time. A name in `refs/threadbear/upstream/*` keeps the tag it verified
+with: a different tag served later under that name is left out and logged. A
+verified tag counts only if its commit is on upstream's `main`, fetched
+with the tags into the same folder (`refs/incoming-main/main` there): a
+release whose commit isn't (a side branch, or a main moved away from it)
+is never kept, and one kept before is passed over. The release keys
+change only through the newest release that counts
+(`runner/src/release-keys.ts`): a key in its commit's
+`scripts/release-signers` that isn't pinned waits a week from when this
+runner first saw it (in `<home>/upstream-keys.json`), and is dropped if
+the key that announced it is revoked first; then it's added to
+`<home>/upstream-signers`. A key in `scripts/release-keys-revoked` is
+taken out at once and kept in `<home>/upstream-revoked`, which
+`ssh-keygen -Y verify` is given with `-r` on every check and which setup
+honours too, but only if that release was signed with the key itself or
+with one pinned after it. `release.commit` is the commit
+the verified tag names, and that is what a bring-in merges. It never
+changes main: bringing a release in is a thread (docs/bringing-in-updates.md).
 
 ```ts
 type UpstreamStatus = {
@@ -1011,6 +1480,9 @@ type UpstreamStatus = {
     // Commits in it with an `Important:` trailer (a security or data fix),
     // and the trailer's text; covered by the tag's signature.
     important?: { commit: string; why: string }[]
+    // Each signed release main does not have, newest first: plain-words
+    // notes, or its commit subjects when it was tagged without notes
+    notes?: { tag: string; lines: string[] }[]
   }
   // Mike's runner (runner.json releases.publish): the last tag it made.
   published?: { tag: string; at: string }
@@ -1039,8 +1511,55 @@ since the last release) and pushes it to origin, when there's no tag for
 today, main has moved since the last one, main's tip is an hour old, and the
 runner it's running is main's runner/, marked good and up for an hour.
 
+### Your changes to the old app
+
+Someone's fork may have changed the Swift Mac app (`app/`, `dock/`) before
+it froze. The GPUI app is different code, so those changes can only be
+rebuilt in `desktop/`, not copied (`runner/src/swift-changes.ts`).
+
+Theirs means a commit on the checkout's `main` that touches `app/` or
+`dock/` outside what the GPUI app still uses from there
+(`scripts/swift-freeze.sh --gpui-shared`), isn't a merge, isn't reachable
+from upstream (`refs/threadbear/upstream/*` and `refs/remotes/upstream/main`),
+and doesn't share its author, author date and subject with one of
+upstream's (a cherry-pick of Mike's, or a fix of theirs he took). In a copy
+whose `origin` is mikecann/threadbear, or with nothing of upstream's to
+compare with, it's `off` and finds nothing. A change is done once a commit
+on `main` that upstream doesn't have carries a `Ports: <commit>` trailer
+naming it (seven or more hex digits), or once it's dismissed.
+
+```ts
+type SwiftChanges = {
+  state: "off" | "ready" | "failed"
+  reason?: string     // off and failed: why
+  checkout?: string
+  changes: {          // newest first, at most 100
+    commit: string; short: string; subject: string
+    date: string      // the committer's, ISO
+    files: string[]   // its files in app/ and dock/, at most 12
+    moreFiles?: number
+    threadId?: string // an open thread rebuilding it
+  }[]
+}
+```
+
+The first `hello` from `client: "threadbear-desktop"` on a runner looks,
+once (`<home>/runner/swift-changes.json` records it): when there are
+changes it starts one thread in the checkout, titled "Bring your changes
+to the new app", `startedBy` `{ kind: "runner", label: "Threadbear" }`, on
+the install's default mode, that says in plain words what they changed and
+asks before rebuilding anything. Later hellos look again (at most once a
+minute), as do an hourly timer and each check for Mike's releases.
+
+| Request | Params | Result |
+|---|---|---|
+| `swiftChanges.list` | `{}` | `{ swiftChanges: SwiftChanges }`, after looking again |
+| `swiftChanges.port` | `{ commit }` | `{ threadId, thread?: ThreadSummary, swiftChanges }`: starts a thread to rebuild that one change, or returns the open one already on it. `thread` is its summary, so a client can open it before `threads.updated` reaches it. `-32602` for a commit not on the list |
+| `swiftChanges.dismiss` | `{ commit, undo?: true }` | `{ swiftChanges }`: leaves it off the list from now on, or with `undo` puts it back |
+
 "Pending" for a client means `building`, `waiting`, any `oldRunners`, or
-`launcherChanged`; `failed` is worth a look too. `waiting` is brief once
+`launcherChanged`; `failed` is worth a look too, and `followProblem` or
+`behindRunners` want someone (nothing fixes those by itself). `waiting` is brief once
 handovers are on: the release is built and the switch starts as soon as
 the restart is asked for.
 
@@ -1115,14 +1634,29 @@ the restart is asked for.
 
 ### App restarts
 
+The Swift app treats `askBeforeUpdating` as a request to keep a staged build waiting until the user picks Restart to Update or quits. The setting comes from `settings.get` and `settings.updated`. Only the owner can change it through `settings.update`.
+
+The GPUI app waits until main's `desktop/` tree has stayed the same for ten
+minutes before requesting an update build. Landings outside that tree do not
+restart the wait. It observes changes during a build too, keeps one build
+at a time, lets a staged version go in before building another, and considers
+only the latest tree afterwards. Automatic remote update builds try both
+host leases without queueing; a busy host or a live
+measurement waiter defers the update until a later look. A build already
+running keeps its leases until its work and cleanup finish. Only
+`updateBuildHosts` can supply the binaries, as before.
+
 An agent that changed the Mac app lands it; the app restarts onto the new
 build by itself once Mike leaves it idle, or sooner if he picks Restart to
 Update. The agent wants to know when it has, to check the change in the
 running app. The app's `hello` carries its `build` (`commit`, `short`, and
-`tree`, the app/ and dock/ trees as `BuildInfo.appTree`; a dev build sends
-none, and only `client: "threadbear-mac"` counts). The runner keeps the
-last build it saw and the threads waiting, in `app-restart.json` in the
-data dir, so both outlast its own restarts.
+`tree`: the Swift app's app/ and dock/ trees as `BuildInfo.appTree`, the
+GPUI app's desktop/ tree from its bundle's build.json; a dev build sends
+none). Only `client: "threadbear-mac"` and `"threadbear-desktop"` count,
+each followed on its own, so one reconnecting on the build it had isn't the
+other restarting. The runner keeps the last build it saw of each and the
+threads waiting, in `app-restart.json` in the data dir, so both outlast its
+own restarts.
 
 - `wait_for_app_restart` (`{ text? }`) puts the calling thread on the list,
   remembering the build running then. Asking again replaces its request.
@@ -1131,13 +1665,16 @@ data dir, so both outlast its own restarts.
   the list, and its reply says so. So does a completed turn whose
   closing "What I need from you" says it, for when end_turn was refused
   and the asks ended up in the reply's text.
-- When the app says `hello` with a `tree` other than the one a thread
-  remembered, that thread gets a `system.note` "Threadbear app restarted:
-  <old short> to <new short>" and a message with `origin: "runner"`: "The
+- When an app says `hello` with a `tree` other than the one a thread
+  remembered for that app, that thread gets a `system.note` "Threadbear app
+  restarted: <old short> to <new short>" ("Threadbear GPUI app" for the
+  GPUI app's) and a message with `origin: "runner"`: "The
   Threadbear app has restarted onto <short> (<commit>), as you asked to
   hear." and its `text`, or "Check your change in the running app.". Then
   it's off the list. The same build again (the app reconnecting to a
-  restarted runner) changes nothing.
+  restarted runner) changes nothing. A thread that remembered only one app's
+  build waits for that app: the other's first `build` isn't a restart of it.
+  One that remembered neither (no app had said) takes either.
 - An archived thread, or a request more than a day old, gets only the
   note, saying why.
 - A thread still finishing a turn on a draining runner (Handovers) stays
@@ -1170,6 +1707,29 @@ restart wait for busy threads. It hands over instead:
   draining runner's `thread.updated`, `thread.event`, `thread.deleted` and
   `runner.notice` come through the primary. `threads.list`,
   `threads.search` and `hello` include kept threads.
+- The draining runner's sync stops at the handover, and the primary only
+  hears its events from then on. So the primary's sync starts listening
+  but holds its writes while it asks the draining runners for the cards
+  nothing has answered on each kept thread, every thread at once
+  (`drain.openCards { threadId }` → `{ events }`, the thread's open request
+  events oldest first, worked out from its whole log there a chunk at a
+  time, so no log crosses the connection; `moved` for a thread it no
+  longer keeps), within 5 seconds: a thread not read in time, or not at
+  all, costs only that thread its card, not the others or the
+  startup. A runner from before `drain.openCards` answers it "method not
+  found", and its logs are read instead, a thread at a time so only one
+  page is out on the connection (`threads.events`, a page at a time from
+  the end). It puts them back on
+  the thread's row and marks every thread it read, then writes
+  (`Peers.openCards`, `ConvexSync.seedCards`, `release`). A card asked for
+  or answered on the draining runner later reaches the row with the
+  `thread.updated` that follows it, written straight away even while the
+  sync settles, never from the summary it had before (which may say
+  idle). Without this the row went up with no card while the thread still
+  waited on one: another Mac's view takes a card gone from the row as
+  answered, so the thread sat in the inbox needing Mike with nothing to
+  answer (13 Nov 2026, a cloud runner's request to start a thread on the
+  main Mac).
 - A kept thread moves across once nothing would be cut short: no turn,
   approval or question, background work or wake grace. Background shells
   and monitors hold it for 4 hours after its last turn at most (a dev
@@ -1191,9 +1751,21 @@ restart wait for busy threads. It hands over instead:
   nothing, the draining runner exits.
 - A request for a thread the draining runner has already let go answers
   `-32030` ("moved"), and the primary handles it itself.
+- It lets the idle threads go before it stops listening on the runner's
+  port, so for those few seconds a client's request about one of them
+  there answers `-32020` "The runner is handing over to a new one; try
+  again in a moment." rather than "Thread not found". The Mac app sends a
+  `threads.send` or `threads.update` (archive included) turned away like
+  that (or with "Thread not found" from an older runner, while a restart
+  is on) again once it's connected to the new runner, and holds back any
+  it makes meanwhile until those have gone, so they land in the order
+  they were made.
 - The threadbear tools in a kept thread's session reach the primary over
   the runner's port for anything about other threads, its schedules and
-  its projects.
+  its projects. A lookup of one thread there is `threads.list` with `ids`:
+  `list_schedules` looks up every schedule's thread at once, and when each
+  lookup listed every thread (2.8 MB with 931) the answers piled up past
+  the primary's 32 MB limit and it closed the link (7 Nov).
 - Projects belong to the primary, which owns `projects.json`. A kept
   thread's project tools read and change them there with
   `drain.projects { op, args }`: `op` is the `Projects` call the tool
@@ -1229,7 +1801,8 @@ restart wait for busy threads. It hands over instead:
 - The runner's notice when it hands over starts "The runner is restarting
   onto a new release", which clients already read as a restart under way.
 
-The methods between runners (`drain.hello`, `drain.stop`) and
+The methods between runners (`drain.hello`, `drain.openCards`,
+`drain.stop`) and
 `drain.handedOver`, `drain.usage` and `drain.projects` are for runners only.
 
 ### Stopped background work
@@ -1274,7 +1847,19 @@ one doesn't count. It's left alone until its own `--timeout` (20 minutes
 when not given) plus 5 minutes has passed since that process started
 (ps's etime), and judged as usual after that, as it should have exited
 by itself by then. The first wait the check sees sets that deadline for
-the job, so a loop that keeps starting new handoffs can't put it off. Codex's background terminals leave no files,
+the job, so a loop that keeps starting new handoffs can't put it off. A
+shell with a `tb land` process under it (`node …/tb land`, not a shell
+that only names it) is left alone the same way, for three hours from when
+that process started: it sits silent with no CPU while it waits its turn
+for the landing lock, or while its check runs on another machine, and
+stopping one sends it to the back of the line and throws away the group
+check it was running (13 Nov: a dozen threads were told theirs looked
+stuck, and nothing landed for 35 minutes). That's asked at every look
+rather than kept: once the landing has gone, what's left is judged as
+usual, and the three hours count from the first landing seen under the
+job. A quiet shell beside one (a loop polling the landing's log) is still
+told, as nothing ties the two together, with a line saying a `tb land`
+in the thread is still going and to leave it running. Codex's background terminals leave no files,
 so Codex threads aren't looked at.
 
 The thread gets one message from the runner (origin `runner`) listing
@@ -1413,6 +1998,69 @@ older runner's `openRouterKey`, `dailyBudgetUsd`, `spentTodayUsd` and
   private folder, timed out, error), and the feature falls back to what
   it did before there was a model to ask.
 
+## Standing instructions
+
+`runner/src/instructions.ts`. After Wayne Sutton's PR (7 Nov 2026); an
+experiment until 11 Nov, standard since. Text Mike writes in Settings > General, given
+to every session on every login, Claude and Codex alike, which a login's
+`CLAUDE.md` or `AGENTS.md` can't do.
+
+```ts
+type StandingInstructions = {
+  text: string    // what's saved, up to 20,000 characters; "" for none
+  outside?: true  // instructions.md isn't what Settings last saved, so no
+                  // agent is given it. `text` is what the file holds now
+                  // ("" if it's gone or can't be read), to read and decide
+}
+```
+
+- **Who's told.** A fresh session gets them first in its instructions
+  (Claude's appended system prompt, Codex's developer instructions). A live
+  or resumed one is told a change once, before Mike's next message that isn't
+  a command, sent into a running turn too, as a resumed Claude session keeps
+  its first system prompt, and the thread gets a `system.note` saying so.
+  `instructionsTold` on the thread record is the hash it last heard (`cleared`
+  once told they've gone; `rewound` when what it holds isn't known, so the next
+  message says what's current: after going back in the session, Claude's
+  `/clear`, a session id already in use, or a turn that didn't complete after
+  news went out in it), set once the CLI has taken the message, and absent while
+  it has never held any. With nothing ever set, nothing is added and the field isn't written.
+- **Where.** `instructions.md` in the data dir, and beside it
+  `instructions.sig`: the hex HMAC-SHA-256 of the file's bytes, after the line
+  `threadbear-standing-instructions-v1`, keyed by the runner's RPC token as
+  it was when the runner started, never the file read again.
+- **Only `instructions.set` makes them count.** They reach every future
+  session in every folder, Ask and Auto threads included, so a thread that can
+  write a file mustn't be able to brief all the others. Each read is one read
+  of the file, checked against the signature, and what's given is those bytes.
+  A file that doesn't match, a signature or file that's missing while the
+  other is there, a link, a FIFO or a file over 64 KB gives nothing, and
+  `outside` says so. The runner says it once per version with a `runner.notice`
+  (`warning`, and after `hello` while it lasts) and `instructions.updated`, and
+  live sessions hear they no longer apply. Nothing comes back until Mike saves
+  in Settings, which sends the text on his screen, not "trust the file". That
+  text stays as it was while he reads, with a button for a newer version, so
+  a file changed while he reads isn't what gets signed.
+- **Agent edits.** Both files are in the data dir, so outside Full access an
+  Edit, MultiEdit, Write or Codex patch of either always asks, with no "Always
+  allow" ("Agent writes that run as code"). A shell write that gets past Auto's
+  classifier, or any write on Full access, trips the signature instead.
+- **Who can call it.** Only a client holding the runner's token. The agent
+  tools have no such method, and neither the backend nor another runner can
+  reach it: `relay.ts` and `sync.ts` pass only the methods they list.
+- **The limit.** Writing them takes the runner's token, however it's done. A
+  Full access agent runs as Mike, so one that sets out to can read
+  `secrets/runner-token` and call `instructions.set` or sign a file, as it can
+  call `patches.trust`. That's the line Full access already draws: this stops
+  a write that leaves the credential alone, and makes anything else a deliberate
+  act against it. Replacing `secrets/runner-token` needs no read of the old one,
+  and picks the key from the runner's next start (the app reads the new token
+  when it reconnects, so nothing asks). The same replacement hands over all of
+  the runner's RPC, which isn't special to this. Nor does it stop an older signed
+  pair being put back: those are Mike's own words from before. And news told by
+  message, not in a fresh session's instructions, can fade in a compaction, as a
+  project's joined line can.
+
 ## Explain
 
 Mike can select words in a thread's transcript and pick Explain from the
@@ -1447,6 +2095,18 @@ time, a topic, or both:
   unread, with a `system.note` saying where ("Woke up: you talked about
   woodworking in "Router table jig"."). A topic with no time has the far-off
   `snoozedUntil`; with one, whichever comes first wakes it.
+
+The thread's own agent can ask the same in end_turn's snooze ("until the
+GPUI app replaces the Swift app"). Then the model is told it's an agent
+waiting for something to happen, and a topic is that thing said as done
+("the GPUI app has replaced the Swift app"). The runner keeps who asked
+(`by: 'agent'`, never in a `ThreadSummary`), the librarian's look lists
+those separately and wakes one only when the looked-at thread shows it has
+happened, not when it's planned or talked about, and the thread wakes
+("Woke up: to check whether …, from "GPUI Port Coordinator".") with a
+runner message giving the agent a turn to check for itself and snooze again
+with the same words if it hasn't. That message names the other thread's id
+only when send_message would let it without a card.
 
 The thread gets a `system.note` saying what was worked out ("Hibernating
 until Saturday 31 October, 9 am. You said "at the weekend"."). A model
@@ -1504,6 +2164,70 @@ type UsageStats = {
 - A draining runner (Handovers) keeps neither file: both are the new
   runner's to write.
 
+## Sandboxed threads
+
+An experiment (6 Nov 2026, runner/src/sandbox.ts), off unless a runner's
+`runner.json` has `sandbox: { folders: ["~/sandboxed"], image: "threadbear-sandbox",
+docker?: "docker" }`. A Claude thread whose folder is under one of `folders`
+runs its CLI inside `docker run -i --rm --init` from `image`, as the runner's
+own user, with only these mounted in, each at the same path as on the
+machine: the thread's folder and the login's config folder (plus
+`~/.claude.json` for the default login), read-write; the CLI's real file and
+any other path it's handed as an argument, read-only. Nothing else of the
+machine is there (the runner, its data folder and secrets, other repos), so
+an agent with full access can change only its own folder. The runner, its
+transcripts, Convex sync, pools and schedules don't change, and the
+threadbear tools and hooks reach the CLI over its stdin and stdout as
+always. Model and command probes, and Codex threads, run as before. The
+login's config folder is mounted read-write, and the same login's threads
+outside the sandbox read it: give sandboxed threads a login of their own.
+
+Its environment is an allowlist, not the runner's (`sandboxEnvAllowed`):
+the login's config folder, the Claude Code and Agent SDK settings the
+runner and the SDK set, each by name (`CLAUDE_CODE_ENTRYPOINT`,
+`CLAUDE_CODE_TERMINAL_MCP_TOOLS`, `CLAUDE_AGENT_SDK_VERSION`...; never a
+whole prefix, as some `CLAUDE_CODE_*` settings carry secrets), the model
+(`ANTHROPIC_MODEL` and its defaults), the thread's id and the runner's
+version, and the locale and terminal (`LANG`, `LC_*`, `TERM`, `TZ`).
+A name that reads like a credential, a socket, a proxy or an address
+(`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `CERT`, `SOCK`, `PROXY`,
+`URL`...) stays out even if listed, so the CLI in the sandbox
+signs in from its login's folder, never from `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN`, and `THREADBEAR_THREAD_KEY` never goes in.
+Cloud, GitHub, signing and API keys, `SSH_AUTH_SOCK` and proxies in the
+runner's environment aren't there. `PATH`, `HOME`, `TMPDIR` and the
+user are the container's own. The container's network is Docker's
+default: open, as Claude itself needs to reach its API. Confinement
+covers the machine's files and secrets, not what the agent sends out.
+
+A thread that starts in a sandbox folder, or that a sandboxed thread's
+agent starts in one, is shut in it (`confined` on its record): it never
+starts outside a sandbox again, so a link put in its folder's place, a
+worktree outside, or a Codex login (Codex doesn't run in it) stop it with a
+note rather than run it on the machine; the `docker run` checks the folder
+it mounts once more. Only a move Mike makes (`threads.update` from the app
+or `tb`) or allows on a card takes it out. A thread started from a confined
+one (its `startedBy.threadId`) is confined too, whoever starts it, unless
+Mike allowed otherwise: a create_thread card he said yes to, or his press of
+a button he allowed (the runner passes `unconfine: true` on
+`threads.create` then; the caller gate takes it out of a thread's own call).
+So it can't start where it couldn't be shut in: a folder outside a sandbox
+or a Codex login is refused. A review by another lab of a confined thread
+runs confined, on a login that can (Claude), or isn't done, with a note
+saying why. Its agent counts as restricted
+for the threadbear tools however its mode is set ("Tools for agents",
+"Raising access"), and what it writes in its folder is never trusted as
+written: its patches and Claude settings wait for Mike in Patches, as the
+runner and the Mac app would run them outside the sandbox.
+
+The container lasts as long as the CLI: when the runner stops a thread's
+CLI (idle, a restart, interrupt), the container is killed with it, and the
+next message starts a new one that resumes the session from the login's
+config folder. Anything outside the mounts doesn't survive that, like an
+installed package or a running server. The image needs the tools agents
+run (git, ripgrep, Node, Python); a worktree whose git folder is elsewhere
+isn't mounted yet.
+
 ## Pools
 
 A pool is a named, ordered list of logins, of any provider. Mike picks a
@@ -1524,7 +2248,17 @@ thread to another login when the one it's on runs out of room.
   email (`members: [{ provider, email }]`), since login ids are each
   runner's own (`claude-main` is a different login on each machine); a
   login with no email known is named by `{ provider, runnerId, accountId }`
-  and only counts on that runner. Each runner turns the list into its own
+  and only counts on that runner. Two logins of one provider on a runner
+  can share an email (two config folders signed in to one account), so
+  from backend API 75 a member saved from one of those carries both,
+  `{ provider, email, runnerId, accountId }`: its own runner takes it by
+  id (by email if that login has gone), and every other runner by email,
+  as usual. `sync:pools` gives another runner's key such a member without
+  the ids. Before 75 the runner sends the email alone, as the older
+  backend hid any member with a runner id from other runners' keys; a
+  list saved then still reads, by email. A save on another runner keeps a
+  pinned member as it was while that runner's pool still has the login it
+  matches by email. Each runner turns the list into its own
   `Pool[]`, with `accountIds` its logins that match, in member order, and
   leaves out a pool none of its logins are in. `pools.list`, `hello` and
   `pools.updated` carry that, so clients see no difference. `pools.save`
@@ -1547,7 +2281,12 @@ thread to another login when the one it's on runs out of room.
   window, and `usage.source` is `"shared"` when another runner's was the
   newest. A shared reading Token Stats called stale is left out, and one
   that says `blocked`, taken after this runner last read the login,
-  blocks it here too until a window at its limit resets.
+  blocks it here too until a window at its limit resets. Only readings
+  marked `byOwnerKey` (backend API 53) count, the ones the main Mac's key
+  wrote; a runner key's go to nobody, and a runner takes no unmarked one
+  (all of them, from an older backend). Which logins a runner key's
+  runner gets them for is the owner's word (Runner keys, "Shared
+  logins").
 - **New threads.** A `threads.create` without `accountId` picks the pool:
   `poolId` if given, else the pool whose `folders` holds `cwd` (the
   longest match), else `defaults.poolId` (`runner.json`'s, the pool last
@@ -1566,7 +2305,7 @@ thread to another login when the one it's on runs out of room.
   reset known (or one already past) come after those with one, and a
   login with room unknown after those with room known.
 - **OK to run on.** A login is OK when it isn't blocked and its room (the
-  tighter of the 5-hour and weekly windows) is at least 10%, or its usage
+  tighter of the 5-hour and weekly windows) is at least 1%, or its usage
   isn't known.
 - **Before a turn** (a send, a queued message, a schedule): if the thread's
   login isn't OK, or isn't in its pool any more, it moves first. A thread
@@ -1584,15 +2323,36 @@ thread to another login when the one it's on runs out of room.
   at its limit resets, or 30 minutes if no reset is known), moves, and
   sends a runner-origin message: "Your last login hit its usage limit
   partway through that turn, so this thread has moved to another one.
-  Carry on from where you left off." Only once per turn: if that carry-on
-  turn hits the limit too, the thread waits rather than move again.
+  Carry on from where you left off." If that carry-on turn hits the limit
+  too, it moves on again while another login has room (since 12 Nov 2026;
+  it used to wait after one move). It can't loop: each login that runs dry
+  stays blocked until its window resets.
 - **Waiting.** When nothing in the pool has room the thread gets
   `waitingForRoom: { until, accountId? }`: the earliest time one of the
   pool's logins is back, plus a minute (30 minutes from now if no reset
   time is known). At `until` it looks again: if a login has room it moves
-  there if need be and carries on by itself; if not, it waits again. Any
+  there if need be and carries on by itself; if not, it waits again. It
+  also looks again, and stops waiting early, whenever the logins, their
+  usage readings or the pools change, and when a thread comes over from
+  another runner: `until` is only a guess from what the runner knew then
+  (12 Nov 2026: a draining runner that had started before a new login
+  joined the pool set a wait though that login had 81% left). Any
   message that starts a turn ends the wait (and goes through the before-a-
   turn check). The wait is kept in `thread.json`, so it survives a restart.
+- **A pinned thread at its limit** (since 10 Nov 2026). A thread with no
+  pool never moves, but a turn of its that ends `failed` with `errorKind:
+  "usageLimit"` waits the same way for its own login: `waitingForRoom: {
+  until, accountId }` with its login's id, `until` the reset of the window
+  at its limit plus a minute (30 minutes from now if none is known), with a
+  `system.note`. At `until` it carries on with the "has room again"
+  message if its login has room, and waits again if not. Its login isn't
+  marked blocked by this.
+- **Carrying on by itself is Mike's to turn off**, per thread:
+  `threads.update { carryOnAtReset: false }` ends any wait for room (with
+  a note) and stops later limits starting one; pool moves to a login with
+  room still happen. The summary has `carryOnAtReset: false` while it's
+  off. `true` turns it back on and, if the thread's last turn stopped at
+  the limit and nothing has started since, starts the wait then.
 - **A turn that lost the network.** Not only pool threads: any turn
   that ends `failed` with `errorKind: "network"` (the CLI couldn't reach
   the API at all, after its own retries: DNS, no route, a dropped or
@@ -1600,7 +2360,9 @@ thread to another login when the one it's on runs out of room.
   to the API partway through that turn. This thread carries on by itself
   once it's back."). The runner probes the provider's API host (a TCP
   connection to api.anthropic.com or chatgpt.com on 443, or a CONNECT
-  through `HTTPS_PROXY`) 5, 10, 20, 40 seconds apart and then every
+  through `HTTPS_PROXY`, over TLS with its certificate checked when that's
+  an `https://` URL; each probe gets 5 seconds in all and reads at most
+  1 KB of the proxy's answer) 5, 10, 20, 40 seconds apart and then every
   minute, and once it answers sends a runner-origin message: "The
   connection to the API dropped partway through that turn and is back
   now. Carry on from where you left off." A carry-on that can't get
@@ -1612,9 +2374,9 @@ thread to another login when the one it's on runs out of room.
   so it survives a restart. Other failures never
   retry by themselves.
 - **Moves in the transcript.** Each move and wait is a `system.note`:
-  "Moved to mike@gangbusters.io: mike.cann@gmail.com hit its 5-hour limit,
+  "Moved to mike@example.org: mike@example.net hit its 5-hour limit,
   back at 6:10 pm." or "Every login in Claude is out of room. Carrying on
-  at 5:00 am when mike@cannstudios.com is back."
+  at 5:00 am when mike@studio.example is back."
 - **Claude to Claude.** A move between two Claude logins copies the
   session's transcript from the old login's `projects/` folder to the new
   one's and resumes it there, so nothing is lost (a real e2e checks the
@@ -1638,8 +2400,10 @@ where the cursor is (where it was dropped, for a drop), drawn as a chip
 with the picture's thumbnail, and his bubble draws the markers as chips
 too. The pictures still show over the text, as before. The iPhone
 app's composer does the same with photos pasted, taken or chosen, and
-its bubbles draw any `[Picture N]` as a chip with the photo symbol, as
-the phone isn't given a message's pictures. The runner sends pictures pasted
+its bubbles draw any `[Picture N]` as a chip with the photo symbol. From
+8 Nov 2026 the phone also draws the pictures the runner sent up (below)
+over the bubble, and drops the runner's "[2 pictures]" line once every
+picture it counts is there (ThreadPictures.words). The runner sends pictures pasted
 into a message to the backend as they're sent, unless `sync.pastedPictures` is
 false in `runner.json`, each with `src` `picture:N`; the website draws them in
 place of the marker, and a chip where one didn't go up. An ask's
@@ -1658,6 +2422,114 @@ order.
 
 An older runner hands the agent the markers as words, with every picture
 before them; an older app shows them as words.
+
+## Queued calls
+
+Claude Code asks about one tool call at a time, and only asks about the
+next once the last is answered. A reply with eight edits that all ask
+meant eight cards in a row, each taking the last one's place half a
+second after Allow, which looked like the same card coming back (Mike,
+8 Nov 2026). So one card shows them all.
+
+- **What's queued.** While a card waits for the agent's own call, the
+  runner lists the calls that came after it in the same reply, have no
+  result yet and are expected to ask: in Ask mode edits, writes,
+  commands, web fetches and other servers' tools; in Auto mode only
+  edits of files that run as code; in Full only tools that always ask.
+  The threadbear tools that never ask, questions and plans are never
+  queued, nor is a call too long for a card. `approval.queued` carries
+  the list, and again whenever a call joins it (they stream in while the
+  card waits). Claude only: Codex asks about its own calls one at a time.
+- **Answering.** `approvals.respond` with `queued` answers them in the
+  same click. The card's own call takes `decision`; each queued one its
+  entry, `allow` or `deny`. A queued call left out of `queued` asks with
+  a card of its own when its turn comes, as before. A card with a queue
+  offers no Always allow for the queue: only the card's own call can
+  make a rule.
+- **When the call comes up.** An allowed one goes through with no card.
+  A denied one is refused before it runs (a PreToolUse hook, so even a
+  call that wouldn't have asked, an allow rule's or Auto's classifier's,
+  doesn't run), and the agent is told Mike denied it.
+- **Other clients.** The phone and another Mac's view of the runner
+  don't get the list: they answer the card's own call, and the rest ask
+  one by one.
+- **Never on a start request.** Another runner's request for a thread
+  (`threadbear.start_thread`, "Asking another runner") always shows as
+  this Mac's runner read it, and is answered with `requests.answer`
+  alone. The app ignores an `approval.queued` for that card, and leaves
+  any such call out of another card's list (it asks with its own card),
+  as both come from the runner that owns the thread, which may be one
+  the app doesn't trust with this Mac. For the same reason one approval
+  id is one card: an `approval.requested` under an id the app already
+  shows replaces that card while it waits, unless it's a start request,
+  and changes nothing once it's answered.
+
+## Plan first
+
+`permissionMode: "plan"` ("Plan first" in the composer's permission menu)
+has the agent read and plan, and change nothing until Mike approves its
+plan. Mike picked a plan card in the transcript from mockups (6 Nov), for
+Ayush's "Plan View UI".
+
+- **The mode.** Claude runs in the CLI's own plan mode. Codex gets the
+  plan collaboration mode on `turn/start` (experimental API) with the
+  read-only sandbox, and `default` once on the turn after it leaves.
+  Choosing `plan` in `threads.update` remembers the mode the thread had
+  (`modeBeforePlan`); approving the plan goes back to it (`full` if none).
+- **The plan.** `plan.proposed { itemId, text }` when the agent puts its
+  plan: Claude's `ExitPlanMode` call (its `itemId`, and an
+  `approval.requested` with that `itemId` follows, with `allow` and `deny`
+  only), or Codex's `plan` item, which ends its turn. A newer plan sends
+  one still waiting back.
+- **Go ahead.** `plans.approve`, or `allow` on Claude's approval from
+  anywhere (Return in an empty composer, the phone): the thread leaves plan
+  mode and `plan.resolved` says `go`. Claude's call goes ahead in the same
+  turn, its answer switching the CLI's mode. With no call waiting (Codex,
+  or Claude's after a restart expired it) the runner switches the mode and
+  sends "Go ahead with the plan." as Mike.
+- **Send back.** Anything Mike writes while a plan waits, or `deny` on its
+  approval: `plan.resolved` says `revise`, the thread stays in plan mode,
+  and the agent gets his words (Claude's call is declined first, as any
+  card is when he writes). The app's Send back just puts him in the
+  composer.
+- **The card.** The Mac app draws the plan as one card with Go ahead and
+  Send back, and no separate approval card. Once approved, the steps the
+  agent then works through (`plan.updated`, in the turn that goes ahead)
+  fill that same card as its checklist, the plan behind Show plan. Clients
+  that don't know these events still see Claude's approval as an ordinary
+  one ("Finish the plan"). A thread on another Mac (Other runners'
+  threads) shows its plan card too: `relay:remoteMessages` says which rows
+  are plans (backend API 76), the relay sends each as `plan.proposed`
+  (Claude's card for it with that `itemId`, so it folds into the plan),
+  and `plan.resolved` from the plan's row: that runner's sync sends the
+  row again with `planDecision` (`go` or `revise`) once it's resolved
+  (API 76), and a newer plan sends an older one back. Nothing is guessed
+  from the rows after it (a denied plan's revision reads files too, and a
+  schedule's message isn't Mike's answer). The relay reads a plan it still
+  holds as waiting again once the live tail has moved past it. A plan
+  resolved before the runner had this (12 Nov 2026) has no decision on its
+  row, so another Mac shows it waiting until a newer plan follows it. It can't take `plans.approve`
+  yet, so the Mac offers only Send back there; writing to it still works.
+- **On the phone.** Sync sends each `plan.proposed` as a message row with
+  `plan: true` (backend API 72): the whole plan, scrubbed as a reply is,
+  up to 24,000 characters. The iPhone app draws it as a plan card that
+  opens the plan in a sheet (Copy, and Share as a `.md` file), and Claude's
+  `ExitPlanMode` card as "The plan is ready" with Read plan. That card's
+  `planSeq` is the seq of the plan row it waits on, as the card can reach
+  the phone before the row: the phone pairs the card with that row only,
+  never just the newest plan. Go ahead would be `allow` on that card, but
+  `remoteCardShowsAll` never passes `ExitPlanMode` (the card shows the
+  plan's title, and Go ahead starts on all of it), so the runner offers
+  only Deny there and Go ahead stays on the Mac; the phone shows its
+  button only where the card offers Allow. The sheet's Send back is a
+  message, which sends the plan back as anything Mike writes does, and
+  only from the plan the waiting card names. phone:thread reads at most
+  4 MB of rows an old phone paged in (`PAGED_BYTES`). A Codex plan has
+  no card, so the phone only sends it back. The website shows it as a reply
+  kept out of the turn's fold, and another Mac (Other runners' threads) as
+  an ordinary reply. An older backend gets the plan as an ordinary reply. A runner key
+  other than the main Mac's may write a plan row up to 80,000 bytes
+  (`planMessage` in convex/sync.ts), against 10,000 for other messages.
 
 ## Slash commands
 
@@ -1699,7 +2571,12 @@ wait for the next message).
 and folder, with Claude's terminal-only ones left out. Claude's come from
 the live session's `supportedCommands()`, or a CLI started with no prompt
 in the folder (a second or two); Codex's are its `skills/list`. Cached for
-ten minutes per login and folder.
+ten minutes per login and folder. `folders.commands` gives the same list
+for a new thread's box, before there's a thread, from the login, folder
+and permission mode it would start with, and shares that cache. The phone asks for the same list through
+the backend: a `slashCommands` command (API 62, docs/convex-backend.md,
+`phone:slashCommands`), which the runner answers with this list as the
+command's result.
 
 ```ts
 type SlashCommand = {
@@ -1707,8 +2584,74 @@ type SlashCommand = {
   description?: string;
   argumentHint?: string;     // "[model]", "<file>"
   source: 'threadbear' | 'cli' | 'skill';  // the CLI's own, or Mike's or the folder's
+  aliases?: string[];        // other names that run it ("cost", "stats" for /usage)
+  // Where it was defined: 'user' (the login's own), 'project' (the
+  // folder's), 'plugin' (with `plugin` naming it), 'claude.ai' (synced
+  // from claude.ai), 'system' (the CLI's bundled ones). Absent: unknown.
+  scope?: string;
+  plugin?: string;
+  path?: string;             // its file on the runner's machine, when found
+  // Its frontmatter says `disable-model-invocation: true`: it runs only as
+  // the start of a message. Named partway through one, the agent can't run
+  // it, so the picker leaves it out there. Absent: unknown, or it can.
+  userOnly?: boolean;
 };
 ```
+
+Claude's CLI says where a command came from only as a tag at the end of
+its description ("(user)", "(project)", "(claude.ai sync)", or a plugin's
+name); the runner takes the tag off the description, sets `scope`, and
+looks for the file: `skills/<name>/SKILL.md`, then `commands/<name>.md`
+(a `:` in the name is a folder), under the login's config folder for
+`user` and the thread's folder's `.claude` for `project`. Codex's
+`skills/list` gives the path and scope itself (`repo` is `project`).
+
+## Context breakdown
+
+The composer's context ring shows `contextTokens` out of `contextWindow`.
+Its popover also shows what fills that context, as Claude's `/context`
+does: `threads.contextUsage`, asked when the popover opens and when its
+refresh button is clicked, never on a timer.
+
+```ts
+type ContextUsage = {
+  at: string;          // when Claude answered
+  model?: string;
+  totalTokens: number; // in the window now
+  maxTokens: number;   // the window it's measured against
+  categories: {
+    id?: string;       // 'messages', 'memory_files', 'skills', 'custom_agents',
+                       // 'system_tools', 'system_prompt', 'mcp_instructions',
+                       // 'mcp_tools', 'autocompact_buffer', 'compact_buffer',
+                       // 'free_space', 'mcp_tools_deferred',
+                       // 'system_tools_deferred'; a later CLI may add more,
+                       // and one that predates ids sends none
+    name: string;      // the CLI's own words for the row
+    tokens: number;
+    kind: string;      // 'used' (in the window), 'buffer' (kept free for
+                       // compacting), 'free', 'deferred' (tool schemas kept
+                       // out of the window until loaded: not counted)
+  }[];
+};
+```
+
+The runner asks the thread's live Claude CLI (the Agent SDK's
+`getContextUsage`, which counts each row with the token-count API and runs
+no turn) and keeps the answer in the thread's `thread.json`. `live` says
+whether the thread has a running CLI to ask. Without one (an idle CLI stops
+after 30 minutes and is resumed by the next message), the answer is the
+kept breakdown with its `at`, or no `usage`; no CLI is started for it.
+A kept breakdown belongs to the native session it was asked of, so after
+`/clear`, a move to another login or provider, or an edit that cuts the
+conversation back, it's gone. When the CLI fails to
+answer (20 seconds), `note` says so and `usage` is the kept one. Codex
+says nothing like this: `{ live: false }`. Another runner's thread through
+the backend is refused (`-32000`, the relay doesn't carry it), and the app
+shows the totals only.
+
+Both sides ignore fields they don't know; the app leaves out a row whose
+`kind` it doesn't know, and draws a row whose `id` it doesn't know in grey
+after the ones it does.
 
 ## Editing a message
 
@@ -1785,6 +2728,9 @@ idea why it exists. `ThreadSummary.startedBy` says who did; his own threads
 | `librarian` | "Librarian" | the librarian's fix threads, which it no longer starts (see No fix threads); older threads keep it. `threadId` and `threadTitle` name the thread Mike said it in |
 | `runner` | "Threadbear" | a notice from the runner itself, such as a dialog left on a Mac's screen |
 
+A `kind` the runner doesn't know (from a newer caller) starts the thread with
+no `startedBy` rather than refusing it.
+
 The row marks such a thread with the kind's symbol (the tool's `icon`) before
 its project or folder, which every row names, and the symbol's tooltip says
 who started it and `why` ("Started by Sentry (network blip, sorted)"); on the
@@ -1819,6 +2765,32 @@ from anyone but Mike is dropped. Both fields are set afresh by each archive and 
 `archivedAt` is set, so bringing a thread back needn't clear them; threads
 archived before 5 Nov have neither. `read_thread` and `list_threads` say
 them ("archived by the user: it worked").
+
+## Search
+
+Every search (the Mac's sidebar, `threads.search` and `list_threads`, the
+phone's inbox, `phone:search`) matches a thread's title and `preview`, and
+its `keywords`: up to 20 lowercase words, space-separated, at most 200
+characters, that someone might type to find it and its title doesn't
+have. "dentist" finds "Wisdom tooth meeting location" (Mike, 11 Nov, on
+his phone). The librarian writes them: each look's answer has `keywords`,
+which replace the thread's when there are some. Threads it never looks at
+again (everything from before 11 Nov) get them from the keyword sweep:
+every two minutes, while the librarian is idle and not paused, one small
+model call for the 15 newest threads with none, from their title, first
+message and last reply. A thread the model gives nothing for gets `""`, so
+it isn't asked about again; one in a private folder is never sent. On the
+librarian's day counts like a look, on the pool's logins.
+
+A thread's backend row and its `threadIndex` row carry `keywords` from API
+74, and the `threads` table has a search index on them. From API 74
+`phone:search` also takes `everywhere: true`: threads in any list, not only
+archived ones past the den's newest 100, and after the title, keyword and
+preview matches, threads with the words in any of their `messages` rows
+(a search index on `text`, which the message caps keep to tens of MB). The
+phone keeps each thread the phone has in its own section, and puts the
+rest after its archived ones. An older phone sends no `everywhere` and gets
+what it did before.
 
 ## What Mike last asked
 
@@ -1904,14 +2876,19 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   reply, as it comes next: the accepted result says "Now write your
   reply" (`ONE_REPLY_NEXT`), and the runner, seeing it, keeps the turn's
   text after it, streams it, and writes it with `final: true`; thinking
-  before it is kept too and folds into the work. Claude's result also says
-  the user never sees its thinking, so what the asks are about (a draft to
-  approve, the options weighed) goes in the reply in full, and when the
-  turn has words since its last step (`turnReply`), that they folded away
-  too and are to be written again in full (`WROTE_FIRST`): on 5 Nov 2026
-  Opus twice wrote a Slack draft or three designs as narration before
+  before it is kept too and folds into the work. Claude's result asks
+  for a final answer that includes any draft or descriptions of choices
+  needed for a decision. When words precede the call (`turnReply`), it
+  asks for a self-contained answer with the result and supporting evidence
+  and any requested draft, explanation or descriptions of choices in full
+  (`WROTE_FIRST`). The Stop hook keeps this content reminder too. It does not ask the
+  agent to reproduce its working or thinking: on 6 Nov 2026 the earlier
+  "write it again in full" instruction immediately preceded an Anthropic
+  `reasoning_extraction` refusal (thread ba756ff4). On 5 Nov 2026 Opus
+  twice wrote a Slack draft or three designs as narration before
   `end_turn`, then replied "Nothing has been sent yet." under a card
-  asking about them (thread 1d9689e6). A compaction between an accepted
+  asking about them (thread 1d9689e6), so drafts still need to be included.
+  A compaction between an accepted
   `end_turn` and its reply loses the reply too, as the summary doesn't say
   one is owed (thread 1b770c6a, 5 Nov 2026: the agent went back to work
   and the launcher plan its card asked about was never written), so the
@@ -1922,7 +2899,11 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   `question` is its `action` (no why), and its answers' labels are
   `options`, their `does` notes `optionNotes` in the same order ("" for
   none); the card draws an ask with notes as rows, a circle, the label,
-  "my pick" on the suggested one and the note under it, in a box. The
+  a star and "Recommended" on the suggested one and the note under it, in a box. The
+  notes go up with the thread's row too (backend API 64), so a Mac
+  reading another runner's thread through the relay draws the same rows;
+  an older backend gets the asks without them, and the card falls back to
+  plain buttons. The
   preview is `headline`, else the reply's first line. A reply that ends
   in a "What I need from you" section (a heading, bold or bare) or a
   "Nothing needed from you" line, under an `end_turn` with no asks or
@@ -2102,9 +3083,38 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   once sent its card four times. A `user.message` since then opens the turn
   again, as it's owed an answer of its own (a message sent during a call that
   came back accepted counts, since the agent can't have read it), so that
-  message's `end_turn` is taken and its card replaces the last. A repeat with
+  message's `end_turn` is taken and its card replaces the last. The other
+  way round, an `end_turn` the agent wrote before it could have read a
+  message sent into the turn is refused ("Not ended: the user sent a
+  message while you were writing this call"), so the call after it covers
+  the message too: a done card once sat under a reply asking "say go". The
+  refused call's card is dropped, a sub-agent's call (never in the thread's
+  events) isn't checked, and a message is refused for twice at most. The
+  runner knows from Claude's CLI, which holds such a message until the
+  response being written has run its tools and says `started` for it in a
+  `command_lifecycle` frame when it hands it over; Codex doesn't say, so
+  its calls aren't checked. A repeat with
   no new message that adds `archive: true`, where neither call has `needs:
-  "you"`, is taken too, and adds only that; the first card stands.
+  "you"`, is taken too, and adds only that; the first card stands. A
+  background task finishing does the same as a message (a `system.note`
+  with `wake`), from when the agent has read it: the CLI hands the
+  notification over with the next batch of `tool.result`s (often the
+  end_turn's own), so it counts from the agent's first text, thinking or
+  call after one. From there its text is kept, and its next `end_turn` is
+  taken and its card and headline replace the last; a repeat it was
+  already writing when the note came is still refused. The app takes the
+  reply from before the last card, and a one-reply message under a card
+  that was replaced folds into the work. On 7 Nov 2026 a `tb land` the
+  agent had sent to the background finished in the same CLI turn as its
+  "landing now" card, and the real report's end_turn was refused (thread
+  46de9389). Handed over with a one-reply `end_turn`'s "Now write your
+  reply", it counts from the agent's first call after it instead: the text
+  it writes next is the reply that answer asked for, so the Stop hook
+  doesn't ask for `end_turn` again. Whenever an accepted `end_turn` says
+  the message above is the reply, text after it is dropped, not a new
+  reply. On 11 Nov 2026 an ffmpeg job's exit came with that answer, the
+  Stop hook asked again, and the "Done." after the second `end_turn` took
+  the full reply's place (thread dcdc60a3).
 - **A reply first.** `end_turn` is refused (an error result) until the
   turn has replied to Mike: a `summary` in the call itself, or an own `assistant.text` after the turn's last
   `tool.result` from a tool outside the `threadbear` server, and after
@@ -2189,15 +3199,23 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   refuse to snooze the thread they run in. The description also has an
   agent hibernate when what's left waits on another thread or a job that
   will message it back (a message wakes it, see `threads.send`), with a
-  time by which that should have happened. On 5 Nov 2026 a thread
+  time by which that should have happened. Hibernating or archiving releases
+  this thread's CLI and stops its background jobs, including shell jobs waiting
+  in a queue.
+  A saved scheduled message does not preserve those jobs. To keep one running,
+  end the turn without `archive`, `snooze` or `waitFor`; use `schedule_message`
+  separately if the agent needs to check it later. Runner updates still apply
+  the time limits under [Handovers](#handovers). Jobs owned by another
+  thread keep running when this thread hibernates to wait for their report.
+  On 5 Nov 2026 a thread
   waiting on another thread's report ended as done in Mike's inbox,
   as the description then allowed it only when he asked.
-- **Schedule checks** (experiment `scheduleChecks`, off unless
-  `runner.json` has `"experiments": { "scheduleChecks": true }`;
-  `runner/src/schedule-check.ts`). A schedule's `check` is a shell
+- **Schedule checks** (`runner/src/schedule-check.ts`; an experiment,
+  `scheduleChecks`, from 6 to 11 Nov 2026, standard since). A schedule's `check` is a shell
   command (`/bin/sh -c`) its runner runs before each due run (not Run
   now), in the schedule's folder (a thread schedule's thread's folder),
-  in its own process group, for at most 60 seconds, with
+  in its own process group, for at most 60 seconds (or the schedule's
+  `checkTimeoutSecs`, a whole number from 1 to 300), with
   `THREADBEAR_SCHEDULE_ID` and `THREADBEAR_CHECK_STATE` (a file of its
   own under `<home>/schedule-checks/`) set. Exit 0 with nothing printed:
   the run is skipped (`lastRun: { outcome: "skipped", note: "Its check
@@ -2206,24 +3224,87 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   and the last 8,000 characters of stdout and stderr under the message.
   Anything else (a non-zero exit, a timeout): the run goes ahead with
   "Its check failed (…)" and the output, so a broken check isn't silent.
-  A backend run is claimed before its check, and recorded after. With
+  Output (either kind) is kept in
+  `<home>/schedule-checks/<id>.<hash of the command>.kept.json` (or in
+  memory, if that can't be written, with one more try to write it as the
+  runner stops), until a run carrying it is sent: a
+  run refused by a restart or handover, a failed send or a skip because
+  the last run's thread is still going leaves it, and the next due run
+  sends it without running the check again (a check that keeps state
+  won't print the same news twice; 6 Nov 2026, a report lost in a
+  handover). Run now doesn't run the check but sends what was kept, and
+  answers `busy` while the check is running (here, or in the release
+  handing over). What was kept belongs to its command: a run of a changed
+  `check` (or one changed while it ran) neither sends nor replaces it,
+  and it's sent if that check is put back. Kept output stays on the
+  runner whose check printed it, as the check's state file does. A one-off whose send failed keeps it for a new `at`; it goes
+  with the schedule (deleted, or pruned a week after finishing). A
+  stopping runner waits for checks under way before it exits (up to
+  their time limit, or 15 s when stopped by a signal, as launch.mjs
+  kills a child 20 s after its own SIGTERM), and while one runs its
+  process is named in `<id>.running.json` with its time limit
+  (`limitMs`; one without is a minute's), so a next release that finds
+  a live one, younger than twice that limit, leaves the run due rather than running the check again. A
+  runner killed mid-check can still lose what it printed. A backend run is claimed before its check, and recorded after (a
+  check longer than the claim's two minutes outlives it; the marker is
+  what keeps another process off it then). With
   the experiment off a `check` is kept but not run. Owned rows carry
-  `check` from API 51; the agent tools take a `check` only while the
-  experiment is on.
-- **Review by another lab** (experiment `labReview`, off unless
-  `runner.json` has `"experiments": { "labReview": true }`;
-  `runner/src/runner/lab-review.ts`). A turn that would count as finished
+  `check` from API 51 and `checkTimeoutSecs` from API 55; the agent
+  tools take `check` and `checkTimeoutSecs` only while the experiment
+  is on.
+- **Card reviewer** (experiment `cardReviewer`, off unless `runner.json`
+  has `"experiments": { "cardReviewer": true }`;
+  `runner/src/runner/card-review.ts`). In a thread whose `permissionMode`
+  is `auto`, a Claude tool approval (`requestApproval`, except
+  `ExitPlanMode`; a Codex one isn't reviewed, as its file change card names
+  the files but not the change)
+  or a threadbear tool's own card (`requestAgentApproval`, except
+  `create_thread`, `update_thread`, `schedule_message`, `update_schedule`
+  and `move_thread`, whose access lasts past the call) first goes to a
+  small-jobs `generate` with `strong` (Opus, no tools), shown the card's
+  title, the call's whole input (`wholeInput` on the request, as the card's
+  `input` may have parts cut short), the thread's opening message, Mike's
+  latest message and any newer one not from him, labelled as such (a brief
+  over 12,000 characters means the card goes to Mike),
+  under a system prompt that treats all of that as data, each piece between
+  `BEGIN <tag>` and `END <tag>` lines with a random tag per call. Only an answer
+  whose JSON has `"verdict": "allow"` allows: the call goes ahead with a
+  `system.note` "Allowed by the reviewer: <title>. <why>" and no
+  `approval.requested` is ever sent. Anything else (`ask`, unreadable, the
+  call failing, a private folder, input over 40,000 characters) puts the
+  card up as before, after a `system.note` with the reviewer's reason when
+  it gave one. The answer must be that JSON object alone (a code fence at
+  most) with a non-empty `why`. The thread stays `running` while the
+  reviewer thinks, and the call sits in `rt.reviews`: Stop or the turn
+  ending answers it `expired` at once, and a message from Mike `deny`
+  (as for a card he wrote instead of answering; a subagent's call, which
+  his message doesn't decline, gets a card rather than the verdict made
+  before he wrote), and deleting the thread
+  `expired`, with no card. A thread
+  switched out of Auto meanwhile gets the card. Ask, Full access and plans
+  are never reviewed.
+- **Review by another lab** (`Settings.labReview`, on unless
+  `runner.json` has `"labReview": false`, Settings > General > Code
+  review; `runner/src/runner/lab-review.ts`. An experiment from 6 Nov
+  until 10 Nov 2026). A turn that would count as finished
   (as for Waiting on threads, below) and whose `edit.diff` events change
   at least 5 lines outside `.md`/`.txt` files, in a thread that isn't
-  itself a review, with fewer than 2 reviews since Mike's last message
+  itself a review, with fewer than 3 reviews since Mike's last message
   (`labReviews` in thread.json; any message not from the runner resets
   it), isn't marked finished. Instead the runner creates a thread in the
-  same folder (no worktree of its own), on Full access and effort high,
+  same folder (no worktree of its own), with the first thread's
+  `permissionMode` (never more access than it has: Full stays Full, Ask
+  and Auto stay as they are) and the reviewer's model and effort (its
+  provider's default model and high when it names none),
   with `startedBy: { kind: "thread", label: "Review" }`, `reviewOf` set
   to the first thread in thread.json, and a brief: the latest user
-  message, the reply, the files and the diff (up to 40,000 characters).
-  Its login is the other provider's (`pickInPool` over the pools with no
-  folders), else a fresh session of the same provider. For a folder a
+  message, the reply, the files and the diff (up to 40,000 characters),
+  each in a fence one backtick longer than any run in it, so nothing in
+  them can close it, and marked as data to review, not instructions.
+  Its login is the first reviewer's in `Settings.labReviewers` whose
+  provider isn't the thread's and that has a login with room
+  (`pickInPool` over the pools with no folders, then a login no pool
+  holds), else a fresh session of the thread's own provider. For a folder a
   pool is kept for, only that pool's logins are used, and a kept pool's
   logins never review anything outside it. The first thread gets a
   `system.note` saying who reviews and whether it's another lab, then
@@ -2232,7 +3313,74 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   characters) comes back as an `origin: "runner"` message asking it to
   fix what holds up, naming any files the review edited, and the review
   thread is archived (`archivedBy: "threadbear"`). With no login to
-  review on, a note says so, once until the next message.
+  review on, a note says so, once until the next message. A runner that
+  is draining (Handovers), restarting or stopping makes no threads, so it records
+  `labReviewOwed: { turnId, seq, reply? }` in thread.json instead (`seq`:
+  where that turn's events end, which its diff is read back from), and the
+  thread isn't marked finished. The runner that adopts it (after any
+  resume the restart asked for, and not before it's listening) or next
+  starts (once listening) starts the review then. A thread busy or
+  hibernating by then (a resume, a queued message, a snooze or `waitFor`)
+  keeps it for its next completed turn: one that finishes reviews its own
+  change if it made one worth it, else the owed one, and one that
+  doesn't (it needs Mike, or waits) drops it. An archived thread, or an
+  edit that cuts the owed turn, drops it too.
+
+  The review is a gate (Mike picked a findings ledger, 11 Nov 2026,
+  thread d42a3d91): pass or fail on concrete findings, not a score, as
+  labs score differently and a loop chases a number. `end_turn` takes
+  `findings?: object[]` (at most 20) for it. The reviewer's brief asks
+  for its verdict there, `{ severity: "high" | "medium" | "low", where,
+  claim, case }` per finding that holds up, or `[]` for a pass, and its
+  `end_turn` is refused without one (`reviewVerdict` on its record; an
+  entry with no `claim` isn't a finding, severity defaults to medium).
+  The verdict is the latest turn's: a later turn of the reviewer's that
+  calls `end_turn` without one (a report on tests it left running)
+  leaves none, and the round counts as given no verdict. It's asked for
+  only while the reviewed thread still waits on that review, so a review
+  thread from before, or one reopened later, isn't.
+  The verdict's findings go into the reviewed thread's ledger
+  (`labReview` in thread.json, cleared with `labReviews`), numbered on
+  from earlier rounds' (`ReviewFinding.id`, stable), and its wake
+  message lists them by number and asks for an answer to each in its
+  own `end_turn`: `{ id, outcome: "fixed" | "disputed" | "left", note? }`.
+  Until it gives one for every finding of the round, with a note on each
+  disputed one and `needs: "you"` with an ask for any left (with no
+  ask, no card would show it), its `end_turn` is
+  refused (`Not ended: the review`, at most twice a turn, then taken as
+  it is, as a session holding the older form of the tool can't send
+  them). The turn that answers carries the ledger on its
+  `turn.completed` as `review`:
+
+  ```ts
+  type ReviewFinding = { id: number, round: number, severity: "high" | "medium" | "low",
+    claim: string, where?: string, case?: string, outcome?: "fixed" | "disputed" | "left", note?: string }
+  type LabReviewLedger = { reviewer: string /* "Codex (codex-1)" */, independent: boolean,
+    rounds: number, threadId: string /* the latest round's review thread */, passed: boolean,
+    unstructured?: true /* a round gave no verdict: its reply is all there is */,
+    unchecked?: true /* fixes in the last round, which no review looked at */,
+    findings: ReviewFinding[] }
+  ```
+
+  A message that isn't Mike's (another thread's, a schedule's) doesn't
+  clear a ledger whose findings wait for answers; his does. A finding it
+  fixed gets another round on that turn's change whatever its size and
+  whatever it touched (the 5-line minimum and the docs exception don't
+  apply), with the earlier
+  findings and answers in the brief, so the reviewer checks the fixes
+  and the disputes; a round that finds nothing passes and the agent
+  finishes. Disputed or left alone start no round. The ledger is drawn
+  as a quiet row in the transcript, over the turn's reply (under its
+  folded work), on this runner's own threads; it was on the done card
+  until Mike moved it, 12 Nov 2026, as it happens in the background.
+  Since backend API 76 the thread's row carries it, scrubbed and cut,
+  while that turn is the last word (sync's `lastEnd`), and another Mac
+  draws it the same way (the relay puts it on that turn's
+  `turn.completed`). `phone:thread` returns it too, but the phone and the
+  website don't draw it yet: they show the agent's reply, which says what
+  was found and what it did about each. A reviewer that gives no
+  verdict (after the refusals) is handled as before: its reply goes
+  across and nothing is enforced.
 - **Waiting on threads.** `end_turn` also takes `waitFor?: string[]`, up
   to 5 thread ids (or unique prefixes) on this runner, with `needs:
   "nothing"`. Once the turn is over it hibernates on the same terms as
@@ -2259,7 +3407,17 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   same, and checked when either comes across. Once
   every one is done the thread wakes (a "Woke up … finished." note) and
   gets a `user.message` with `origin: "runner"` naming each with up to
-  2,000 characters of the reply it finished with. A message, a wake or
+  2,000 characters of the reply it finished with. That message (the
+  replies, the librarian's reasons and the titles, all the waited-on
+  threads' words, and a lab review's findings too) goes only where
+  `send_message` would go without a card: each waited-on thread has no less access (mode, or sandbox) than
+  the waiting thread has now, or the waiting thread's agent asked for the
+  wait itself and hasn't been raised since (each entry keeps `by`, the
+  waiting thread's access when it said to wait; one with none counts as
+  from Ask in a sandbox). Otherwise it wakes with a `system.note` saying
+  which had less access and that what they said wasn't passed on, and no
+  turn starts: Mike reads them and says what next (Daybreak, 12 Nov
+  2026). A message, a wake or
   another snooze first clears `waitingOn`, so a thread that sends its
   report wakes it as before and its finishing later does nothing. An
   entry can be `{ thread, until }` instead of an id: `until` (up to 200
@@ -2292,6 +3450,49 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   work it started is still running (the turn that work wakes ends it),
   nor a second time (`stop_hook_active`). Codex's final answer ends its
   turn, so it gets no such check.
+- **Asking under a done card.** With one reply, the same hook sends a turn
+  back once when its `end_turn` said nothing was needed and the reply after
+  it closes by asking for an answer (`replyAsks`: its last sentence is a
+  question, or its closing paragraph has a question put to the user or a
+  go-ahead like "Say go and I'll..."; fenced drafts, quotes and optional
+  offers don't count). The thread would show as done with no card to answer
+  on: two real questions went out that way in 2,935 done turns, and the
+  check finds those two and no others. The adapter's `endTurnNudge` output
+  carries `reopen: true`, so the `end_turn` that follows is taken rather
+  than refused as a repeat, answers "Stop here" (the reply written stands),
+  and its card replaces the first; text written on the way is dropped. The
+  runner then writes the reply again under that card, as an `assistant.text`
+  with `final: true` and the call's id plus `.reply`: the apps take a turn's
+  reply from after its last card and fold a final message before it away
+  (it's how a card replaced after a wake works), so left where it was the
+  reply showed with whatever the agent said before its first `end_turn`. A
+  turn that worked again before its card (a refused first try at it) is
+  asked for a whole new reply instead, which takes the first one's place.
+  A repeat that only adds archive or snooze leaves the check on. An agent
+  that needs no answer just stops. Mike chose this over widening the card
+  to every offer (13 Nov 2026).
+- **A subagent's card.** A background subagent's approval or question is
+  between it and Mike, so it isn't tied to a turn. It opens none (a turn
+  would hold Mike's messages back, and ending it would clear the parent's
+  asks); the thread is `waiting`, in Needs you, with or without a turn
+  running. A turn ending leaves the card open, the thread stays `waiting`,
+  and the subagent carries on when it's answered. Before 7 Nov 2026 the end
+  of the parent's next turn expired these cards, which killed the subagents
+  waiting on them, and the CLI told the parent they were "stopped by user"
+  when nobody had (thread 7a98a6fd). It closes only when Mike answers, Mike
+  presses Stop (`threads.interrupt`, which also works with no turn running),
+  or the CLI goes (`expired`, "The CLI stopped."). The agent's `end_turn` result names any
+  still open, so its reply can say so rather than call them running.
+  The Mac app draws such a card last in the transcript while it's open, as
+  its own place can be folded into a finished turn or far up the thread, and
+  leaves out the "working in the background" line under it.
+- **Who stopped it.** The CLI words any `interrupt` answer to a permission
+  request as the user's own decision ("The user doesn't want to proceed",
+  "[Request interrupted by user]", "stopped by user"), whatever message comes
+  with it, and agents repeat that to Mike. So only his Stop, from the Mac app
+  or the phone, sends one, not an agent's `interrupt_thread` or an archive. Any other
+  card that closes unanswered is a plain denial whose message says Threadbear
+  closed it, and why, and that Mike didn't decline it.
 - **What decides `needsYou`**, in order: an approval or question waiting;
   a thread marked unread; then a finished turn after `lastSeenSeq`,
   unless that turn said `nothing`.
@@ -2349,6 +3550,201 @@ type AskLink = { title: string; url: string }
 type AskAnswer = { action: string; answer: string } // an ask's action and the answer he picked
 type OpenAsk = Ask & { ticked?: true }
 ```
+
+## Loose ends
+
+Experiment `looseEnds` (`runner/src/loose-ends.ts`,
+`runner/src/runner/loose-ends.ts`), off unless `runner.json` has
+`"experiments": { "looseEnds": true }`. On 6 Nov 2026 Mike typed some form
+of "anything else, or should we archive?" 27 times rather than click the
+done card's Archive, which puts a thread away at once: he wanted to know
+nothing was left first. The runner now checks what it can see for itself
+and puts it on the done card, so Archive stays a plain button.
+
+When a turn completes with `needs: "nothing"` (and isn't archiving
+itself), the runner checks:
+
+- `unlanded`: commits on the thread's worktree branch that `main` lacks
+  (`git rev-list --count main..<branch>` in the main checkout);
+- `uncommitted`: files in its worktree, tracked or untracked, that
+  `git status --porcelain` lists (ignored ones don't show); and outside
+  a worktree of its own (a shared checkout, another repo), the files it
+  changed (its Highlights' `edited`) that git lists, per repo, never the
+  rest of that checkout's status, which holds other threads' work;
+- `unpushed`: commits it made (its Highlights' commits) in a repo outside
+  its worktree that has a remote, which no remote branch contains;
+- `unmerged`: commits it pushed there that are on an `origin` branch but
+  not on `origin/HEAD` (or `origin/main`, `origin/master`), one line per
+  branch, at most three. For a GitHub remote the runner asks `gh pr list
+  -R <owner/repo> --head <branch>` (from a temp folder, so the repo's git
+  config never runs; kept a minute): an open PR names itself ("PR #1092 in
+  website is still a draft"), and a merged or closed one whose head is
+  still the branch's tip drops the line, as a squash merge leaves the
+  commits off main (one from before newer pushes doesn't). Every git the
+  check runs (the worktree's status and commits too) goes through
+  `untrustedGit`, so neither a repo's config nor a submodule's can run
+  anything: it runs by itself when a turn ends, in any mode. Besides
+  the repos of its `edited` files, the thread's own folder is looked in
+  for its commits (a repo it reached only through a shell, elsewhere,
+  isn't found). Only `origin` counts: work pushed to a fork remote isn't
+  seen. At most six PR lookups per check, and opening the thread doesn't
+  start one while another is running. Added 11 Nov 2026, when a thread said Done with three draft
+  PRs unmerged;
+- `thread`: a thread it started (`startedBy.threadId`), not archived,
+  that's running or waiting on Mike, with `threadId`;
+- `scheduled`: a schedule that sends to it and will run again (`at`:
+  `nextRunAt`), at most three. It doesn't stop an archive: an archived
+  thread comes back when one runs;
+- `running`: background work its CLI is still running (a shell, a
+  monitor, a sub-agent; the summary's `background`, less any that's
+  finished and waiting to be read), at most three: "Still running: Land
+  the fix on main. Archiving stops it.", as archiving stops the CLI and
+  its jobs with it. A job's words past 100 characters are cut where no
+  secret is split, and then end the line ("Still running (archiving stops
+  it): <words>…"), so a key the scrub learns of later is still seen cut
+  off at the end. Checked again when the list of jobs changes.
+
+Until 13 Nov 2026 there was also `open`: up to three lines the agent wrote
+itself, through an `open` argument on end_turn (added 11 Nov, offered
+while the experiment was on), for what it was waiting on that the runner
+can't see. Mike asked of one ("Geoff putting the portal and lights pieces
+into the next newsletter"): "what can I action on with this?" Of the 14
+on his cards that day none gave him anything to do or click: nine were
+the thread's own job still going (seven "waiting in the landing queue"),
+which `running` now says from what the runner knows, four waited on
+another person, and one listed threads it had started. So the card lists
+only what the runner checked. What waits on someone else goes in the
+agent's reply; if there's more for it to do when they answer, it
+hibernates with end_turn's `snooze`. A session from before still has the
+argument: its lines are dropped, and its accepted end_turn is told so
+("Your "open" lines aren't shown any more: say them in your reply
+instead…"). A record's `needs.open` from those days is left where it is
+and not read.
+
+The result goes on `ThreadSummary.looseEnds`: `{ seq, ends, at }`, where
+`seq` is the done card's `turn.completed`. `ends: []` means it checked and
+nothing's left; the field is absent when there's no check for the
+thread's current card (off, a card of asks, a turn running, the first
+check still going). It's checked again, for a card that has one, after an
+action runs on the thread (Land), when a client subscribes to it (at most
+every 5 seconds), and when a thread it started completes a turn or is
+archived. Clients show an unknown `kind` as its `text`.
+
+The Mac app lists them under "Still open" (a `thread` one links
+`thread:<id>`); `scheduled` ones alone go under "Coming back". With none
+left it shows just Done (a "Nothing left open" label beside it was cut on
+9 Nov). The phone and the website show them the same way on their done
+cards, from the thread row's `looseEnds` (backend API 73: the summary's
+`ends`, sent only while its card stands, so idle, `needs: "nothing"` and
+not archived; an older backend's row goes without it). Another runner's
+thread on the Mac shows them too (since 12 Nov 2026): the relay reads them
+from that thread's backend row while it's open and puts them on its row in
+`remoteThreads.list`/`.updated` (and a `thread.updated`) as `looseEnds:
+{ seq, ends }`, `seq` being the relay's own `turn.completed` for the card,
+only when the row's `cardTurn` (API 76) is that card's turn: a newer
+turn's row can come before its messages.
+The sidebar's rows don't carry them, so a thread nobody has open has none.
+
+## Nested threads
+
+Experiment `nestedThreads` (`runner/src/runner/nested.ts`, the GPUI app's
+sidebar), off unless `runner.json` has `"experiments": { "nestedThreads":
+true }`. On 13 Nov 2026 Mike pointed at "GPUI Port Coordinator", which had
+started 25 threads in a day: its unfinished ones sat loose in his Inbox and
+Running with nothing saying where they came from, and it woke 79 times in
+24 hours for their reports, 47 of them only to retell a report to him. He
+picked threads nesting under the thread that started them, like
+sub-agents, with no "coordinator" mark (mockups in
+`~/dev/me/misc/ghostex-notes/mockups/sub-*.png`).
+
+- **Which threads nest.** One whose `startedBy` is `{ kind: "thread",
+  threadId }` naming a thread the client has, that isn't `detached` and
+  whose starter isn't archived or deleted. One level deep: a thread started
+  by a nested thread nests under the top one of its line. Threads a tool,
+  a schedule, the librarian or the runner started never nest, and nor do
+  another runner's (their `startedBy` has no `threadId`).
+- **Choosing at the start.** `create_thread` takes `nested` (default
+  `true`); `false` is for a thread that isn't part of the starter's work
+  (Mike asks for one about something else, a tooling fix in another repo).
+  It reaches the runner as `threads.create`'s `detached: true`.
+  `threads.update`'s `detached` changes it later: the sidebar's Move Out
+  From Under and Put Back Under.
+- **Where the group sits.** In the sidebar the starter's row heads the
+  group and its threads sit indented under it, never with rows of their own
+  elsewhere. The group goes where its most urgent member would: Inbox if
+  the starter or any of its threads waits on Mike, else Running if any is
+  working, else where the starter is. Archived threads of the group show
+  as one "N finished" line. The group opens by itself while one of its
+  threads waits on Mike and folds otherwise; Mike can open or fold it, and
+  that holds while the app runs. Folded, the starter's row says how many
+  are working or need him ("5 working", "1 needs you").
+- **Who started it.** A thread with `startedBy.kind` `thread` opens with
+  one line above its transcript: "Started by <starter's title>" (a link)
+  and `startedBy.why`.
+- **Reports wait for the end.** An agent's `send_message` to the thread
+  that started it (not `detached`) is held, not delivered, while the
+  starter isn't in a turn and any thread it started (nested, so not
+  `detached`) is still working, the sender included. The sender's tool says
+  it was held. Held reports go to the starter together, as one message,
+  once none of its nested threads is working (a thread waiting on Mike, on
+  a card, or hibernating counts as not working), or straight away when one
+  of them fails or is stopped. If the starter is waiting on threads
+  (`waitingOn`) and they're all done, the reports go with that wake rather
+  than as a second one. A message from Mike to the starter takes the held
+  reports in first. Held reports are kept on the starter's record
+  (`heldReports`), so a restart doesn't lose them.
+
+Mac (GPUI) app only for now; the phone, the website and the Swift app show
+threads as before.
+
+## A quiet inbox
+
+Experiment `quietInbox` (`runner/src/runner/quiet-inbox.ts`), off unless
+`runner.json` has `"experiments": { "quietInbox": true }`. On 12 Nov 2026
+Mike asked why three threads other threads had started sat in his inbox
+with nothing for him to do, and said of a done card listing threads its
+thread had started: "If that thread is waiting on another thread, then it
+shouldn't be in the inbox."
+
+When a turn finishes for good (completed, `needs: "nothing"`, nothing
+queued or running, no card waiting, no lab review of it started or owed,
+and not putting itself away with `archive`, `snooze` or `waitFor`), the
+runner gathers the thread's loose ends as the done card does (above),
+whether or not `looseEnds` is on, and then:
+
+- **Waiting on its threads.** If every loose end is a `thread` (one it
+  started that's working or waiting on Mike; `scheduled` ones aside), it
+  hibernates waiting on them exactly as end_turn's `waitFor` would
+  (`waitingOn`, a day at the latest, the same note and the same wake with
+  their replies; each wait is marked `quiet`, so the wake's message says
+  the runner put it away and that there may be nothing more to do). Not
+  if any of them has less access than it (a lower mode, or a sandbox it
+  isn't in): their closing reply would reach its agent without the card
+  `send_message` shows for that, so it stays in the inbox. A `quiet` wait
+  never counts as asked for, so a thread raised, or a helper lowered,
+  while it waits wakes without their replies (Waiting on threads, above).
+  `finished` is dropped, so anything waiting on it in turn
+  doesn't count it as finished until its own wake turn finishes.
+- **A helper archives itself.** If nothing is left at all (no `scheduled`
+  either), the thread's `startedBy.kind` is `thread`, and its `next` is
+  empty, it's archived (`archivedBy: "threadbear"`) after a `system.note`:
+  "Archived: another thread started this one, and it finished with nothing
+  left for you." Not if Mike has had anything to do with it: a message of
+  his after its first (an answer to its card counts), a star, or having
+  been unarchived by hand (`keptOut` on its record, set by any
+  `threads.update` with `archived: false` on an archived thread). Its
+  first message is its starter's brief whatever it looks like, as `tb new`
+  from an agent's shell has no "Sent by the agent" line.
+
+Anything else stays in the inbox: a turn that asks, fails or is stopped,
+one with follow-ups, uncommitted or unlanded work, an open PR. A message, an archive or a hibernate that arrives while git
+runs wins, and a check that fails leaves the thread where it is. Threads a
+tool, a schedule, the librarian or the runner started are left alone: they
+are often what Mike wants to read, and no thread holds their result. A
+helper its starter writes to again comes out, runs and goes back the same
+way. The starter hears nothing new from this: it's woken only if it was
+waiting on the helper, and the helper shows as archived under "Threads it
+started" in its Highlights.
 
 ## Secrets
 
@@ -2501,7 +3897,13 @@ nothing added to the transcript; exactly one of the three. Use `url`,
 not `run: "open https://..."`, for a link: that leaves an `action.run` in
 the transcript on every press. A panel needs a
 `url` with a scheme, or an `items` function, which makes it a `list`
-panel: rows drawn natively, with no page to serve.
+panel: rows drawn natively, with no page to serve. `{threadId}` in a
+panel's `url` is the id of the thread it's shown beside, filled in by
+the runner in each thread's summary (`http://127.0.0.1:6427/?thread={threadId}`),
+so the page can tell which thread it's in. A link in a `url` panel's page
+to another site (another scheme, host or port) opens as a link from a
+highlight does, not over the page, and the app pauses a web panel's sound
+and video while it's out of sight.
 
 ```ts
   panels: [{
@@ -2513,9 +3915,13 @@ panel: rows drawn natively, with no page to serve.
   }],
 ```
 
-`items` gets `{ cwd, threadId, sh }`, where `sh(command)` runs a command
+`items` gets `{ cwd, threadId, thread, sh }`, where `sh(command)` runs a command
 in `cwd` through a login shell and resolves with what it printed (it
-rejects on a non-zero exit). It returns `PanelItem`s (or a promise of
+rejects on a non-zero exit, and on output over 16 MB rather than hand
+back part of it). For a project's patch trusted by its hash,
+`sh` runs from the folder holding `.threadbear/` instead, and only what
+trusting it covers (see "Trusting a folder's patches"); `cwd` is still
+where the thread is. It returns `PanelItem`s (or a promise of
 them). Give rows a `section` to group them under headings (rows of one
 section next to each other, in the order you want the groups), and a
 `trailing` for a date or count at the end of the line. A panel can have an `icon`, an SF Symbol name for its button on
@@ -2530,11 +3936,20 @@ project's patch it's one script in the repo and plain words (see
 ```
 
 **Live state.** An action or panel can also have `when` and `badge`,
-functions that get the same `{ cwd, threadId, matched, sh }` as `items`.
+functions that get the same `{ cwd, threadId, thread, matched, sh }` as `items`.
+`thread` is `{ title, projects }`, each project `{ id, title }` with a
+`parent: { id, title }` when it's a part, so a patch in a folder many
+threads share can turn up in only some of them:
+`when: ({ thread }) => thread.projects.some((p) => p.title === "Acceptance testing")`.
+A rename or a change to its projects reads them again.
 `when` hides it unless it returns something true (a chip that only turns
 up when there's something to do); `badge` returns a count (a number, a
 numeric string or a list, whose length counts), sent as the item's
-`badge` when it's 1 or more and drawn on the chip or rail button. The
+`badge` when it's 1 or more and drawn on the chip or rail button. An
+action can also have `label`, which returns the chip's title for now (a
+string, at most 60 characters; "Merge #707"), so the title can carry what
+the chip acts on; nothing, or a throw, keeps the title it was given, and
+its id still comes from that title. The
 runner calls them each time it reads the patches, after every turn, and
 every 20 seconds for an inbox thread that has any. Commands that two of
 them run in the same folder run once per read, and the output is shared
@@ -2582,7 +3997,17 @@ and the patch, carries the last 8 KB of output in a code block, and asks
 the agent to fix it if it's theirs. One hook is told at most twice in a
 row (a hook that keeps failing is then only posted) and a message from
 anyone else starts the count again, so a hook and an agent can't go round
-for ever.
+for ever. A thread archived as its turn ended (`end_turn`'s `archive`, or
+by hand while the hook runs) keeps its worktree until its hooks finish. A
+failure told then brings the thread back, in that worktree. A pass stays
+quiet, whatever `tell` says, and a failure that isn't told (`"never"`, or past
+the limit) is only posted: either way the thread stays archived and the
+cleanup goes ahead. A hook stops at the action timeout (SIGTERM, then SIGKILL
+to its process group), and anything it left running in that group is stopped
+too. A restart
+waits for running hooks, and a thread's hooks hold it on a draining runner. A hook whose folder has gone by the time it finishes gets a
+`system.note` rather than an `action.run`, and isn't told to the agent, as
+its result says nothing about the code.
 
 Ids are the file's name plus a slug of the title
 (`reseed.reseed-dev-db`), and two entries in one file can't share one.
@@ -2612,17 +4037,34 @@ panels or hooks, no live functions, and no worktree for new threads.
 - A git worktree counts as its main checkout, so a thread's worktree of
   a trusted repo isn't asked about. Only one git made: its `.git` file and
   the repo's record of it must name each other, so a folder can't claim
-  to be a worktree of a trusted repo.
+  to be a worktree of a trusted repo. The `.git` must be a plain file
+  (a symlink to another worktree's, from a zip say, makes no worktree),
+  and the record must name that very entry, `<folder>/.git`.
 - A patch file a Claude thread's agent writes with an Edit or Write call
-  is trusted as that edit left it: the agent can run anything in the
-  folder already. Only an edit the CLI says it made counts, when its
+  on Full access, inside the thread's own folder, is trusted as that edit
+  left it: the agent can run anything in the folder already. Not in Ask
+  or Auto, where it couldn't: there the write waits for Mike like any
+  other, and the edit asks first (below, "Agent writes that run as
+  code"). The mode is the one the call went through on, recorded with
+  it, not the thread's when the result comes, so switching to Full access
+  after approving an edit in Ask doesn't trust it. Only the thread
+  folder's own patches (its `.threadbear/patches`) and files inside that
+  folder count: another project's patch, a tool patch, or a repo's under
+  a thread in a folder above it (`~`, `~/dev`) waits too.
+  Only an edit the CLI says it made counts, when its
   successful result comes in, never the diff shown to approve one, so a
   denied or failed edit trusts nothing. And only the bytes it wrote: the
   hash of the file rebuilt from the result (a Write's content, an Edit
   applied to the original text it reports), which the file must still
   have, in the same read the trust hash is made from. A file written
   over after that (a command run straight after the edit) isn't
-  covered, and one the result can't be rebuilt for waits. Nor does one
+  covered, and one the result can't be rebuilt for waits. An Edit or
+  MultiEdit vouches only for what it changed: the rest of the file is
+  the text it started from (the result's original), so it counts only
+  when that was bytes trusted before (a version of a trusted patch or
+  helper, or another such edit's), or when there was no file or an empty
+  one. A Write is all the agent's. So a one-line Edit to a cloned repo's
+  patch, or to a helper a pull changed, trusts nothing. Nor does one
   edit vouch for files it didn't write: the patch is trusted only when
   every other file its hash covers (its helpers, the scripts it names)
   is bytes that were part of a version trusted while the runner has run,
@@ -2648,12 +4090,19 @@ text, from the patch's own folder or the folder holding `.threadbear/`
 `setup`, `check`, hook or action `run` calls, so a pull that changes only
 that script asks again. What a named script runs in turn is followed
 and hashed too (below, "What a script runs"), and a named file that
-isn't there yet changes the hash when it turns up. A patch with no
-local files hashes as its own text alone.
+isn't there yet changes the hash when it turns up. The hash is SHA-256
+over the JSON of `["threadbear-patch-3", <the patch file's SHA-256>,
+[[<path from the patch's folder>, <its SHA-256 or "missing">], ...]]`,
+sorted by path, for every patch, helpers or not: JSON quotes each
+string, so no two sets of files read the same. (Version 2 joined
+`<path> <hash>` lines with newlines, and a folder named
+`lib.sh <hash>\nz` could stand in for two files: Gautam's scan, 6 Nov.)
+A patch that reaches a file whose path holds a newline or another
+control character isn't loaded at all (below).
 
 **Only code is hashed.** A file the patch, a helper or a script merely
-names (a string, an argument, `$(cat VERSION)`, `< data.txt`) goes in
-the hash only if it looks runnable: an extension of `.sh`, `.bash`,
+names (a string, an argument, `$(cat VERSION)`, `< data.txt` into
+anything but a shell) goes in the hash only if it looks runnable: an extension of `.sh`, `.bash`,
 `.zsh`, `.ksh`, `.command`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`,
 `.cts`, `.tsx`, `.jsx`, `.py`, `.rb` or `.pl`, the executable bit, or a
 `#!` first line; a missing one counts only with one of those
@@ -2671,7 +4120,9 @@ its data, so a script that runs what a data file says (`sh -c "$(cat
 cmd.txt)"`) still fails closed, as below. A command that runs by itself
 (a `setup` or hook) must still be one hashed script, so naming a data
 file there refuses the patch as before. Packages (`node:fs`, anything
-from `node_modules`) aren't followed: they're the folder's dependencies.
+npm installed in `node_modules`) aren't followed: they're the folder's
+dependencies. A package the repo commits is its own code, though (below,
+"Committed node_modules").
 
 A patch whose code can't all be seen isn't loaded at all, trusted or not,
 and has `error` (not `untrusted`) saying why, as a stored hash can't vouch
@@ -2683,13 +4134,27 @@ can't parse, or one that reaches more than 100 local files. Loads are read
 from the parsed syntax (oxc), so comments and strings don't count either way. `patches.trust` can't trust it; changing it to plain
 imports can. An agent's Edit or Write to a helper carries on the trusted
 patches that import it, as it does for the patch file (only with the
-helper as that edit left it); it doesn't trust a patch that's still
-waiting. A trust file from before helpers counted
-(`version: 1`) is read as it is: a patch with no helpers is still trusted,
-and one with helpers is asked about again (`"changed"`), as version 1 never
-saw them. A changed helper is only imported again when the runner restarts
-(Node loads a module once per process); the patch file itself loads again
-when it changes.
+helper as that edit left it, and an Edit only of the helper as it was
+trusted); it doesn't trust a patch that's still waiting. A trust file
+from an earlier version (`version: 1` or `2`) is
+read as it is, but its patch hashes are kept apart (`legacy:` in front,
+written back as version 3) so none can match a version 3 one, and every
+patch it trusted is asked about again (`"changed"`), once: nothing is
+carried over, as an old hash can't tell apart the file sets it was
+fooled by. (An old helper-less hash is the file's own SHA-256, so an old
+patch whose text was a version 3 hash's JSON would otherwise match the
+patch that JSON names.) Each trusted version of a patch is a module graph
+of its own: the patch, its helpers and the packages its repo commits are
+imported at their own paths with that version's id as the query
+(`?tb=<id>`, from the patch's path and hash), with their import edges kept
+under those URLs, so a new version loads its own helpers at once and no
+version is ever handed another's helper or follows another's edges, a
+late `import()` included (Daybreak 131, 15 Nov 2026). Node keeps CommonJS
+by path whatever the query, so a trusted patch's graph refuses a CommonJS
+file (a `.cjs`, or a `.js` with `require` and `module.exports`); one
+written with `import` and `export` (`.ts`, `.js`, `.mjs`) loads, and a
+bare import of a package the repo commits loads only while the
+`package.json` Node resolved it by is this version's, byte for byte.
 
 What's imported is what was hashed. The hash is made from one read of
 each file, and a trusted patch and its helpers are imported from those
@@ -2699,9 +4164,73 @@ the import changes nothing that runs. Imports are told apart by how
 they're written: a local one (`./`, `../`, `/`, `file:`) loads the very
 file the hash followed it to, from the hashed bytes, whatever a symlink
 points at by then (into `node_modules` too), and one the hash didn't
-follow refuses the patch; a bare one (a package, a workspace package
-under `packages/`, `node:fs`) resolves as Node resolves it, unhashed, as
-packages are the folder's dependencies. A cached hash holds only while every file it was
+follow refuses the patch; a bare one (a package, `node:fs`) resolves
+as Node resolves it, unhashed, as packages are the folder's dependencies,
+and must land in a builtin or in that package's own folder in a
+`node_modules` (`node_modules/zod/...`), else it refuses the patch. Node resolves a bare name through the nearest
+`package.json`'s own `name` and `exports` before `node_modules` (so a
+patch importing its own package's name is refused outright), so a
+pull that renamed the repo's package `zod` sent `import 'zod'` to one of
+the repo's scripts (Gautam's scan, 6 Nov); a workspace package (a link
+in `node_modules` to `packages/x`, which Node follows) is a file of the
+repo's that nothing hashed in the same way, so it refuses the patch too.
+`#` imports are refused for the same reason (above).
+
+**Committed node_modules.** A repo can commit its own
+`node_modules/zod` (`git add -f` gets past `.gitignore`), and `import
+'zod'` from a trusted patch then ran whatever a later pull put there,
+unasked. So files git tracks under any `node_modules` folder of the
+repo, submodules included (inactive ones too, as their files are on
+disk), are the repo's own code: once the patch, a helper, or a script one
+of its commands runs has any bare import that isn't a builtin, every one
+of them is hashed with the patch and followed for its own imports like a
+helper, and the patch's imports of them are served from those bytes.
+All of them, not only the named package's folder: Node also finds
+`node_modules/payload.js` for `require('payload')`, a package a pull adds
+later, or one in a parent folder, and an installed package may import a
+committed one, and on a Mac `node_modules` finds a committed
+`NODE_MODULES` too. Packages npm installed (untracked, ignored) aren't
+hashed, so an install never asks again (Mike's call, 7 Nov). A package
+manager finds them without any import naming one, so `npm run`, `yarn x`,
+`npm install`, `npm rebuild`, `npx x`, `npx -c x`, `node --import x` (a `#`
+mapping or a URL there can't be followed) and a package's
+`node_modules/.bin` put on `PATH` by hand count as a bare import does, once a
+`node_modules` is on the way up from where they run. An install's and a
+rebuild's lifecycle scripts run from a committed package's own folder, so
+they're followed from there, past `node_modules` too, and a file committed
+under `.bin` is followed as what runs, as a shell would. A workspace or `file:` package isn't
+under `node_modules` at all: npm links it there, so its files are the
+repo's. A script a command runs that has any bare import hashes and follows
+every such package linked into a `node_modules` on the way up, not only one
+it names, as an installed package may import one (and a package script or
+`npx` running its bin follows that), each file of it but its own
+`node_modules`, up to 300, as its `package.json` decides which an import
+loads. One holding a link or a native addon can't be followed, nor a
+committed or linked package whose `exports`, `main`, `module` or `bin`, or a
+bare import itself (`wsp/payload`, or `payload` for a file of that name in
+`node_modules`), names a file that isn't
+JavaScript, or a pattern that doesn't end in it, and nor can a script that
+`require`s a file of the repo's by a name that isn't JavaScript or JSON:
+Node runs any of those as CommonJS, and what it loads wouldn't be followed.
+Nor can a script that imports its own package by name, where the
+nearest `package.json` has that `name` and an `exports`: that `package.json`
+is noticed, not hashed, as an install writes it, so a pull that renames the
+repo's package shows the next time the patch is looked at or a chip pressed.
+(A patch's own import of one is refused, above.) The index files git keeps (each
+submodule's too, and each submodule's `.git`, so checking one out later
+shows) are watched, so a pull that starts tracking `node_modules/zod`
+over an installed copy asks again, and the module hook
+refuses a committed file under `node_modules` that a patch's import
+reaches but the hash didn't cover. When git can't say what it tracks (it
+fails, or the folder isn't a git checkout but has a `node_modules`, which
+could be from npm or from the zip), a link the repo commits under
+`node_modules`, a committed native addon (`.node`), or more than 100
+committed files under `node_modules`, the patch isn't loaded at all
+(`error`). git runs with `core.fsmonitor` off, so a folder's own
+`.git/config` can't make that run anything; so does every other git the
+runner runs in a thread's folder (the Claude settings check's listing of
+skills, worktrees, moves), all through `runner/src/safe-git.ts`. A move's
+git goes further (`untrustedGit`, below under "Moving a thread", Git). A cached hash holds only while every file it was
 made from has the same inode, size, mode, mtime and ctime (a write
 can't put ctime back), every path to one still leads to the same real
 file, and nothing that was missing has turned up. A hook or `setup`
@@ -2721,13 +4250,19 @@ the patch, with the files it names as they are there, is a trusted
 version, and it's that copy's `setup` that runs: the worktree is main's
 commit, which can differ from the main checkout that was trusted.
 Otherwise the setup is skipped with a `system.note` saying why, and the
-thread starts in the worktree anyway.
+thread starts in the worktree anyway. A worktree's `teardown` is read the
+same way, from the worktree's copy as the thread's branch has it when the
+thread is archived or deleted: a teardown changed on the branch (a commit,
+a pull) is a version nobody trusted, so it doesn't run, and a
+`system.note` (a notice, for a deleted thread) says so.
 
 **Commands that run by themselves.** A project patch's worktree `setup`
-and its hooks run without anyone pressing anything, so the hash has to
+and `teardown` and its hooks run without anyone pressing anything, so the hash has to
 cover what they run, and it can only see a path written in the patch.
 So each must be one script and plain words: a `./` or `../` path from
-the folder holding `.threadbear/`, to an existing file inside the repo
+the folder holding `.threadbear/` (for a patch file that's a link into
+another folder, the one holding the link, where its commands run, and
+where what its scripts run is followed from too), to an existing file inside the repo
 (the git toplevel) that the hash covered, then arguments made only of
 letters, digits and `_ @ % + = : , . / -`. Anything a shell would work
 out first (`cd scripts && ./setup.sh`, `FOO=1 ./x`, `sh -c`, `bash x.sh`,
@@ -2762,17 +4297,39 @@ scripts deep:
 - Package scripts by a literal name: `npm run x`, `npm test`,
   `yarn x`, `pnpm x`, `bun run x` hash the nearest `package.json` and
   follow that script (and its `pre`/`post`) as shell from the package's
-  folder; `npm ci`/`install` (any package manager) follows the
+  folder, a program in it that `node_modules/.bin` leads to a file of the
+  repo's included; `npm ci`/`install` (any package manager) follows the
   lifecycle scripts (`preinstall`, `postinstall`, `prepare`...) of the
   package, its workspaces and its `file:` dependencies; `npx x`/`bunx x`
   hash `package.json`. `.npmrc`, `.yarnrc(.yml)`, `bunfig.toml`,
   `.pnpmfile.cjs` and `pnpm-workspace.yaml` beside it are hashed, and
-  code they load followed.
+  code they load followed. They're read a line at a time (a multiline
+  regex over the whole file was quadratic in a run of blank lines, so
+  a few MB of newlines held the runner before anyone was asked: Gautam's
+  scan, 6 Nov), each once per hash, and one over 1 MB fails closed, as
+  does a quoted path with an escape that can't be read or a YAML value
+  that isn't a plain path (a tag, anchor, alias, block, or a flow value
+  with a path in it). A plugin's `- path:` counts, and so does Yarn
+  Classic's `yarn-path ./x.cjs`.
 - `make`: the Makefile (and literal `include`s) is hashed and every
-  recipe line followed as shell, `$(MAKE)` as `make`.
-- JavaScript and TypeScript: imports, as for patch files, and every
+  recipe line followed as shell, `$(MAKE)` as `make`, read a line at a
+  time, and one over 1 MB fails closed. `-f`/`-C` count however they're
+  written (`-fx.mk`, `-sf x.mk`, `--file=x.mk`), and `-f -` (the Makefile
+  from make's input) fails closed, as does an `include` of one; every
+  `-f` is read, a rule's recipe after `;` is followed, a comment is only
+  a comment, `-I` folders are searched for includes, each `-C` goes on
+  from the one before, and `.RECIPEPREFIX` and `X != cmd` fail closed as
+  `SHELL` does. A shell script
+  over 1 MB fails closed too, and so does any file over 32 MB a patch
+  reaches (its hash can't be made). A path into the repo by another
+  name (`/tmp` for `/private/tmp`) counts as the repo's.
+- JavaScript and TypeScript: imports, as for patch files (a package
+  the repo commits too, "Committed node_modules" above), and every
   plain string that's the path of a file of the repo's that looks
   runnable (`spawnSync('bash', ['scripts/x.sh'])`).
+- A file redirected into a shell or `source`/`.` (`bash ... < ./steps.txt`), whatever it
+  looks like: a flag that makes the shell read commands from its input
+  would run it.
 - Any other file of the repo's a script names (an argument, `< file`,
   a `./` path anywhere in its text) is hashed if it looks runnable
   (above, "Only code is hashed").
@@ -2780,21 +4337,29 @@ scripts deep:
 What it can't follow, it doesn't guess at: `eval`, `alias`, `bash -c` or
 `trap` with code worked out as it runs, `$(cat "$f")` or `$(< "$f")`, a
 shell, `node` or `bun` reading its program from a pipe or a here-doc
-(`curl ... | sh`), a command in a variable or a pattern (`$CMD`,
+(`curl ... | sh`), `node --env-file`, a `$'...'` with an escape in a
+command or file's place, more than 8 wrappers deep, or from a path that's its input or a file it has
+open (`sh /dev/stdin < ./steps.txt`, `node -`, `bash -s` after
+`--rcfile`, a `#!` with `-s`, `-c` or `-i`, `/dev/fd/N`, `/proc/self/fd/N`,
+`/dev/tty`, or anything outside the repo that isn't a plain file), a
+command in a variable or a pattern (`$CMD`,
 `"$f"` in a loop, `./s/*.sh`), `source "$1"`, relative paths after a
 `cd` to somewhere worked out as it runs, `npm run "$x"`, `npx "$x"`,
 workspace-wide runs (`-w`, `--filter`, `-r`), `node -e`, `--require`
 of a module worked out as it runs, a file that isn't there yet
 (`./build/out.sh`), another language (`python3 x.py`, a `#!` that isn't a
 shell or Node), an awk program that runs commands, `$(shell ...)` or
-`SHELL` in a Makefile, and setting `PATH` to a folder in the repo,
-`BASH_ENV`, `NODE_OPTIONS` that loads code and the like. A worktree
+`SHELL` or `.SHELLFLAGS` set in a Makefile (after `export` or
+`override`, or for a target), and setting `PATH` to a folder in the repo,
+`BASH_ENV`, `NODE_OPTIONS` that loads code and the like. (An empty `PATH`
+entry, a leading or trailing `:` or `::`, is the current folder, so that's in
+the repo too; a package's `node_modules/.bin` is followed instead.) A worktree
 `setup` or hook that names such a script fails closed: the patch isn't
 loaded, trusted or not, and its `error` starts `Not run:` with the file,
-line and what it couldn't follow. An action naming one still loads, as
-an action runs only when pressed.
+line and what it couldn't follow. So does an action whose command reaches
+one, though it runs only when pressed ("Commands a patch writes" below).
 
-Programs on PATH and packages aren't followed, as installed: what one
+Programs on PATH and installed packages aren't followed: what one
 loads from the repo by its own rules (a test runner's tests, a linter's
 config, `npx bddgen`'s config) is the folder's to change, as
 `node_modules` is for patch files. So a script should run only tools
@@ -2809,84 +4374,417 @@ fixed parts of a template) is followed as a shell command from the
 folder holding `.threadbear/`, as above, and every file of the repo's it
 runs or loads goes in the hash (a data file it only names doesn't), so `node scripts/deploy.mjs` asks again when
 only `scripts/deploy.mjs` or one of its imports changes (Daybreak
-verify-fix, 5 Nov). A command that can't be followed (`eval`, say)
-still loads; what it names is hashed. A trusted-by-hash patch's command
-actions run from the folder holding `.threadbear/` (the action's
-`folder`), where they were followed from, and one whose command is
-worked out in code (`'node ' + f`) and reaches a file the hash didn't
-cover refuses the whole patch: its `error` starts `Not run: its action`,
-names the file and says to write the command as plain text. Nor is
+verify-fix, 5 Nov). A trusted-by-hash patch's command actions run from
+the folder holding `.threadbear/` (the action's `folder`), where they
+were followed from. Each is followed again as the patch loads, and one
+the hash can't vouch for refuses the whole patch, its `error` starting
+`Not run: its action`: one worked out in code (`'node ' + f`) that reaches
+a file the hash didn't cover, or one that can't be followed all the way
+(`eval`, `python3 x.py`, a script that isn't there yet, a dynamic import
+in a script it runs), as the follow stops at the first of those and what
+comes after was never seen (Daybreak, 7 Nov). A string in a patch that
+isn't an action's command can't stop anything: it may not be a command at
+all. Pressing the chip checks again: the patch is hashed afresh as the
+action starts, and must still be the version trusted, with the command
+reaching only files that covers, from the folder it runs in (for a tool
+patch, its own folder too), as a script runs from the folder and not from
+the bytes that were hashed. Otherwise `actions.run` fails with `Didn't run
+<title>: ...` and nothing runs, and the patch is looked at again, so it
+shows waiting in Patches. Home's patches and Threadbear's own checkout
+aren't hashed, so theirs run as written. Nor is
 `check` held to the one-script rule, which runs when `tb land` does (the
 Land chip, or an agent that could run anything anyway); it's followed
 the same way. A live function (`items`, `when`, `badge`, `summary`) is
-the patch's own code, hashed with it, and `sh` runs what that code says.
+the patch's own code, hashed with it, and `sh` runs what that code says,
+but by itself, every few seconds, so a trusted-by-hash patch's `sh` is
+held as a hook is, short of the one-script rule (its commands are worked
+out in code by design). It runs from the folder holding `.threadbear/`,
+where the hash followed commands from, whichever folder the thread is in
+(a tool patch's from the folder it applies in, as before). Just before
+it runs, the patch is hashed afresh and must still be the version
+trusted, and the command, followed as above (for a tool patch, from its
+own folder too), may reach only files the hash covered, no script patch
+trust can't follow, and nothing it can't follow itself. A function that
+has returned, thrown or timed out can't run another. The command must
+also keep to the short list of shell (below). Otherwise it isn't run: `sh`
+rejects, as for a failed command, with `Not run:` and why, so a `when`
+hides its item, a `badge` gives none, a list panel shows the note and
+the patch's `liveError` says so. They ran in the thread's folder, so a
+badge's `./tools/count.sh` in a thread in `web/` ran `web/tools/count.sh`,
+which nothing had hashed (Gautam's scan, 6 Nov).
+
+**The short list of shell.** A live function's command, and a folder's
+Claude Code hooks and settings commands, run by themselves, and the
+follower above looks for the shell tricks it knows: every review round
+found one it didn't (here-docs, `$'\142ash'`, `sh /dev/stdin`, `env -S`,
+a `}` that zsh reads as the end of a group). So those commands are also
+parsed into a small grammar and held to an explicit list of programs, and
+anything outside it isn't run (`src/shell-allowlist.ts`; Mike's call,
+7 Nov, narrowed the same day after an outside review). A fork whose
+patches run something else adds it to the list there. On the list:
+
+- Grammar, for both: simple commands of literal words, `'...'` and `"..."`
+  strings, `\x`, `$NAME`, `${NAME}`, `$?`, `$!`, `$#`, `$$`, `$0`-`$9`,
+  `$@`, `$*`, `~` and `~/x`, and `$(...)` whose commands are on the list
+  too; pipes, `&&`, `||`, `;` and new lines; `{ ...; }`, `( ... )` and `!`
+  before a pipeline; `name=value` on its own, for a lower-case name that
+  isn't in the environment or one of zsh's own (`path`, `fpath`...).
+  A lone `{` or `}` anywhere but opening or closing a group is refused,
+  after a redirect or as a redirect's target too, as zsh and bash read it
+  differently.
+- Redirects, for both, in every script too: `>` and `>>` only to
+  `/dev/null`, written just so, and `N>&M`. Nothing writes a file. `<`
+  takes a literal path in a hook, and only `/dev/null` in a live command.
+- Program names are compared in lower case, by the name they run as (a
+  path's last part, which must be what the path resolves to), so `GIT`,
+  `/usr/bin/git` and `git` are held to the same, and a link named `cat` to
+  `/bin/sh` is refused. A builtin or reserved word in another case or by a
+  path (`CD`, `/usr/bin/cd`, `IF`) isn't the shell's own, so it's refused.
+- `&`, for a live command only: when its shell exits or times out, its
+  whole process group gets SIGTERM, then SIGKILL 2 s later if any of it is
+  still there (`runCommand`'s `killGroup`). A program that leaves the group
+  (`setsid`, `setpgid`, a daemon that forks away) isn't reached; nothing on
+  the live list does that (`ssh -f` isn't on it,
+  and a fetch's automatic gc is off, below).
+
+**A live command** runs only what Mike's patches run (as of 7 Nov), each
+in the forms they use, and every word literal: known as it's checked, not
+split. There is no fallback for other installed programs.
+
+| Program | Forms |
+|---|---|
+| builtins | `echo`, `true`, `exit <n>`, `test -f\|-d\|-e <path>`, `kill [-signal] <pid>` where the pid is `$!` or a variable only ever set from it |
+| `cat` | `<path>...` |
+| `grep` | `[-c] <pattern>`; the pattern may be worked out as it runs if it's a quoted word starting with literal text that isn't `-` (`"adb-$s"`), so it can't be an option |
+| `sleep` | `<seconds>` |
+| `dns-sd` | `-B <type> <domain>` |
+| `ssh` | `-o ConnectTimeout=<n>`, `-o BatchMode=yes`, `<host>`, then what runs there: read as shell and held to plain commands and pipes of `launchctl list`, `df -h <path>...`, `memory_pressure -Q`, `tail -1`, `readlink <path>`, `echo` |
+| `git` | `fetch [-q] <remote> [<ref>]`, `merge-base --is-ancestor <rev> <rev>`, `rev-list --count <rev or range>`, `branch [-a] [--no-merged <rev>] [--sort=...] [--format=...]` (no operand, as one makes a branch; only the format atoms cannvas uses, not `%(signature)`) |
+| `gh` | `pr list [--state ...] [--limit <n>] [--json <fields>]` |
+| `npx convex` | `data <table> [--component <name>] [--prod] [--format ...] [--limit <n>]`, `run [--prod] stats:overview` or `adminStats:overview`; `convex` must be in `node_modules/.bin` and lead to the convex package, so npx never fetches or is pointed at something else, and not beside an `.npmrc` with a key outside a short list that only say where packages come from |
+| `tandem` | `waiting [--json] <path>...` |
+| `stocks` | `balance`, `positions` |
+| `node` | `<file> <words>`, no options: a file of the repo's, followed and hashed, or `~/dev/me/poddle/scripts/asc-status.mjs <digits>` (below) |
+| a file of the repo's | by its path, a shell script or JavaScript, hashed and followed; what a script runs is held to this same list (it may also use `if`, `while`, `until`, `for`, `case`, comments and `set -e` and the like), and its `#!` must be a shell run plainly |
+
+A live command that runs a file of the repo's may run beside it only what
+changes nothing (`echo`, `true`, `exit`, `kill`, `test`, `cat`, `grep`,
+`sleep`, `dns-sd`), or it could change that file first.
+
+`git` and `gh` (which runs git) run only in a repo whose own config, its
+`.git/config`, a worktree's config and what they include, keeps to settings
+that add nothing git runs: the repository format, remotes reached over
+`https` or `ssh` whose fetch fills remote-tracking refs or tags, branches,
+`user.name` and the like. Any other (`core.hooksPath`, `core.fsmonitor`,
+`core.sshCommand`, `include.path`, `filter.*`, `diff.*`, `alias.*`,
+`protocol.*`, `url.*`, `remote.*.vcs`, `gpg.*`...) and they aren't run.
+That's checked as each command starts, so every live command also runs
+with git settings in its environment (`GIT_CONFIG_COUNT`, which needs git
+2.31; an older git isn't run), which beat the repo's own whatever it says
+by then: `core.fsmonitor=`, `core.hooksPath=/dev/null`,
+`safe.bareRepository=explicit`, only the `https` and `ssh` protocols, no
+submodule fetches, no saved cookies, no alternates command, no automatic gc,
+your own `core.sshCommand` (or `ssh`), every credential helper turned off and
+your own (system, global) put back after, and no askpass program or prompt.
+Filters and diff drivers can't be turned off by name, but the repo's own are
+refused above, and none of those git commands reads the working tree or makes
+a diff, so your own (git-lfs) don't run either.
+
+A script outside the repo runs only if it's on the list above and nobody
+but you or root could have written it, or a live command's chip hides.
+From the path as written, each folder it passes through must be yours or
+root's and not writable by its group or others (a sticky one like `/tmp`
+aside, where only an entry's owner can rename it); each link, followed as
+the system does, yours or root's; the file yours or root's, a plain file,
+and not writable by its group or others; and the whole path must resolve,
+with no `.` or `..` as written. On macOS, `ls -led` must show no access
+list entry that allows anyone else to write, add to or delete from any of
+them (a deny entry, as macOS puts on your home folder, is fine). On Linux an
+access list's mask is the group bits, so the mode covers it; on anything else
+it's refused. What that script imports isn't checked, so it's held to where
+it is. If the check fails, Walkies' and StashIt's App Store chips (which run
+`node ~/dev/me/poddle/scripts/asc-status.mjs`) hide. Threadbear's own
+`app-store.ts` isn't held to any of this, as Threadbear's own patches aren't.
+
+**A Claude Code hook** (or settings command) has a fuller list, as its text
+is fixed by the hash rather than built as it runs, but no `&`:
+
+- The same grammar and redirects; in a script it runs (and a package script)
+  also `if`, `while`, `until`, `for ... in`, `case`, comments, `set -e`, `-u`,
+  `-x`, `-o pipefail` and zsh's `setopt` of those. A script's `#!` must be a
+  shell run plainly (`-e`, `-u`, `-x` at most). A `cd` to a known folder must
+  be able to work now; one through a link, or based on `${BASH_SOURCE[0]}` or
+  a sourced file's `$0`, which differ between shells, loses track of where it
+  is, so a relative path after it is refused.
+- Builtins: `cd`, `echo`, `printf` (a number format only with plain numbers,
+  as zsh's reads them as arithmetic), `true`, `false`, `:`, `test`/`[`
+  (numbers compared only when they're plain), `exit`, `return`, `shift`,
+  `break`, `continue` (a plain number), `read -r`, `wait` and `kill` (`$!`, a
+  variable only ever set from it, a plain number or `%1`), `pwd`, `which`,
+  `type`, `command -v`, and `.`/`source` of a file of the repo's by a path
+  (`./lib.sh`), followed as part of the same shell.
+- A file of the repo's (a shell script or JavaScript, followed, and hashed);
+  `sh`, `bash`, `zsh`, `dash` or `ksh` with a script, and `node`, `bun` or
+  `tsx` with a file (`node` with `--no-warnings` and the like at most; `bun`
+  and `tsx` not beside a `bunfig.toml` or a `tsconfig.json` with `paths`, and
+  `bun` not beside a `.env` that sets `NODE_OPTIONS` and the like); `npm run
+  x`, `npm test`, `pnpm run x`, `yarn run x` and `bun run x` for a script
+  that's in `package.json`, followed (with `pre` and `post`) as a script with
+  the package's `node_modules/.bin` first on PATH, and not beside an `.npmrc`
+  with a key outside that short list, a `.pnpmfile.cjs`, or a Yarn `yarnPath`
+  or plugin; `env`, `nohup`, `nice` and `timeout` only around a script of the
+  repo's.
+- A script outside the repo, run by an interpreter or by its path, only if
+  nobody else could have written it, as above, and not a package's own program
+  (a path through `node_modules`, as `npm-cli.js exec x` runs what it's told).
+- Otherwise only programs that load no code from the folder, run nothing
+  they're handed and write no file, every word literal (`HOOK_PROGRAMS`):
+  `cat`, `head`, `tail`, `ls`, `date`, `sleep`, `say` (`-v` and `-r` only, as
+  `-o` writes), `afplay`, `jq`, `grep`, `tr`, `wc`, `cut`, `uniq` (one file, as
+  a second is written), `basename`, `dirname`, `realpath`, `readlink`, `stat`,
+  `pbcopy`, `pbpaste`, `whoami`, `hostname`, `uname`, `tput`, `notify-send`,
+  `logger`. `find` with literal words and none of `-exec`, `-execdir`, `-ok`,
+  `-okdir`, `-delete`, `-fprint`, `-fprintf`, `-fls`. `awk` with a literal
+  program with no `system`, `getline`, `|`, `>`, `@` or `ENVIRON`, and only
+  `-F` and `-v`. Not `tee`, `cp`, `mv`, `rm`, `mkdir`, `touch`, `ln`, `chmod`,
+  `mktemp`, `curl`, `wget`, `sed`, `sort`, `git`, `gh`, `ssh`, `npx` or `bunx`.
+
+Refused, for both: here-docs and here-strings, process substitution,
+backticks, `$((...))`, `[[`, `((`, globs and brace expansion outside a
+`case` pattern, `~user`, zsh's `=cmd`, `$x[1]` and `$x:h`, `${x:-...}`
+and every other `${...}` form, an unquoted `#`, `^` or `!` in a word, `&>`,
+`>|`, `|&`, `&|`, a redirect with no command, functions, `alias`, `eval`,
+`exec`, `trap`, `export`, `VAR=x cmd`, any other builtin of bash or zsh
+(`emulate`, `zmodload`, `r`...), a command named by a variable whose value
+isn't known, and a word worked out as it runs anywhere a program's words are
+checked. Mike's own live commands all keep to it (as of 7 Nov), except
+walkies-arrow's older Pixel check, which still runs perl and was already
+hidden.
 
 ### Trusting a folder's Claude Code hooks
 
 The runner starts Claude in a thread's folder with that folder's own
 settings, `.claude/settings.json` and `.claude/settings.local.json`, and
 its `.mcp.json` (the folder's, and those of the folders above it, up to
-home). Some of what they hold is a command Claude runs by itself: `hooks`
-(a SessionStart hook runs as the CLI starts), `statusLine`,
-`subagentStatusLine`, `fileSuggestion`, `apiKeyHelper`,
-`proxyAuthHelper`, `awsCredentialExport`, `awsAuthRefresh`,
-`gcpAuthRefresh`, `otelHeadersHelper` and `extraKnownMarketplaces`, and
-an MCP server with a `command` or a `headersHelper`. The settings' `env`
-counts too, as a whole: nothing in it runs, but any variable can send
-Claude's traffic and the user's login elsewhere (`ANTHROPIC_BASE_URL`,
-`ANTHROPIC_API_KEY`, `HTTPS_PROXY`, `CLAUDE_CODE_USE_BEDROCK` and its
-endpoint, `OTEL_*` exporters) or load code (`NODE_OPTIONS`, `PATH`).
-Claude Code in a terminal asks before trusting a folder; the SDK never
-does, so the runner asks instead (`src/claude-trust.ts`), with patch
-trust's store and rules.
+home), and Claude loads the agents, skills and commands in `.claude/agents`,
+`.claude/skills` and `.claude/commands` of the folder and the folders above
+it (up to home), and a skill in `.claude/skills` anywhere under the folder
+once the agent works on a file beside it (CLI 2.1.318). Some of what they
+hold is a command Claude runs by itself: `hooks` (a SessionStart hook runs
+as the CLI starts), `statusLine`, `subagentStatusLine`, `fileSuggestion`,
+`apiKeyHelper`, `proxyAuthHelper`, `awsCredentialExport`, `awsAuthRefresh`,
+`gcpAuthRefresh`, `otelHeadersHelper`, `extraKnownMarketplaces` (and its
+alias `additionalMarketplaces`), an MCP server with a `command` or a
+`headersHelper`, and the `hooks` and `mcpServers` in an agent's, skill's
+or command's frontmatter. The settings' `env` counts too, as a whole:
+nothing in it runs, but any variable can send Claude's traffic and the
+user's login elsewhere (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
+`HTTPS_PROXY`, `CLAUDE_CODE_USE_BEDROCK` and its endpoint, `OTEL_*`
+exporters) or load code (`NODE_OPTIONS`, `PATH`). In a thread that asks
+before tools run (Ask or Auto), so do the parts that let tools run without
+asking, as Claude applies them before the runner's approval card: the
+settings' `permissions` (allow rules, `additionalDirectories`,
+`defaultMode`, anything but `deny`, `ask`,
+`blockReadsOutsideWorkingDirectories` and `disableBypassPermissionsMode`,
+which only narrow), `sandbox` (turning it on lets sandboxed Bash run
+unasked), a skill's or command's `allowed-tools` and an agent's
+`permissionMode`. In Full they grant nothing more, so they don't count
+there. Claude Code in a terminal asks before trusting a folder; the SDK
+never does, so the runner asks instead (`src/claude-trust.ts`), with
+patch trust's store and rules.
 
-- A folder whose settings have none of those (permissions, a model,
-  plugins switched on) asks nothing, and nothing changes. Nor does home,
-  whose `.claude/settings.json` is the user's own.
-- Otherwise the hash covers those parts, by file, and the files inside
-  the folder that their commands or variables name
-  (`bun .claude/hooks/start.mjs`, `"$CLAUDE_PROJECT_DIR"/scripts/x.sh`, a
-  server's args, `NODE_OPTIONS=--require ./x.js`), hashed and not
-  followed. Settings with commands and no `env` hash as they did before
-  `env` counted, so trusting them holds. A settings file that isn't plain JSON counts whole. It's kept
-  in `patch-trust.json` in the folder's list, as `claude:<hash>`, under
-  the same folder key, so a worktree counts as its main checkout and
+- A folder whose settings have none of those (a model, plugins switched
+  on, deny rules; allow rules in a Full thread) asks nothing, and nothing
+  changes. Nor does home, whose `.claude/settings.json` is the user's own;
+  a thread there starts with the user and local settings only
+  (`settingSources: ["user", "local"]`, home named as an extra directory
+  for its CLAUDE.md), as the project source would have Claude pick up the
+  `.claude/skills` of any folder under home as the agent works there.
+  Frontmatter is read as top-level keys at the left margin.
+- Otherwise the hash covers those parts, by file, and every file inside
+  the repo that they reach: each word in them that is a file there, with
+  a `/` or without (`node hook.mjs`, a server's `"args": ["server.js"]`,
+  `NODE_OPTIONS=--require ./x.js`, an allow rule's
+  `Bash(./scripts/x.sh:*)`), and what each command runs in turn, followed
+  as patch trust follows a patch's commands (`src/script-trust.ts`:
+  imports, shell scripts, `npm run`, `make`). Each command (a hook's,
+  `statusLine`'s, a helper's, an MCP server's) is also held to the short
+  list of shell a live patch command is ("The short list of shell",
+  under "Trusting a folder's patches"), without `&`; both must pass.
+  Settings with commands and
+  no `env` or grants hash as they did before those counted, so trusting
+  them holds. It's kept in `patch-trust.json` in the folder's list, as `claude:<hash>`,
+  under the same folder key, so a worktree counts as its main checkout and
   Threadbear's own checkout is always trusted.
+- What the hash can't cover can't be trusted, whatever's stored: a
+  command that runs code it can't follow (`python -m x`, `node .`, `curl
+  ... | sh`, a command in a variable, a dynamic `import()` in a script it
+  runs), a package run by name (`npx`, `bunx`, `pnpm dlx`, `npm exec`), a
+  test runner finding its own tests (`node --test`, `bun test`), an MCP
+  server that sets its own `cwd` (its files are followed from the folder), a
+  program on PATH, anywhere in what a command runs, that may load or run code from
+  the folder by its own rules (a formatter, a test runner, a build tool,
+  `git`, which an alias or `core.hooksPath` makes run anything) rather
+  than a script, a shell, a JS runner, a package script, a function the
+  script defines or a program known to do neither (`echo`, `say`,
+  `afplay`, `jq` and the like, `INERT_PROGRAMS` in `src/script-trust.ts`,
+  which the short list narrows to ones that write nothing), a
+  file or folder in the repo named in an environment variable, or any
+  named there by a relative path (`PATH=./bin`, `PYTHONPATH=.`,
+  `BASH_ENV=./startup` or `BASH_ENV=startup`, `NODE_OPTIONS=--require
+  ./x.js`: whatever reads the variable loads it from wherever it runs),
+  `--preserve-symlinks` for Node, a settings file that isn't
+  plain JSON, `hooks` or `mcpServers` frontmatter that isn't YAML in the
+  one shape read line by line (block mappings and lists, each nested
+  deeper than its key, with one-line plain or unescaped quoted values or
+  one-line `[a, b]` lists: no block scalars, escapes, anchors, tags,
+  comments, flow mappings or quoted keys), other frontmatter that can't be
+  read key by key, more than 300 files, or more than 20,000 folders to
+  look through for agents, skills and commands (nested skills, outside
+  git, or through a link to a folder). Nor can an allow rule (or `allowed-tools`) that covers
+  Threadbear's own tools (`mcp__threadbear...`, `mcp__*`, `*`, or
+  bypassing permissions: `defaultMode` or an agent's `permissionMode`), in
+  a thread that asks first. JavaScript a hook reaches that runs commands
+  itself (`child_process`, `Bun.spawn`) is one too: what it runs isn't
+  followed.
 - While that version isn't trusted, a Claude thread's `patches` has
   `{ id: "claude-settings", source: "claude", file, untrusted, hash,
-  helpers? }`: `file` is the first file with something that runs,
-  `helpers` the other files and the scripts. Codex threads don't get it.
+  helpers?, grants? }`: `file` is the first file with something that runs,
+  `helpers` the other files and the scripts, `grants` (a thread that asks
+  first) what they'd let run without asking, in words ("Allows Bash
+  without asking (.claude/settings.json)"). One that can't be trusted is
+  `{ id: "claude-settings", source: "claude", file, error }` instead, with
+  no hash to trust. Codex threads don't get it.
 - A Claude session starts without the folder's project and local
-  settings (`settingSources: ["user"]`), and gets them back without the
-  parts that run and without `env`, merged as Claude merges them, as flag
-  settings (the SDK's `settings`), so permission rules and the rest still
-  apply. Flag settings can set what Claude ignores from a repo's own, so
-  those are left out of the copy too: `autoMemoryDirectory`,
-  `modelPicker`, `footerLinksRegexes`, `spellcheck`, and `sandbox`'s
-  `ripgrep`, `filesystem.disabled`, `network.strictAllowlist` and
-  `credentials` `allowPlaintextInject`, `awsPairs` and `sigv4`. The
-  folder is named as an extra directory with
-  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, which brings its
-  CLAUDE.md back without its settings. What doesn't come: the folder's
-  `.claude/skills`, `agents` and `commands`, CLAUDE.md files above the
-  folder, and `.mcp.json` servers. The thread gets a `system.note` saying
-  so, once per version.
-- `patches.trust` with that `file` and `hash` trusts it. A session that
-  started without them is replaced by a fresh one (resuming the same
-  conversation) at the next message, as is one that started with them
-  when a new version arrives that isn't trusted. A CLI's own turns
-  between messages keep what it started with.
+  settings (`settingSources: ["user"]`), and gets back, as flag settings
+  (the SDK's `settings`), only what can't run anything or widen access,
+  merged as Claude merges them: the narrowing `permissions` above,
+  `model`, `effortLevel`, `alwaysThinkingEnabled`, `outputStyle`,
+  `language`, `attribution`, `includeCoAuthoredBy`,
+  `includeGitInstructions`, `respectGitignore`, `cleanupPeriodDays`,
+  `enabledPlugins`, `deniedMcpServers`, `disabledMcpjsonServers`,
+  `claudeMdExcludes` and `skillOverrides`. Flag settings sit above project
+  ones, and Claude takes some keys from them that it ignores from a repo
+  (`processWrapper`, `autoMemoryDirectory`, `sandbox` paths), so the copy
+  is a list of what's kept, not of what's dropped. The folder is named as
+  an extra directory with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`,
+  which brings its CLAUDE.md back without its settings. What doesn't
+  come: the folder's `.claude/skills`, `agents` and `commands`, CLAUDE.md
+  files above the folder, and `.mcp.json` servers. The thread gets a
+  `system.note` saying so, once per version.
+- `patches.trust` with that `file` and `hash` trusts it. Trusting the
+  version a thread that asks first was shown also trusts what it runs for
+  a Full thread there. A session that started without them is replaced by
+  a fresh one (resuming the same conversation) at the next message, as is
+  one that started with them when a new version arrives that isn't
+  trusted, or when the thread leaves Full and the folder's grants aren't
+  trusted. A CLI's own turns between messages keep what it started with,
+  except that a session started in Full with grants that aren't trusted
+  for a thread that asks first (`heldGrants`) sends every tool call to the
+  approval check, past the CLI's allow rules, from the moment the thread
+  leaves Full (a PreToolUse hook answering `ask`).
+- What a command reaches is hashed up to the top of the repo, or of the
+  outer repo when an `.mcp.json` or `.claude` folder above the thread's
+  folder is in one (a thread in a submodule).
 - An agent's Edit or Write to one of the settings files trusts them as it
   leaves them; to a script they name, only when an earlier version was
   trusted, as with a patch's helpers. Either only with the file as that
   edit left it, and every other file the settings' hash covers bytes
-  trusted before or another such edit's, as for patch files.
+  trusted before or another such edit's, as for patch files. The same
+  rules as there: only on Full access, only a file inside the thread's
+  folder, and an Edit only of a file that was trusted bytes (or none).
+
+**Agent writes that run as code** (`src/code-writes.ts`). Outside Full
+access, permission to edit a file isn't permission to run it, so an Edit,
+MultiEdit or Write by a Claude thread in Ask or Auto, or a Codex patch
+outside Full access, of a file Threadbear runs by itself always asks: a patch file anywhere (`.threadbear/patches`,
+home's included, which is trusted whatever it holds), anything under
+`~/.threadbear`, a file a patch the runner has hashed covers (a helper, a
+script it names, one it names that isn't there yet), `.claude/settings*.json`
+(home's too), an `.mcp.json`, a script the thread folder's Claude settings
+name, the runner's own data dir (`patch-trust.json` is the trust itself),
+every file a schedule's check on this runner reaches from its folder (the
+check's scripts, what they run in turn, absolute and linked ones, one it
+names that isn't there yet; a check still running though its schedule was changed or deleted since,
+here or in the runner handing over (its running marker says what and where;
+an older release's that doesn't makes every edit ask until it ends),
+paused and finished schedules too, as Resume and
+Run now run them again unasked; read afresh at each edit, so a new or changed
+check counts at once, and a check that runs something it can't follow makes
+every edit in its repo ask): its approval is a digest taken just before the
+shell opens them, so an edit after that would run unattended (Daybreak 126),
+every Claude login's user settings (`settings*.json` and `.claude.json` in
+its config folder, and `~/.claude.json`, by their names whether they're
+there yet or not, and what a link from them points at) and the paths their commands and the thread folder's
+settings' name, there yet or not, from the login's folder or the thread's
+(where hooks run), with what each command reaches as a shell runs it (the
+script, quoted names included, and what it imports or runs in turn), and
+for patches that load without trust (home's, Threadbear's own checkout's)
+what each is a link to, imports and names, absolute or `~/` paths in it,
+and what each command it runs reaches (its scripts outside the folder too)
+from where its commands run: the thread's folder, or for a patch from a folder
+of one of the thread's projects, that folder, as its hooks run there at the end
+of the thread's turns. Its commands are what reaches somewhere a command runs
+(`src/patch-commands.ts`): a call to the `sh` its live functions and `items`
+are handed (as `sh(...)`, `ctx.sh(...)`, taken out as `{ sh }` or handed to a
+helper in the same file), an object's `run`, `setup`, `check` or `teardown`,
+and node:child_process's `exec`, `execFile`, `spawn` and `fork` (their `Sync`
+forms and `promisify` too). Each is worked out from the code as far as it
+plainly can be: strings, templates, `+`, constants declared once with `const`,
+`path.join` and the like, `import.meta.dirname` and `.url`, `fileURLToPath`,
+`homedir()`, a one-line helper (`quote(s)`), `[...].join(' ')` and both sides of
+`a ? b : c`. Anything else is a value worked out as it runs, followed as an
+unset shell variable: fine as a plain argument (`gh pr view ${n}`), and
+something it can't follow where it picks what runs (`node ${script}`,
+`${bin} --help`, `sh -c ${x}`). One command it can't follow (a script that
+isn't there yet included, as the follow stops there) makes every edit ask. A
+file it can't read that way (one that imports a package or a Node module that
+could run something, like `node:cluster`, or passes `sh` or a child_process
+function around, takes a property by a computed name, has a getter, or uses
+`require` or `import()`) is read as before, and so is every other file of
+that patch, as well as exactly. A default export whose actions, hooks or
+worktree aren't written out as objects in it (built from JSON, or a list
+changed after it's made) makes every edit ask, as its commands could be
+anything. A child_process call runs
+from the runner's own folder unless its `cwd` says otherwise, and is followed
+from there. Read as before means: every string in it as a command it
+might run, except for strings found only in place in the patch file's own
+`export default { ... }` as its `icon`, `appliesTo` or `worktree.keep`, or an
+action's, panel's or hook's `title`, `note`, `icon`, `on`, `tell`, `prompt`,
+`url` or `edited`, and plain web addresses with nothing a shell would split or
+expand. How a patch quotes a value it splices into a command is its own
+business, then and now: what's checked is which files it runs. When a patch
+makes every edit ask, the thread says so (a `system.note`, once per patch and
+command, the first time an edit asks for it) and the patch's entry in
+Patches has `editsAsk`: which file, the line and command, why, and what to
+change. A patch's `worktree` setup or check doesn't count either: setup runs what's committed, in a new
+worktree, and the check when a land is asked for, so neither runs what an agent
+just wrote until it has got past a step that's asked about. Its `teardown`
+does count, as it runs in the worktree as the agent left it. A repo's setup has to
+keep that true: `worktree-setup.sh` won't `npm install` in the main checkout while
+it has uncommitted changes. A patch using `this` or a getter gets none of this. A settings hook that can't be followed all
+the way doesn't: those are the user's own hooks, so what they load by a
+name worked out as they run, or from outside the repo they're followed
+in, isn't guarded. What such a hook runs by name (`npm test`, a tool on PATH)
+is the folder's own code, run as its owner set it up, and isn't followed.
+Names are matched as written and as the disk has them (through symlinks,
+a link to a file not there yet included, and without case, as macOS names
+a file either way). The runner's PreToolUse hook answers `ask` for these,
+which reaches the approval card whatever an "Always allow" rule, the
+user's own allow rules or Auto's classifier would have said. The card's
+`title` ends "(Threadbear runs this file as code)", or "(Threadbear can't tell
+whether this file runs as code)" when only the catch-all above made it ask, and
+its `options` have no
+`allowAlways`, and an `allowAlways` answer counts as `allow` once (Codex:
+the thread's file-change rule is passed over for it, and isn't added). What
+it writes still isn't trusted (above): Mike trusts it in Patches. On Full
+access none of this changes anything.
 
 **Built in**, from the folder alone:
 
 | patch | when | panel |
 |---|---|---|
-| `convex` | a folder with `convex/` and a `package.json` or `convex.json` beside it (a bare folder called `convex` isn't enough) | `convex.dashboard`, a `url` panel: `https://dashboard.convex.dev/d/<name>` for the `CONVEX_DEPLOYMENT` in `.env.local` (then `.env`), `http://127.0.0.1:6790` for an anonymous local deployment, the dashboard's front page with no deployment yet. A cloud deployment's panel also has `convex`, with the deployment's URL from the `.env.local` (then `.env`) line ending `CONVEX_URL` (`CONVEX_URL`, `VITE_CONVEX_URL`, ...). Only those lines of the file are read |
+| `convex` | a folder with `convex/` and a `package.json` or `convex.json` beside it (a bare folder called `convex` isn't enough) | `convex.dashboard`, a `url` panel: `https://dashboard.convex.dev/d/<name>` for the `CONVEX_DEPLOYMENT` in `.env.local` (then `.env`), `http://127.0.0.1:6790` for an anonymous local deployment, the dashboard's front page with no deployment yet. A cloud deployment's panel also has `convex`, with the deployment's URL from the `.env.local` (then `.env`) line ending `CONVEX_URL` (`CONVEX_URL`, `VITE_CONVEX_URL`, ...). Only those lines of the file are read, and a file over 64 KB is skipped as if it weren't there |
 | `xcode` | a folder with an `.xcodeproj` or `.xcworkspace` | `xcode.simulator`, an `image` panel drawn by `panels.render` |
 | `worktree` | a thread with a worktree of its own (see Worktrees) | no panel: the action `worktree.land`, "Land", which runs `tb land` |
 
@@ -2932,7 +4830,10 @@ missing (a fresh Mac, another runner) or expire. Then `panels.convexKey`
 fails with `-32040` and the Mac panel offers Sign in to Convex instead of
 the CLI's error: it calls `panels.convexLogin`, opens the `url` it answers
 with, shows the `code`, and polls with `check` until it's done, then loads
-the dashboard. `-32041` (the login can't reach the deployment) gets Sign in
+the dashboard. The app opens `url` only if it's Convex's own device page
+(`https://auth.convex.dev/device`, no other port or user name): a runner,
+maybe another Mac's, sends it, and any other answer, first or on a later
+`check`, stops the sign-in with that said rather than opening it. `-32041` (the login can't reach the deployment) gets Sign in
 as someone else, the same with `force`. No terminal either way.
 
 ## Highlights
@@ -2953,7 +4854,7 @@ type Highlight = {
   path?: string         // file: absolute
   how: "pinned" | "written" | "opened" | "mentioned" | "created" | "committed"
   note?: string         // a pin's reason, in the agent's words
-  show?: true           // a pin the agent asked to have shown straight away
+  show?: true           // no longer sent: an older runner's pin asked to be shown
   sha?: string          // commit: short sha
   branch?: string       // commit
   pushed?: true         // commit: a later git push in the thread sent its branch
@@ -2982,7 +4883,8 @@ time a client asks and then from where it got to:
   must exist.
 - **Mentioned**: links in an `assistant.text` (Markdown links and bare
   URLs) and absolute or `~/` paths of files that exist (in a link or in
-  backticks). A GitHub pull request's URL is a `pr`.
+  backticks). A GitHub pull request's URL is a `pr`. A URL over 2,000
+  characters isn't one.
 - **PRs created**: pull request URLs in the output of a command that ran
   `gh pr create`.
 - **Commits**: the `[branch sha] message` line `git commit` prints. A
@@ -2990,11 +4892,39 @@ time a client asks and then from where it got to:
   marks that branch's commits `pushed`.
 
 **Pins.** An agent pins with the `pin` tool: `{ path? | url?, title?,
-note?, show? }` (a path relative to its folder is fine; it must exist).
+note?, show? }` (a path relative to its folder is fine; it must exist;
+a url is at most 2,000 characters).
 A pin of something already found is the same item, now pinned. `show`
-asks the app to open it in the pane now, so an agent shows Mike a
-mockup there instead of running `open`. `unpin { id }` takes one off
+asks the app to open it in the pane, so an agent shows Mike a mockup
+there instead of running `open`. It's a `panelRequest` (see Showing
+panels) with `panel: "highlights"` and `highlight` naming the pin, so it
+opens when Mike is looking at the thread, now or later, and every pin
+with `show` asks again: the same page pinned after an edit comes up
+again. (It was a `show` flag on the item until 8 Nov 2026, which the app
+only acted on the first time it saw it, and never for a thread it hadn't
+fetched yet.) The app opens the pin over Highlights, fetching the
+thread's highlights first if it hasn't got that one, then calls
+`threads.panelShown`; one that's gone opens Highlights. The tool waits
+up to 2 seconds for that, as `show_panel` does, and says which. Only the pane: a file shown this
+way never opens in its app (a project file included), and a link only
+opens by itself if it's a web page, where a click on it would go. `unpin { id }` takes one off
 again. The tools' descriptions say when to use them.
+
+The Windows desktop app refuses network shares and device paths before
+probing a local file, including a hover card or file search. Its resolver
+checks each link or junction without following it, refuses mapped network
+drives, and holds checked names against replacement while
+resolving. It normalizes dot segments before following links and refuses
+ambiguous names ending in a dot or space. Local links to local files keep
+working. Windows reads its local file previews and folder listings under
+this guard, without asking the runner to resolve the raw path again; unsafe
+child links remain visible by name without probing their targets. Local
+pictures are decoded from a guarded byte snapshot in the background. Reads,
+directory enumeration and editor saves reuse checked handles; ordinary
+writers can keep a log or document open while it is previewed.
+Folder thumbnails use guarded bytes too, and omit rows whose size couldn't
+be checked. A Windows drag also checks the volume and file ID, so a hard
+link swapped in at the same path isn't the file that was grabbed.
 
 **The brief.** The librarian's look (see Projects) also answers with a
 line or two on where the thread itself is up to, kept on the thread and
@@ -3012,6 +4942,8 @@ export default {
     setup: "./scripts/setup.sh",    // run in the new worktree before the first turn; optional
                                     // (one script and plain words: see "Trusting a folder's patches")
     check: "./check.sh --quick",    // run by `tb land` before main moves; optional
+    teardown: "./scripts/teardown.sh", // run in the worktree's root when the thread is archived
+                                    // or deleted, before the cleanup; optional (as setup)
   },
 }
 ```
@@ -3020,7 +4952,7 @@ The first patch in the thread's own folder chain with a `worktree` wins;
 `~/.threadbear/patches/` and project folders never count. The repo is the
 git toplevel of the folder holding `.threadbear/`, and its main checkout
 is the one with `main` checked out. A malformed `worktree` (not an object,
-or a `setup` or `check` that isn't a command) is the file's `error`.
+or a `setup`, `check` or `teardown` that isn't a command) is the file's `error`.
 
 A new thread in such a repo (from `threads.create`, `create_thread` or a
 schedule, unless `worktree: false`) gets, before its first turn starts:
@@ -3034,16 +4966,50 @@ can't be made (a leftover folder or branch of that name, no checkout on
 `main`), a `system.note` says why and the thread starts in the folder
 asked for. The summary carries `worktree` from then on.
 
+`tb land` rebases first (refusing straight away on a conflict), then takes
+an OS lock at `threadbear-land.lock` in the repo's common git directory,
+rebases again on the main it finds, and holds the lock through the check
+and fast-forward. The CLI reads the patch's check after rebasing.
+Other landings of that repo wait, even from
+other CLI processes; exiting releases it. Those waiting are queued in
+`threadbear-land-queue/` there, and the next holder checks them all
+together with its own and lands them at once (docs/thread-worktrees.md,
+"Landing together"). A failed grouped check prints its exit code and the
+last 40 lines of output (up to 8,000 characters) before retrying smaller
+groups; it only refuses an individual landing if that landing's own check
+fails. A patch load error,
+or a check that changes the branch or leaves changed or untracked files,
+stops the landing.
+The Land command action has an hour for its wait and check, rather than
+the usual ten-minute command limit. The fast-forward names the checked
+commit, so it cannot pick up a later, unchecked branch tip.
+
+Hand-merges from borrowed worktrees also take this same lock before
+rebasing and checking, and keep it through the fast-forward. A plain git
+merge does not take the lock; it can invalidate a queued landing's check.
+Rebased combinations always need validation again, even if the changed
+files do not overlap. See docs/thread-worktrees.md for the command.
+
 `tb land`, in the worktree, refuses with uncommitted changes, rebases on
 main (a conflict aborts and names the files), runs `check`, then
 `git merge --ff-only` in the main checkout (refused, and nothing changed,
 if main's own uncommitted changes are in the way) and prints what landed.
 It never pushes. `--dry-run` stops before main moves.
 
-When the thread is archived or deleted, a worktree whose branch is on main
+When the thread is archived or deleted, `teardown` runs first in the
+worktree's root, whether or not the branch landed (an `action.run` with
+`trigger: "worktree.teardown"`, outside any turn; for a deleted thread only
+a notice if it didn't run or failed). It has the action timeout, past
+which it's ended (SIGKILL if SIGTERM doesn't do it), and a failure is
+shown but doesn't stop the cleanup. It runs once per archive, and only
+while the folder is still the thread's own worktree on its branch, not a
+link to somewhere else. Then a
+worktree whose branch is on main
 (or has nothing of its own) is removed with its branch; otherwise both stay,
 with a `system.note` saying how to land or drop them. A thread whose
-worktree was removed carries on in the main checkout, with a note.
+worktree was removed carries on in the main checkout, with a note. One whose
+worktree stayed carries on in it, and its next turn says (to Mike and the
+agent) that the teardown ran, so what setup made may be gone.
 
 ## Showing panels
 
@@ -3056,7 +5022,9 @@ or resizes a panel that's open: Mike's layout is his.
 `panel` is `highlights`, `browser` (`threadbear.browser`) or `patches` (the thread's own; Patches only when
 it has patches), one of the thread's `panels` by id or title (any case),
 or `usage`, `updates` or `connectors` (the app's Usage, Updates and
-Connectors panels). `where`
+Connectors panels). `reload: true` loads a
+web panel's page afresh as it's shown, for an agent that has just changed
+it (a patch's page served from its folder, say). `where`
 says where a closed one opens: `tab` (a tab beside the thread, which
 closes again when the main panel moves on, as a review's does), `left`,
 `right`, `top` or `bottom` (along that side of the window), or `window`
@@ -3071,6 +5039,9 @@ type PanelRequest = {
   panel: string         // "highlights", "patches", "usage", "updates", "connectors", or one of the thread's panels' ids
   title: string         // the panel's name: "Highlights", "Convex"
   where?: "tab" | "left" | "right" | "top" | "bottom" | "window"
+  highlight?: string    // pin with show: the pin to open (panel is "highlights")
+  reload?: true         // show_panel's reload: a url panel's page is loaded
+                        // afresh (from its own address) as it's shown
   at: string            // when the agent asked
 }
 ```
@@ -3088,6 +5059,12 @@ clears it too: he has seen the reply it went with. The tool waits up to 2
 seconds for `threads.panelShown`, so its answer says whether Mike has the
 panel in front of him now or will when he next looks.
 
+A request naming a pin waits for a successful highlights answer requested
+for that pin before a missing pin falls back to Highlights. Other pane or
+thread updates and failed fetches leave the request waiting; later fetches
+from a busy turn do not hold back the answer it needed.
+Transient fetch errors are retried while Mike is looking at that thread.
+
 During a handover the request stays with the thread on the runner that
 has it, and the primary passes `threads.panelShown` on as it does any
 thread's request.
@@ -3097,54 +5074,46 @@ the authenticated `threads.showPanel` RPC. The primary checks the Mac app's
 connection before forwarding to a draining runner. An unavailable app leaves
 no request. An accepted request can be pending without changing the selected
 thread, and its `shown` field says whether the app already acknowledged it.
-The Mac app advertises `browserPanel: true` in `hello`; a Browser request
+The Mac app advertises `browserPanel: true` in `hello`, as does the GPUI app
+on a Mac; a Browser request
 returns unavailable for older apps that cannot promise this handoff path.
 
-BrowserBear uses this only for `handoff`, after checking that the exact Chrome
-tab/profile can be displayed. It marks the tab Your turn and keeps it in the
-Browser panel, including when the panel wasn't previously open. Without a
-connected Mac app or a displayable profile, it uses Chrome's native window.
-The Mac app also opens Browser when its selected thread has a tab marked Your
-turn. That waiting tab survives the one-shot request being cleared by a message,
-so a later return to the thread still shows the handoff. A new handoff selects
-its tab once; reopening preserves any tab the user picked afterwards.
+BrowserBear uses this only for `handoff` of a page in the agents' browser, which
+has no in-page pill: the page's window comes to the front and the Browser panel
+shows it marked Your turn with Done, including when the panel wasn't previously
+open. The Mac app also opens Browser when its selected thread has a tab marked
+Your turn. That waiting tab survives the one-shot request being cleared by a
+message, so a later return to the thread still shows the handoff.
 
 ### The Browser panel
 
-The Mac app's Browser panel uses BrowserBear's existing private Unix socket
-(`~/Library/Application Support/BrowserBear/browserbear.sock`). Its
-`panelState` command reports connected Chrome profiles and pages associated
-with threads by ordinary BrowserBear commands. Profile names and emails stay
-visible in the panel; choosing one opens a new tab in that exact profile.
-The page keeps its existing Chrome session. No cookies, passwords, OAuth
-tokens, or browser profile files are imported.
+The Mac apps' Browser panel (Swift's `AgentBrowserPanel.swift`, GPUI's
+`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
+(`~/Library/Application Support/BrowserBear/browserbear.sock`). It lists the
+pages a thread is using, each with a still and a Show window button. It doesn't
+stream pages or send input to them (since 8 Nov 2026): the page is used in its
+own real window, in the agents' browser (Helium) or in one of the user's Chrome
+profiles.
 
-A persistent socket begins with `{id,cmd:"panelAttach",thread,args:{tab,profile}}`.
-BrowserBear verifies the thread owns that tab and, on reconnection, that its
-CDP target identity still matches. `panelCdp` carries the page's input and
-display commands; `panelWindow` pauses the panel for Chrome's native window.
-Replies use `{id,ok,result|error}`. Events use `{method,params}`: page frames,
-dialogs and `panelError`. The tab and its exact profile instance identify the page. `panelResume` is an
-explicit return/reconnect action, and `panelShowChrome` opens its native window
-even when capture failed. Only one panel can control a given tab. Closing the
-connection stops capture and removes the panel's viewport and focus overrides.
-Chrome detaching the debugger stops the panel without reattaching it.
+- `panelState` reports connected Chrome profiles and the pages in them that
+  ordinary BrowserBear commands associated with threads. Pages in the agents'
+  browser come from `agent/tabs.json` in BrowserBear's folder, which also names
+  the browser (`browser`).
+- `{cmd:"panelStill",thread,args:{tab,profile,width}}` returns
+  `{data,at}`: a small base64 JPEG of the page, or `data: null` when there's
+  none just now. BrowserBear refreshes it at most every 3 s in the agents'
+  browser and every 20 s in a Chrome profile (its debugger keeps Chrome's
+  "started debugging" bar up), and never takes one of a page handed to the user
+  in their own Chrome.
+- `{cmd:"panelShow",thread,args:{tab,profile}}` brings the page's real window
+  to the front.
+- `markDone {tab}` is the Done button for a page waiting on `handoff --wait`.
 
-Frames are captured sequentially through the existing extension, with socket
-backpressure; they aren't stored or mirrored to Convex. BrowserBear stores
-thread/tab/profile/target associations and cached page titles in `panel-tabs.json` (0600) so a
-service restart can reconnect a page without trusting a reused tab number.
-Viewport changes and captures are serialized so resizing cannot race a frame;
-input and dialog answers bypass that render queue. Existing profiles render at
-least 360 CSS pixels wide, scaling the picture and input into narrower panels.
-Native-window and debugger Stop states persist across remounts and require an
-explicit return/reconnect. A user-owned tab requires an explicit Show this tab
-here action before the panel changes its viewport. With BrowserBear extension 0.3.6 or newer, popups are associated only by
-Chrome's exact opener tab identity in the same profile. Older extensions keep
-using the panel for ordinary pages, with new windows opening in Chrome.
-Dialogs already open at attach are replayed, and a heartbeat keeps a displayed
-JavaScript dialog attached until it is answered.
-The separate `--profile agent` Chrome retains its existing direct CDP path.
+BrowserBear checks that the thread owns the page in that exact profile (the agents'
+browser is `agent-chrome`), as the same tab number can be in two. Replies use
+`{id,ok,result|error}`. No cookies, passwords, OAuth tokens or browser profile
+files are read or imported, and stills stay in memory on this Mac. Both sides
+ignore fields they don't know.
 
 ## Connectors
 
@@ -3159,7 +5128,13 @@ the base is used), else the `connectors` MCP server's `url` in the main
 login's `~/.claude.json` (only that field is read). `connectors.url: ""`
 or `connectors.enabled: false` turns it off, as does
 `THREADBEAR_CONNECTORS_URL=off` (tests); `THREADBEAR_CONNECTORS_URL`
-set to a URL wins over both.
+set to a URL wins over both. Its calls carry the gateway's token, so the
+URL must be `https:`, or plain `http:` only to this machine (`localhost`,
+`127.0.0.0/8`, `[::1]`), with no name or password in it
+(`runner/src/secure-url.ts`). One that isn't is not used, and doesn't
+fall back on the next place: the gateway stays off, `connectors.status`
+says why (`error` with state `off`) and so does the log. Every request to
+it (`/health` too) refuses redirects, so a 307 can't pass the call on.
 
 **Status.** The runner asks the gateway's open `GET <base>/health` every
 3 minutes, and when the app passes `refresh` to `connectors.status`
@@ -3242,6 +5217,27 @@ thread can be in several projects, and it keeps `goals`, `state` and
 the librarian and the agents do. Kept in `projects.json` in the data dir;
 which projects a thread is in is kept with the thread.
 
+**Decisions** (the `projectDecisions` experiment, Mac app only so far).
+The app gathers a project's open cards of asks at the top of its page from
+what it already has: a thread is a decision while its summary is waiting
+on Mike (`needs` "you", not busy) with an `asksSeq` and an unticked ask.
+There's no request of its own: an answer there is the `threads.send` the
+thread's own card makes with an empty composer (the picked answers'
+`text` and `answers`), so the agent can't tell where it was answered.
+
+**Parts.** A project can be a part of another (`parentId`), for one
+body of work with separate strands (Threadbear, its GPUI port and its
+Android app), so each part keeps its own goals, state and notes rather
+than every thread being told all of them. One level only: a part can't
+have parts, and a project with parts can't become one. A thread in a part
+is told the parent's title and goals in its brief, then the part's own
+(see "The brief"); a thread in the parent is told the parts' names. The
+librarian doesn't set parents: Mike does, or an agent with `update_project`'s
+`parent`. Merging a project moves its parts to the kept one (or makes them
+projects of their own if that one is a part); deleting one makes its parts
+projects of their own. Parts go to Convex as projects of their own: the
+phone and the website list them flat, without `parentId`, for now.
+
 **Patches.** A thread loads patches from, in this order: `~/.threadbear/`,
 each folder of each of its projects (the built-in ones and the patch
 files found walking up from it, each folder once), then its own folder
@@ -3259,7 +5255,9 @@ gave every chip twice.
 A fresh session (a new thread, a move or account change that starts a new
 native session) gets the brief as instructions: each project's title,
 folders, goals and state, at most about 2,000 characters in all, and that
-`read_project` has the notes. Claude gets it appended to the system
+`read_project` has the notes. A part's block starts with its parent's
+title and goals (not the parent's state or notes); a parent's ends with a
+line naming its parts. Claude gets it appended to the system
 prompt, Codex as developer instructions. A live or resumed session (Claude
 Code ignores new instructions on a resume) hears about a project it hasn't
 been told about at the start of its next message, in a line beginning
@@ -3287,8 +5285,9 @@ daily budget, never for private folders). It looks at a thread when:
 - another thread is hibernating until it has done something (end_turn's
   `waitFor` with `until`): after any completed turn, its CLI's own too,
   10 seconds later (`waited-on`, never skipped as quiet). The look lists
-  those threads and their `until`, and its answer's `met` (`{ "<id>":
-  "what shows it has" }`) marks each wait done (`waitMet`), with this
+  those threads and their `until`, and its answer's `met` gives each a verdict
+  (`{ "<id>": { "met": true|false, "why": "what shows it" } }`); only
+  `met: true` with a `why` marks the wait done (`waitMet`), with this
   thread's latest reply; the waiter wakes once all its waits are done. A
   private folder's thread gets no looks, so a wait on one only ends at
   its time.
@@ -3318,6 +5317,14 @@ back. It never takes out a pinned project or one an agent added.
 A project the thread isn't in yet needs a reason that says it fits: an
 id with no reason, or one like "Not that; ignore", is dropped and
 logged, and a thread nothing clearly fits stays unfiled.
+
+The folders it gives a project (a new one's, or `addFolders`) are only
+repos no other project has, sits inside or holds, and never a folder in
+a git worktree: a guessed folder pulls in every later thread that works
+there. A new project whose repos all belong to other projects isn't made
+(the thread is that project's work), though one with no folders at all
+(a house job) still is. Mike and agents can still share a folder between
+projects on purpose.
 
 Leaving a project out of its answer doesn't take the thread out of it, so
 it doesn't flap from turn to turn. A look takes the thread out of one of
@@ -3361,7 +5368,12 @@ project in an `icons/` folder, then favicons and logos. Wide pictures,
 template (menu bar) icons, other image sets, and anything under
 `node_modules`, build output, docs or tests are passed over, as is one
 under a folder named for something else (`public/inventory/icon.svg` is
-the inventory's). The best is copied in, so the app never reads a repo. It
+the inventory's). A manifest's icon counts only if it's named like a
+picture and is a file of the repo's own, not a link out of it. The best is
+copied in, so the app never reads a repo, and only if its bytes say it's a
+picture; on Linux ImageMagick gets it with its decoder named (never one it
+picks, as its MSL and MVG ones are scripts), and an SVG is drawn only by
+rsvg-convert. It
 looks again a few seconds after a project is made or its folders change,
 and every hour at all of them, copying again when the file has changed or
 a better one has turned up. A project with no picture gets an SF Symbol:
@@ -3468,8 +5480,72 @@ kept in `schedules.json` in the data dir.
   it, `[Scheduled: "<title>", <whenText>]`, so the agent knows Mike didn't
   just type it, and its `user.message` has `origin: "schedule"` and
   `scheduleId`. A message for a thread that's busy waits for the running
-  turn to end (it doesn't go into it), then starts its own turn. A snoozed
-  or archived thread comes back to the inbox, as with any message.
+  turn to end (it doesn't go into it), then starts its own turn. While it
+  waits, only the newest queued reminder per schedule is kept,
+  so rebooking a long-running job's check-in cannot build a pile. Messages
+  from Mike and other threads can still join the active turn. If a message
+  has to wait for a fresh CLI, it goes before scheduled reminders; other
+  messages keep their order. Queued runner notifications also yield to
+  ordinary messages. When an ordinary message reaches the agent, pending
+  automatic inputs are marked `beforeMessage: true` in `QueuedSend`.
+  If the agent then ends with archive, snooze or waitFor, those older
+  inputs are held through that wait instead of overriding it. This also
+  applies when ordinary input joins a background-opened CLI turn; automatic
+  notifications alone do not grant that parking path. Inputs
+  arriving later still prevent putting the thread away. An older reminder
+  delivered later tells the agent that newer instructions take precedence.
+  An interrupted, unread peer message is queued again ahead of automatic
+  inputs; saved interrupted user messages hold automatic inputs until the
+  user writes again. A fresh ordinary peer message is told to keep stopped
+  work paused; it never carries or settles the unread user request. Retried peer inputs carry `retryAfterInterrupt: true`
+  and count as automatic redelivery, so a saved user cancellation holds them
+  too. Held queues release idle CLIs and survive crash recovery. Old queues are compacted to the latest reminder
+  per schedule, with a durable local note for each superseded delivery so
+  retrying a lost reply cannot bring it back. Reminders carrying check output
+  are preserved separately: that output may contain items no longer in the
+  check's storage. New queued sends carry `preserveSchedule: boolean` from
+  the scheduler, so a quoted check report in the reminder's own text does
+  not disable coalescing. Legacy queues infer this from the check suffix,
+  conservatively retaining held-check notices too. Repeated Run now requests
+  also replace a pending reminder
+  from the same schedule; they cannot hold up ordinary messages. Pausing or
+  deleting a schedule does not retract its already accepted message. A
+  thread kept by a draining runner receives it there through
+  `drain.sendScheduled { threadId, text, scheduleId }` → `{ turnId }`,
+  with `origin: "schedule"` and `queue: true`, once its turn ends and
+  background work is all that keeps it there. Until it can start the turn
+  immediately, the run stays due on the primary: recovery after an old
+  runner crashes discards its unsent queue. A slow draining process holds
+  only its own schedule's send, while other schedules continue.
+  After 12 hours on the old release, scheduled messages wait for handover
+  so recurring check-ins can't keep resetting its quiet spell.
+  A draining release that
+  doesn't know this method leaves the run due until its thread comes across.
+  Supersession receipts are `system.note` events with
+  `supersededReminder: <messageId>`. Their `turnId` is the active turn, or
+  absent between turns: the discarded reminder never owned a running turn.
+  Clients ignore the optional receipt metadata and fold the note normally.
+  New primaries use `drain.sendScheduledOnce { threadId, text, scheduleId,
+  run, since?, preserve? }` instead. Optional `preserve` carries that same
+  check-data flag across handovers; older runners may omit it. `run` identifies
+  the cron slot, one-off slot and
+  accepted run count, or backend Run now request; rearming a consumed
+  one-off time gets a new id, while manual cron runs leave its due id alone.
+  `since` is its earliest possible delivery time, bounding the log lookup.
+  The lookup includes five minutes before it for clocks on other runners.
+  the schedule, thread and run produce a stable message/turn id. Both the
+  draining runner and a primary that adopts it acknowledge an already
+  logged delivery instead of sending again after a lost reply. A message
+  logged before `turn.started` failed is reused when that start is retried.
+  The old method remains for older primaries; a draining release without
+  the keyed method leaves the run due until handover. Falling back would
+  restore duplicate deliveries after a lost reply, so it isn't used.
+  An archived or snoozed thread comes back to the inbox, as with any message. One it
+  brought out of the archive (`unarchivedBySchedule` on the record, with who
+  had archived it) goes back, archived by them again with a `system.note`,
+  when that run finishes with `needs: "nothing"` and nothing left running
+  or queued; one that needs Mike, fails or waits stays out. Mike writing to
+  it, or archiving or unarchiving it himself, clears the mark.
 - **New threads** get the schedule's title and settings and are made the
   way `threads.create` makes them. One with a `poolId` starts on that
   pool's pick of its logins at the time (Which login), and stays in the pool.
@@ -3498,11 +5574,40 @@ kept in `schedules.json` in the data dir.
   as above; before sending it takes the run with `sync:claimSchedule`,
   which says no unless the row is still due at that `nextRunAt` and
   nobody holds it (a claim lasts 2 minutes), so a run is sent once even
-  while two runner processes share a `runnerId` in a handover. Then
-  `sync:scheduleRan` records it and the next time. Making, changing and
+  while two runner processes share a `runnerId` in a handover. What it
+  sends is the claimed schedule as it is once the claim (and its check)
+  come back: still there, still this runner's, and the same schedule
+  (`createdAt`), or nothing is sent and the claim is let go. The main Mac
+  reads every runner's rows, so a row another runner's key saved under a
+  deleted id must never be sent in place of the one it claimed. Then
+  `sync:scheduleRan` records it and the next time. Until the backend has
+  that, the row still says the run is due, and once the claim lapses it
+  would be sent again (THREADBEAR-15: a daily schedule sent twice when the
+  network dropped as it was recorded and a self-update's new runner read
+  the row). So the run is written to `schedule-runs/` (a file each) first
+  and tried again every tick until `scheduleRan` lands, by the next runner
+  process if need be, and meanwhile laid over the row the subscription
+  brings, so it isn't due again here; the `nextRunAt` it ran at is never
+  claimed again. If the row was edited meanwhile but still says that time,
+  the run takes the row's `updatedAt` and is told again. `scheduleRan`
+  counts a run it already has (same `lastRun` time, outcome and thread)
+  once, and one older than its `lastRun` (left in flight by a runner
+  process that has gone) changes nothing but the claim. A runner key's
+  schedule keeps 400 bytes of its 16 KB for that run record. Making, changing and
   deleting go straight to the backend and answer once it has them; with
-  no backend reachable they fail with `-32000` saying so. Nothing fires
-  without the backend. The first time a runner meets a backend of API 9
+  no backend reachable they fail with `-32000` saying so. A transport
+  failure includes known network error codes or timeout/abort names from
+  its causes (for example `ECONNRESET` or `TimeoutError`), without copying
+  cause messages, addresses or request data.
+  Saves are not retried automatically: a lost reply may follow a committed
+  write. Pausing, deleting or editing a schedule leaves messages already accepted
+  into a busy thread's queue as they were when sent. Nothing fires
+  without the backend. After a failed first heartbeat, the runner retries
+  after 1 second, doubling the delay up to a minute until it hears the
+  backend, so a brief startup outage doesn't hold schedules for a minute.
+  Key refusals and rate limits keep the normal minute interval. Once the
+  first heartbeat succeeds, heartbeats stay a minute apart.
+  The first time a runner meets a backend of API 9
   it moves its own `schedules.json` up, under its `runnerId`, and from
   then on the file is only the copy. With sync off, or an older backend,
   schedules stay the runner's own file as before.
@@ -3511,6 +5616,48 @@ kept in `schedules.json` in the data dir.
   gone (`scheduleGone`, kept a day), asking again from 5 seconds before the
   newest row it heard. A claim doesn't count as a write for this. An older
   runner goes on using `sync:schedules`.
+- **Checks**. A schedule's `check` is a
+  shell command run first, in its folder, each time it's due
+  (`src/schedule-check.ts`). For a thread still on a draining runner, its
+  folder comes from that runner's thread summary. If the summary isn't
+  available during handover, the run waits and a new check approval is
+  refused until the folder is known; it never falls back to the runner's
+  data folder. It runs by itself from then on, so it's bound to
+  what was approved: `checkDigest` in `src/patch-trust.ts` follows the command
+  from its folder, as patch trust follows an action's, and hashes the command
+  and every file it reaches, scripts outside the repo that it runs by a path
+  included (each from the folder it runs in, so its `./x` is there, with its
+  own repo for what's the script's own; one it sources is hashed but can't be
+  followed, as it can change the shell it's sourced into). The hash goes in
+  `patch-trust.json`, as `check:<hash>` in that folder's list (so a worktree
+  counts as its main checkout), written only by the runner the check runs on:
+  making a schedule with a check, or passing `check` to an update, approves
+  it as it is then. Nothing else does: an update that only names a folder,
+  the same one or another, approves nothing, so a check moved to another
+  folder is held there until it's passed again (the apps' editors send the
+  folder only when it changed, and show no check; security review, 11 Nov
+  2026). `update_schedule` with a new folder passes the check along, so it's
+  approved there as that call's card showed it, command and folder (as it
+  is, from Full), and refuses if the check changed while the card was up. The backend's row says what
+  to run, never that it was approved. Before each run it's worked out afresh,
+  and the check doesn't run unless that hash is stored and its folder is
+  there. A script changed, a link retargeted, a file that turned up, a thread
+  moved, a row another client changed, or a check made for this runner from
+  another all count. The first run then goes ahead without the check,
+  saying so, and later ones are skipped (`lastRun.note`) until that version
+  of what it runs is approved: `update_schedule` with the same check, which
+  from a thread that asks first is a card as any check is. From such a
+  thread a check that can't be followed all the way (`python3 x.py`, `eval`)
+  is refused before any card. The card's hash and folder go with the save,
+  which binds that or nothing, so scripts changed or a thread moved while the
+  card was up change nothing. `schedules.create` and `schedules.update` take
+  them as `checkCard`, for a draining runner's tool call: it can only refuse.
+  A check that turns out to be this runner's with no folder to compare (a
+  `runner` naming this one, with no `folder`) is refused too. A Full thread, the app or `tb` may still set one, as it can run
+  anything anyway: it's bound to what could be followed, and what the check
+  loads past that isn't. Programs on PATH and installed packages aren't
+  followed, as for patches. Threadbear's own checkout binds only the command.
+  A change another process makes while the check runs isn't caught.
 - **Agents** make and change schedules with the `threadbear` tools
   (`schedule_message`, `list_schedules`, `update_schedule`,
   `delete_schedule`); `createdBy` is their thread. By default an agent's
@@ -3522,17 +5669,31 @@ kept in `schedules.json` in the data dir.
 
 Step 6 part 2 (docs/step6-plan.md). The Mac app lists every runner's
 threads: this runner's from this runner as always, the others' from the
-backend. To open one of another runner's threads the app connects to that
-runner itself. Runners never talk to each other.
+backend. It opens them through its own runner and the backend ("Other
+runners' threads through the backend", below). Runners never talk to each
+other, and the app never connects to another Mac.
 
 - **The sidebar table.** With a backend of API 12, each runner keeps one
   `threadIndex` row per thread there: `threadId, title, cwd, accountId,
   provider, model?, status, needsYou, unread, preview, createdAt,
-  lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?`
-  (`startedBy` from API 23, without its `threadId`; `asked` from API 32). It writes a row when any
+  lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?`
+  (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74). It writes a row when any
   of those but `preview` and `lastActivityAt` changes (those two go along
   but never cause a write), and on its first write after starting it
   drops rows for threads it no longer has. A deleted thread's row goes.
+  Archived threads have rows too, so the app's Archived list has other
+  machines' archived threads to open and unarchive. A runner key's rows
+  are capped (`CAP.indexRows`), and past the cap its oldest archived row
+  gives way before a live one; a backend before API 54 dropped a runner
+  key's archived rows, and a runner sends those again once on first
+  hearing 54 (its sync cache's `index.archived` says it has).
+- **Thread ids.** A thread id is 1 to 64 letters, digits, `-` and `_` (a
+  runner makes UUIDs). The backend lets a runner key make a thread or a
+  sidebar row only under an id of that shape (`isThreadId`), and the
+  runner's `remoteThreads.list` and `remoteThreads.updated`, both Mac apps'
+  sidebars and a move leave out any other, as the apps put ids into a
+  shell line (Copy debug info) and a reply's thread chips. The main key's
+  own ids aren't checked by the backend.
 - **Watching the others.** The runner subscribes to
   `sync:otherRunnersThreads` (every runner but itself, with its threads)
   and gives the result to clients as `remoteThreads.list` and
@@ -3550,55 +5711,36 @@ runner itself. Runners never talk to each other.
   starts from all rows. The app sees the same `RemoteThreads` either way:
 
 ```ts
-type RemoteThreads = { runners: RemoteRunner[], threads: RemoteThread[] }
+type RemoteThreads = {
+  runners: RemoteRunner[], threads: RemoteThread[]
+  ready?: boolean      // false until this watch has its backend answer;
+                       // keep known rows and defer totals while false.
+                       // Absent on an older runner (treat as ready).
+  order?: string[]     // Mike's runner order (backend API 58, sync:runnerOrder,
+                       // owner key only): every runner's id, this one's too.
+                       // Left out until heard, and by an older runner
+}
 type RemoteRunner = {
   id: string, name: string, icon?: string  // as RunnerInfo
   online: boolean      // heard from in the last 3 minutes
   lastSeenAt: string
-  rpcUrl?: string      // how to reach it: that runner's sync.rpcUrl
-  tokenFile?: string   // absolute path on this Mac of its runner token,
-                       // when one has been copied in
-                       // (<home>/secrets/runners/<id>.token); absent means
-                       // its threads can be listed but not opened
+  followProblem?: string
 }
+// rpcUrl and tokenFile were the direct link between Macs (step 6 part 2),
+// taken out 13 Nov 2026. An app ignores them if an older runner sends them.
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
   accountId, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
   archivedAt? }
 ```
 
-- **Opening one.** The client connects to `rpcUrl` (a `wss://` URL served
-  by `tailscale serve` on that Mac, so only the tailnet reaches it) with
-  the token in `tokenFile`, exactly as to its own runner, and uses the
-  normal methods there for that thread: `threads.events`,
-  `threads.subscribe`, `threads.send`, `threads.update`,
-  `approvals.respond`, and so on. Paths in its events (images, blobs,
-  file links) are that Mac's: the client gets them with `files.read` on
-  that runner and keeps its own copy, passing `known` to check it's still
-  current. A link to a folder there answers `files.read` with `Not a file`,
-  and the client then browses it with `files.list`. A sidebar row's actions (archive, hibernate) don't need it open:
-  they connect the same way, and that connection closes a minute later
-  unless one of that runner's threads is on screen.
-- **The token goes to one host only.** The client proves it has the token
-  (Auth) rather than sending it, but it still only dials and proves to the
-  host it was told to by hand. `rpcUrl` comes from the backend,
-  and the owner key can rewrite any runner's (before runner keys, every
-  runner's key could; see Runner keys), so the client
-  sends the token only to the host (not the port) in a file beside it
-  (`<id>.host` next to `<id>.token`, the host and a newline, owner only),
-  copied in from that Mac with the token: `tb pair` there prints both. The
-  client never writes the file and never trusts the mirror's host on its
-  own, not even the first time. No `.host`, or one it can't read: it
-  doesn't dial, and says which file to make and that `tb pair` on that Mac
-  prints the line (it never suggests the mirror's host). An `rpcUrl`
-  naming another host isn't dialled either: the client says the address
-  changed (from which host to which) and that a real move means putting
-  the new host from `tb pair` in the `.host` file.
-- **New threads on another runner** are a `threads.create` on that
-  runner's connection, with its folder (a path on that Mac), account,
-  model and effort from that runner's `hello`.
-- **`sync.rpcUrl`** in a runner's `runner.json` is the URL it tells the
-  backend (in its heartbeat, API 12) for other Macs to reach it by.
+- **The direct link** (13 Nov 2026, gone). Until then the app could
+  also dial another Mac's runner over Tailscale, at the `sync.rpcUrl` it
+  sent in its heartbeat, with that runner's token copied in by hand
+  (`tb pair`, `secrets/runners/<id>.token` and `.host`). The runner no
+  longer sends `rpcUrl` or reads those files, and `tb pair` is gone. A
+  backend still takes `rpcUrl` in a heartbeat from an older runner, and
+  the runner drops it from what it hands the app.
 
 ## Other runners' threads through the backend
 
@@ -3610,10 +5752,8 @@ runner as a `commands` row, as the phone does. The app has no Convex of its
 own and no link to the other Mac; nothing reaches another runner but its
 commands. Only the owner key can do this (`convex/relay.ts`, all owner
 only in Runner keys), so it's the main Mac's runner that answers; a runner
-on a runner key answers `-32000` for another runner's thread. The direct
-link above stays beside it while this is new: the app uses it only with
-**Settings > Runners > Connect to other machines directly** on (off by
-default).
+on a runner key answers `-32000` for another runner's thread. This is the
+only way the app opens another runner's thread.
 
 - **Which threads.** A `THREAD_METHODS` request whose `threadId` isn't this
   runner's (nor a draining runner's) but is in its `remoteThreads` list.
@@ -3638,9 +5778,18 @@ default).
   runner, with none, at `8m+3` after the newest row `m` held when it was
   first seen), and its `approval.resolved` one after it once the row no
   longer has it (with the decision if it was answered from this Mac). A
-  `threads.subscribe` replays what's past `afterSeq` and, from everything
-  given before, what can come late (results, answers, turn ends) again;
-  the app takes a seq it already has as nothing. Every page and
+  `threads.subscribe` takes optional `relaySeen: [first, last][]`, sorted,
+  disjoint inclusive ranges of the persisted relay seqs this subscriber
+  already has (at most 20,000 ranges, all at or below `afterSeq`). It sends
+  what's past `afterSeq` and missing events (including late results,
+  answers and turn ends) from the first range onward. An empty list means it has no events.
+  This keeps another subscriber's older pages out of its reply. Older
+  clients omit it and still get late events replayed from everything given
+  before (turn starts too); a seq the app already has does nothing. A gap
+  holds back turn markers inside its uncertain interval while messages
+  stay readable; the markers arrive late when those rows are known. A
+  subscribed watch retries a failed gap read on its regular sweep, even
+  when the remote thread is idle and its tail never changes. Every page and
   event is in relay seqs, and so are `afterSeq` and `beforeSeq`. A page also
   has `relay: { runnerId, runnerName, atStart? }`; `atStart` says there's
   nothing older. Events can arrive with gaps and late (a tool's result
@@ -3668,12 +5817,33 @@ default).
   than leave a hole. `runner.status` has `relay: { watching, held, reads, bytes }`:
   threads watched now, rows held, and since start the reads (and live
   updates) and the JSON bytes they brought back, to measure what it costs.
-- **Acting.** `threads.send` (text and `answers`; pictures are `-32000`),
+- **Acting.** `threads.update` takes `archivedBy: "agent"` with an
+  archive (an agent's `update_thread`): the command carries `by: "agent"`,
+  which `relay:queueCommand` keeps only on an archive, and that runner
+  records the archive as an agent's. From an older backend it's dropped and
+  the archive reads as Mike's, as before.
+- `threads.send` (text, `answers` and pictures, below;
+  the answer has `queued: true` when that runner hasn't taken it in the 20
+  seconds),
   `threads.interrupt`, `approvals.respond`, `secrets.answer` (sealed to the
   other runner's key from its row, as the phone seals it, so the value
   never reaches the backend in the clear), `threads.markSeen` (only when
   the row is unread), `threads.update` (`title`, `archived` with its `verdict`, `starred`,
-  `snoozedUntil`; anything else is `-32000`) and `threads.share` each queue
+  `snoozedUntil`; or, from backend API 77 and on their own, `accountId`
+  and `model`, with `carryOn` beside `accountId`, which go as one `update`
+  command that runner applies through its own `threads.update`, with
+  `unconfine` unless `by: "agent"` (an agent's change, `byAgent`), and
+  finishes with the login and model it applied as the command's `result`,
+  which the answer's `{ thread }` shows; only the main Mac's commands,
+  `from: "mac"`, can carry them; an older backend's runner says it works
+  once the backend is updated; a folder, pool, mode or effort change is
+  `-32000`, as no row carries effort), `threads.hibernateWhen` (an
+  `update` with `snooze: { said }`; that runner puts the thread away at once
+  and the command is done once its model has said when, so the answer is
+  `{ thread }` from the row, without `until`, `topic` or `why`, or the
+  reason as `-32000`; it carries `untilRestart: true` too, so a runner from
+  before 8 Nov 2026, which doesn't read the words, hibernates the thread
+  until it next starts rather than waking it) and `threads.share` each queue
   one command with `relay:queueCommand`, which sends a thread's command to
   the runner whose row the thread is, whatever runner it was asked for, and
   `sync:takeCommand` fails a thread's command (any one's, the phone's too)
@@ -3702,13 +5872,61 @@ default).
   link on. A runner the
   list says is offline is `-32000` at once. Commands from here carry `from:
   "mac"`, so the other runner gives the message no `origin`.
-- **New threads there.** `threads.create` with `runnerId` is a `create`
-  command (text, `cwd`, `accountId`, `model`, `effort`, `permissionMode`;
-  pictures are `-32000`), answered with a summary of the new thread once
+- **New threads there.** (A request from a runner key, "Asking another
+  runner", files Plan first as `ask`: its row has no room for the flag.)
+  `threads.create` with `runnerId` is a `create`
+  command (text, `cwd`, `accountId`, `model`, `effort`, `permissionMode`
+  and pictures, below; with pictures the text can be empty). Every mode goes, as a missing one is that runner's
+  `defaults.permissionMode` (full access unless its `runner.json` says): Plan first as `permissionMode: "ask", plan: true`, which a runner or
+  backend from before Plan first reads as Ask. A mode one of them doesn't
+  know is refused, here, in the backend and by that runner, never dropped
+  (Daybreak, 7 Nov 2026). It's answered with a summary of the new thread once
   that runner has made it, which this runner then answers for until the
   sidebar list has it. `remoteThreads.logins { runnerId }` gives that runner's
   logins for the pickers, from the backend's `accounts` rows (no pools;
   `defaults.cwd` is the folder of its newest thread).
+- **Pictures** (backend API 63, 8 Nov 2026). A `threads.send` or
+  `threads.create` for another runner can carry `images`, as for this one:
+  the `ImageRef`s `media.import` made, in this runner's `inbox/`. A picture
+  anywhere else is `-32602` (a client can't have any other file here sent to
+  Convex by naming it), and so are more than 6 or one that isn't an image.
+  This runner uploads each to `/relay/upload` with a one-use ticket from
+  `relay:pictureUploadUrl` (at most 10 MB; the backend records it in
+  `relayUploads`) and queues the command with `images: [storageId, ...]` in
+  order; `relay:queueCommand` takes only those uploads, and only ones nothing
+  else names (a picture row, another command's), and stores
+  `images: [{ storageId, url }]`, the shape a phone's photos have, with
+  `commandFiles` rows. So the other runner fetches them as it does the
+  phone's (Sync, the `send` and `create` commands), even one from before
+  this, and `sync:finishCommand` deletes them once it's done, whether it went
+  or failed. If the command couldn't be queued, this runner calls
+  `relay:discardPictures` with the ids, which deletes only those uploads that
+  nothing names; whatever's left (a lost reply, a runner that quit between
+  the two) goes after a day with its `relayUploads` row (`sync:pruneFiles`).
+  That runner marks a send taken before it fetches the pictures, so a send
+  with pictures waits past taken for done and fails if the fetch does. It
+  answers within 100 seconds of being asked, as the app gives up on a send
+  at 120 and then puts the draft back while it may still go: no upload
+  starts after the first minute and they must all be up by 75 seconds, or
+  nothing is queued (the error says so), every wait after that ends by 100
+  seconds, and taken and still not done then counts as sent. A new thread
+  with pictures waits for done in the same 100 seconds. So a fetch there
+  that fails after 100 seconds (six pictures each taking over 7 seconds to
+  download) still looks sent here. A backend before 61 would drop them and send the words
+  alone, so this runner says the backend needs updating instead (it updates
+  with the runner), and an offline runner is said before anything uploads.
+- **Reply buttons and slash commands** (backend API 68, 9 Nov 2026).
+  `buttons.list` answers from the thread's rows' `buttons` (Sync, "Reply
+  buttons"), newest state of each, oldest first, as a `ReplyButton` with
+  `start: { text: "", cwd: target }` or `send: { threadId: "", threadTitle:
+  target, text: "" }`: the brief and the message stay on that runner.
+  `buttons.press` queues a `press` command `{ buttonId }` and waits for it to
+  be done (30 seconds), answering `{ button }` with `pressed.threadId` the
+  command's `resultThreadId`; a press that failed there is `-32000` with its
+  note. `threads.commands` queues `slashCommands` and answers `{ commands }`
+  from the command's `result`. Both commands are what the phone sends, so a
+  runner from before this does them; a backend before 68 refuses them, so
+  this runner says it needs updating instead.
 - **Answers from another runner.** `files.list` with `runnerId` and `path`
   is a `call` command, `{ method: "files.list", params: { path } }`, which
   that runner answers in the command's `result` (at most 500 entries; JSON
@@ -3719,7 +5937,303 @@ default).
 - **Everything else** about another runner's thread (editing a message,
   highlights, patches and panels, reviews, explain, hibernate-when, a
   sub-agent, ticking an ask, changing its login or model) is `-32000`
-  saying to do it on that Mac or turn the direct link on.
+  saying to do it on that Mac.
+
+## Asking another runner
+
+Added 6 Nov 2026. An agent's `create_thread` takes `runner` (a name, an id,
+or `main` for the main Mac) to start the thread on another of Mike's
+machines, with `folder` a path there (`runner/src/cross-runner.ts`). A
+runner that's this one is the usual create.
+
+- **On the main Mac** (the owner key) it's started straight away, as the
+  app's `threads.create` with a `runnerId` is (Other runners' threads
+  through the backend, "New threads there").
+- **On a runner key** (the cloud, Bruce) the runner may not queue work for
+  another runner (Runner keys), so it asks. It files the whole request with
+  `relay:fileRequest` (text, title, folder, model, effort, permission mode,
+  why; the backend keeps it in `runnerRequests` under the card's id, from
+  a thread of its own whose id is only letters, digits, `-` and `_`, and
+  nothing can change it after), then shows an `approval.requested` in the
+  asking thread named `threadbear.start_thread`, with the request as its
+  `input`, and waits up to an hour, like `ask_secret`. A message from Mike
+  in that thread declines it. Its thread row's card has no `options` and
+  says to answer it on the Mac: the phone can't start it.
+- **The main Mac's app** draws that card from the request as filed
+  (`requests.get` on its own runner), never from the card's words: who's
+  asking, the machine and folder it would start in, its permissions and
+  model, and the whole brief, with Start it and Don't. Return in an empty
+  composer, which allows other cards, never starts one, and Start it does
+  nothing until the request has been read. One naming a machine this Mac
+  doesn't know starts on this Mac, and the card says so.
+  **The folder.** The asking agent can't see this Mac's disk, so it
+  guesses its paths, usually right but for the home folder (it asked for
+  `/Users/mike/...` on 8 Nov when this Mac's was `/Users/m5-mike`). For
+  one starting on this Mac, a folder that isn't one here but is under
+  this Mac's home once its own home is taken off (`~/x`, `/Users/<name>/x`,
+  `/home/<name>/x`) starts in that one, as its real path, which must be
+  in this Mac's home with symlinks followed. `requests.get` gives that
+  folder, so the card shows where it really starts, and its fingerprint
+  holds it and its real path (whichever machine the card shows), so a
+  folder appearing or a link moving before Start it is "changed since
+  the card showed it", never a start somewhere else. The app reads the
+  request again after Start it fails, so a second click answers the card
+  as it is now. One
+  that's still not a folder here is `missingFolder` and the card says so;
+  Start it then starts nothing: it declines the card with a message
+  naming the folder and this Mac's home, which the asking agent is told
+  as the reason, so it can ask again with a folder that's here, then
+  marks the request denied and answers `-32602` saying so. A decline that
+  can't be sent leaves the request pending, to try again. Start it is
+  `requests.answer` with the machine the card showed and the
+  `fingerprint` `requests.get` gave (a hash of the whole filed request and
+  when it was filed), so a request filed again under the same id with
+  other words isn't started on the old card. The runner checks the
+  fingerprint and that the asking thread's row still has that card open,
+  claims the request (`relay:decideRequest` to `claimed`, owner only,
+  naming the row it read by its `docId`, so a retry or second click can't
+  start a second, nor a click delayed past a refile claim the new row),
+  starts the thread from the
+  filed request (here, or as a `create` command for another runner), with
+  a first line of its own saying which thread on which runner asked and
+  that Mike allowed it (the id and name cut to characters that can't end
+  that line), marks it `allowed` with where it started, then answers the
+  card with `allow` through the relay. A start turned down here before
+  anything was made (a folder that isn't one) hands the claim back
+  (`pending`), as does a relay refusal before anything was queued for the
+  other runner (offline, sync off); any other failure keeps it, as the thread may still have
+  been made (another runner answering late, a handover passing it on), and
+  the card says so. A machine the runner list says is offline is said
+  before anything is claimed.
+- **The asking runner believes only the backend.** An `allow` for this
+  card reads `relay:runnerRequest`: allowed with a result, the tool says
+  where the thread started; denied, the user said no; still pending (an
+  old phone's Allow, or anyone's), the answer is refused and the card
+  stays open. `deny` from anywhere declines it, and a message with it is
+  given to the agent as why it wasn't started. A card that closes without
+  starting (declined, expired, Mike wrote instead) closes its request
+  (`relay:closeRequest`, its own), so it stops counting against the five
+  a runner key may have waiting and can't be started late.
+- **Reporting back.** The started thread is told the asking thread's id.
+  The main Mac's agents can `send_message` to another runner's thread by
+  its full id (through the relay); a runner key's agents can't message the
+  main Mac's threads, so the asking thread hears only from them.
+
+What a tampered runner can do with this is put a card in front of Mike:
+the most it can start is what he read and allowed.
+
+## Moving a thread to another runner
+
+Added 8 Nov 2026 (docs/move-plan.md) as the experiment `moveToRunner`, on
+for everyone from 12 Nov (a runner from between those dates takes part only
+with it on). The thread itself moves: the same id, its whole
+event log, pictures and Highlights, its Claude session, and the git work in
+its own worktree, from the runner that has it (S) to another (T). Exactly
+one runner has it at a time. Only the main Mac's runner (the owner key, O)
+starts a move, and O can be S or T. Runners still never talk to each other:
+everything goes through the backend's `threadMoves` row (backend API 64).
+
+**The row.** `{ moveId, threadId, from, to, state, cwd?, accountId?, info?,
+plan?, key?, chunks?, sha256?, bytes?, note?, createdAt, updatedAt,
+frozenAt? }`. `cwd` and `accountId` are what Mike picked (absent: T
+chooses). `info` is S's description of the thread (below), `plan` T's
+answer, `key` T's sealing key, `chunks` the sealed bundle's storage ids in
+order. Each runner watches the moves it's in
+(`moves:moves`: rows with `from` or `to` its own, still going or
+ended in the last day) and acts on the state:
+
+| state | who acts | then |
+|---|---|---|
+| `asking` | S describes the thread: `moves:moveInfo { moveId, info }`; then T checks it can take it: `moves:moveReady { moveId, plan, sealKey }` | `ready` |
+| `ready` | S waits for the thread's turn and sub-agents to end, then freezes it: `moves:moveFrozen` | `packing` |
+| `packing` | S packs, seals, uploads: `moves:movePacked { moveId, chunks, sha256, bytes }` | `unpacking` |
+| `unpacking` | T downloads (`moves:moveChunks`, T only, the chunks' URLs), checks, opens and unpacks into staging, then `moves:moveClaim` | `claimed` |
+| `claimed` | T adopts the thread and mirrors it: `moves:moveDone`. The move ends once the thread's mirrored rows have all gone to T too (`moves:rehomeRows`, a page at a time); until then it stays `claimed`, so the thread can't start another move | `done` |
+| `done` | S puts its copy away (`<home>/moved/<id>`, kept 7 days), unless a later move has brought the thread back | |
+
+Any state before `claimed` can go to `failed` (`moves:moveFailed { moveId,
+note }`, by S or T, with what went wrong in a line Mike can read) or
+`cancelled` (`moves:cancelMove`, owner, before `unpacking`). A move frozen
+30 minutes ago and not yet claimed fails by itself, and one still `asking`
+after 10 minutes (T offline). On `failed` or `cancelled` S unfreezes the
+thread if it froze it and T throws away its staging; the chunks are deleted
+when a move ends, whichever way. A runner that restarts reads its moves
+again and carries on from the state.
+
+- **Starting.** `moves:startMove { threadId, to, cwd?, accountId? }` (owner
+  only): the thread's row must be another runner's or this one's, `to` a
+  different runner heard from in the last 3 minutes, and the thread in no
+  other move still going. Answers `{ moveId }`.
+- **S's info.** `{ title, cwd, home, provider, accountId, email?, model?,
+  effort?, permissionMode, origin?, repoTop?, subdir?, worktree: boolean,
+  sessionId?, schedules: number }`: what T needs to choose a folder and a
+  login (`home` is S's home folder, for swapping). `origin` never carries
+  a password or token (`withoutCredentials` in move-git.ts: an http(s)
+  address loses its user part, ssh:// its password, the query goes), and
+  the backend strips one an older runner sends (`moveInfo`, and a
+  `moves.preview` call's description). The preview sends T only what it
+  plans from (`previewInfo` in moves.ts: no title, model, session or
+  schedule count), scrubbed as sync scrubs, as a relay command isn't
+  scrubbed on its way.
+- **T's plan.** `{ cwd, accountId, model?, effort?, worktree?: { repo,
+  subdir }, clone?: string, leftBehind: string[] }`. The folder is Mike's
+  pick if he made one; else, for a thread with a worktree, a new one of
+  T's own in its copy of the same repo (found by `origin` URL among the
+  folders T knows, or cloned from `origin` to the path S has it at, with
+  S's home swapped for T's: `clone` says where); else the same repo by
+  `origin` URL at the same subfolder; else the same path with the home
+  swapped. The login is Mike's pick, else T's login with the same email,
+  else T's default. `leftBehind` is what T already knows won't come. T
+  answers `moveFailed` when there's no folder or login for it.
+- **Freezing.** From S's first step (`asking`) until the move ends S starts
+  no new turn on the thread: messages (the app's, the phone's, agents',
+  schedules') go in its queue, which moves with it. A running turn goes on;
+  holding the queue is what lets it end, so `ready` can freeze. `ready`
+  waits for that with no timeout (a long turn can take hours); Mike can
+  Cancel. At `moveFrozen` the CLI is released, so background shells stop.
+  `ThreadSummary.moving` says so (below).
+- **The bundle.** A tar, gzipped, of: `thread.json`, `events.ndjson`,
+  `blobs/` and `media/` from the thread's folder; the Claude session's
+  transcript and its `<sessionId>/` folder; the thread's schedules (from
+  `schedules.list`); and `git.bundle` with `git.json`. Sealed to `key` as
+  secrets are (X25519, HKDF-SHA256 with info `threadbear move v1
+  <moveId>`, AES-256-GCM), then cut into 9 MB chunks, uploaded as any
+  runner file. Over 100 MB sealed, S fails the move saying what's big.
+  A runner key's chunk (`moveChunkUrl`, then `/runner/upload`) is stored
+  only while the move is `packing` and the key is S's, is charged to S's
+  stored bytes like a picture (with 120 MB of room on top of its 150 MB,
+  so one move's worth always fits) but not the hour's allowance (the
+  move's 24 tickets bound that), and is named with the move
+  (`storageOwners.moveId`): when the move ends, however it ends, every
+  upload made for it goes, listed in `movePacked` or not, and S gets its
+  bytes back. The main Mac's own chunks are Convex uploads with no such
+  record, so when its `movePacked` (or a chunk) fails because the move
+  ended meanwhile, its runner names them in `moves:moveDropChunks {
+  moveId, chunks }` (owner only, once the move has ended), which deletes
+  each one no going move names and nothing else uses.
+- **Git.** Only for a thread with a worktree of its own. `git.bundle` holds
+  the branch from where it meets S's `origin/<default>` (so commits only
+  on S's main come too), and one more commit, `refs/threadbear/move-wip`,
+  of every uncommitted and untracked file (`.gitignore`d ones stay).
+  `git.json` is `{ branch, head, wip?, base, origin?, subdir }`. T fetches
+  `origin`, makes the thread's worktree as for a new thread (branch
+  `thread/<id8>`, its own slot, setup), fetches the bundle into it, checks
+  out the branch at `head`, then puts `wip`'s changes back as uncommitted.
+  A thread in a shared checkout moves to the same repo there without its
+  changes, and `leftBehind` names the files. Every git a move runs, on S
+  and T, the preview's look for uncommitted changes included, goes through
+  `untrustedGit` (runner/src/safe-git.ts): the repo's config is read first,
+  and every filter driver it or yours names is switched off (clean, smudge
+  and process blank, not required), with no hooks, fsmonitor, signing,
+  diff programs or auto gc, and git never looks inside a submodule
+  (`--ignore-submodules=all` on status and diff, `--no-recurse-submodules`
+  on fetch, reset, read-tree and ls-files), as a submodule's own config is
+  one Threadbear hasn't read, no `diff.external` (diffs are git's own), only
+  the git commands a move and the done card's check use (`log`, `show`,
+  `merge`, `stash`, `git submodule` and the like are refused), the old
+  runner's commit ids only as full ids, and no fetching at all
+  but the bundle (file only) and T's fetch of `origin` (https, ssh or
+  file, git's own upload-pack, and only your own credential helpers, ssh
+  command and alternates command). A repo with a filter name git's `-c`
+  can't carry (one with `=`) fails the step rather than running git.
+  Files cross as the disk has them, so a git-lfs file goes as its content.
+  T clones only from an `https`, `ssh` or `user@host:path` origin, into a
+  path named in full.
+- **The switch.** `moves:moveClaim` is the one mutation where the thread
+  changes hands. It sets the thread row's `runnerId` to T (clearing any
+  card on it), hands T its Pocket cards on the thread and its share link,
+  deletes S's sidebar row (`threadIndex`) for it, and moves its mirrored
+  rows (messages, tool bodies, pictures, and the stored files they name) to
+  T in runs of their own, so the thread's history stays on the phone and
+  nothing is cut. From then on commands for the thread go to T, and S's
+  writes under the id are refused.
+- **On T.** The thread's folder goes into place with T's `cwd`, `accountId`
+  and worktree, the transcript into that login's config folder under the
+  new folder's name, and the thread is adopted as a handover adopts one.
+  It gets a `system.note` ("Moved from M5 to cloud, in <folder>."), plus
+  what was left behind; its next turn resumes the same session (Claude;
+  Codex starts afresh with the handoff note). The schedules are made again
+  on T for the thread, and S deletes its own once the move is `done`. T
+  takes only when and what each sends (`text`, `title`, `cron` or `at`,
+  `timezone`, `paused`, and `createdBy` if it's the thread itself:
+  `movedSchedules` in moves.ts), as the bundle is S's word and S may be an
+  extra Mac: no shell check (and the thread's note says one was left
+  off), folder, login, mode or runner. The thread's `allowRules` ("Always
+  allow" answers), its reply buttons and an open card's commands are
+  dropped too (as it's placed, and again as it's adopted): asked or made
+  again on T. On the main Mac (the owner key), a thread from another
+  runner arrives with at most Ask: Full or Auto becomes Ask, and so does
+  the mode Plan first would go back to, with a line in its note saying
+  what it had (Mike, 10 Nov 2026: the mode is that runner's word, and the
+  main Mac's sidebar never showed it); a thread in Plan first there goes
+  back to Ask when its plan is approved. Any runner turns a mode it
+  doesn't know into Ask. All of this is applied to the record before it
+  joins the live threads, and again to one a crash left there or loaded.
+  A moved worktree's setup doesn't run by itself when the moved git work
+  changed the patch's copy or any file its setup reaches (from the commit
+  T made the worktree from): Threadbear's own checkout is always trusted,
+  so nothing else would stop the old runner's script running on T. The
+  thread's note says so, and the setup can be run by hand after a look.
+  For the same reason, a worktree whose moved work changed anything
+  patch or Claude settings trust covers (a file under any `.threadbear`
+  or `.claude` folder or a `.mcp.json`, any case, or a file a patch there
+  or the Claude settings reach, commands or grants), worked out from the
+  move's own commits so an ignored file counts, is unvouched: listed in
+  `patch-trust-unvouched.json` beside `patch-trust.json` (a file of its
+  own, as an older runner finishing turns rewrites the trust file with
+  only what it knows), where an always-trusted checkout's
+  trust doesn't reach it, so its patches and Claude settings wait to be
+  trusted in Patches like any folder's. It stays so through the thread's
+  delete and cleanup and across restarts, until a worktree is made there
+  afresh. It's worked out again as the move is adopted, before anything
+  loads (for one placed by an older runner, from the worktree, ignored
+  files included). The file is `{ "version": 2, "unvouched": [...] }`.
+  When it's missing, unreadable or has no version (it moved twice on 10
+  Nov 2026, from a `worktree.unvouched` mark on the thread's record to an
+  `unvouched` array in `patch-trust.json` to here), the runner works the
+  list out again at start, before anything loads a patch or seeds trust:
+  every thread's worktree its record marks (`worktree.movedIn`, set for
+  every moved worktree, or the old `unvouched`), or whose event log has
+  adoption's "Moved from" note, is held, as nothing says what an old
+  move brought; `patch-trust.json`'s array is taken in whenever that file
+  is read. While the file can't be read, no worktree of an always-trusted
+  checkout has its trust, only the checkout. A first start's seeding
+  trusts none of a held worktree's patches. A thread handed over before
+  start works the list out first, and a record that can't be read (about
+  to be rebuilt without its worktree) holds the linked worktree its log's
+  note names (security review, 11 Nov 2026). A move whose uncommitted work brings anything under a
+  `node_modules` folder fails: those files would be untracked on T, which
+  trust reads as installed packages and doesn't hash (one an older runner
+  placed loses its untracked `node_modules` files at adopt, and setup
+  installs them again). A changed symlink unvouches the worktree too. A preview's description in the backend has no title or
+  session either (an older main Mac sends them).
+  Queued messages are sent. T's mirror sends the thread's whole history
+  again (a thread new to it), which overwrites the same seqs.
+
+`ThreadSummary.moving?: { moveId, to, toName, state, note? }` while a move
+is going on S, and for a minute after one fails there (with the note). The
+main Mac's runner puts the same `moving` on another runner's row in
+`remoteThreads` for the moves it knows of: one coming to it (from its own
+watch, with a failure's note), and one it started between two other
+runners (shown as `asking` until the thread is listed on its new runner, or
+35 minutes, as it can't see that move's steps). Methods on the main Mac's
+runner:
+
+| method | params | result |
+|---|---|---|
+| `threads.movePreview` | `{ threadId, runnerId, cwd?, accountId? }` | `{ cwd?, accountId?, accounts: { id, provider, title, email? }[], leftBehind, problems, worktree?: true, clone?: string }`: T's guess for the folder and login (or for Mike's `cwd` and `accountId`, to check them), its logins of the thread's provider to pick from, what won't come at either end (`moves.describe` adds the thread's own runner's, and `sourceChecked: true` says it did: without that, an empty `leftBehind` means nothing), and what stops it (empty when it can move: no folder or login for it, the experiment off on a T from before 12 Nov, a worktree thread's repo there with no worktree patch, T not answering). `worktree`: a new worktree of its own in `cwd`'s repo; `clone`: that repo is cloned there first. Nothing is made or started. The thread is described by the runner that has it (here, or a `moves.describe` call to it), then planned by T (here, or a `moves.preview` call with that description). Both calls are on the relay's allow-list from backend API 65, owner only, and checked again on the runner. Failures come back in `problems`, not as an error |
+| `threads.move` | `{ threadId, runnerId, cwd?, accountId? }` | `{ moveId }`. `-32602` with the reason when it can't start (the runner offline, a move already going) |
+| `threads.moveCancel` | `{ threadId }` | `{}`. `-32602` once the move is past `packing` |
+
+What a tampered runner key can do: as T, it only ever gets threads Mike
+moved to it; as S, only its own. It can't start a move, read another
+move's chunks, or claim a move that isn't to it. A runner's name is its
+own word, so `move_thread` and `tb move --to` pick the runner before
+anything else (`pickRunner` in moves.ts: its id, its whole name, or a
+word in only one runner's name; a word that's one's whole name and part
+of another's picks neither), a thread that asks first shows that runner
+on its card by name and id, and the move goes to that id, refused if
+the runner has gone or changed its name since (`stillRunner`).
 
 ## Sync
 
@@ -3736,6 +6250,12 @@ the mirror back as state. The Mac app doesn't use it.
   turns it off; so does `THREADBEAR_SYNC=off` in the environment, which
   check.sh sets so no test runner writes to the real project.
   `THREADBEAR_SYNC_URL` points a dev or test runner at its own deployment.
+  Every post carries the key, so the URL must be `https:`, or plain `http:`
+  only to this machine (a local backend, tests), with no name or password
+  in it (`runner/src/secure-url.ts`); one that isn't leaves sync off, with
+  the reason as `sync.reason` and in the log, rather than falling back on
+  runner.json's. Posts and uploads refuse redirects, as fetch would send a
+  307's body, key and all, on to wherever it points.
   `sync.name` is what the phone calls this runner (default: the Mac's
   hostname without `.local` or `.localdomain`); `sync.runnerId` is made
   once and written back to `runner.json`, so a data dir stays one runner
@@ -3772,11 +6292,45 @@ the mirror back as state. The Mac app doesn't use it.
   (`sync-sent.json` in the data folder), so a start writes only what changed
   (comparing 20 seconds in, once patch links have loaded);
   every 3 days, with no such file, or when `sync:heartbeat` answers
-  `firstSeen`, it writes everything and prunes.
+  `firstSeen`, it writes everything and prunes (keeping the threads still
+  finishing on the release that handed over). A start from the file
+  removes, once it has settled, the rows the file has for threads that
+  aren't here (deleted while sync was off), unless they're finishing on
+  the release that handed over, and only after two minutes still missing,
+  as a thread between releases isn't here for a few seconds. On every
+  start, from the file or not, and every hour after, it asks
+  `sync:sharedThreads` (API 60) which of its rows are shared by link, and
+  removes any whose thread is gone (after the same two minutes) and writes
+  again any it has stopped sharing, so a stop or a delete the mirror never
+  got (a write lost after it landed, a crash) can't leave a link readable.
+  A thread ever shared has its row written as soon as sync starts, settling
+  or not, and a share change never waits for the settle. Until the mirror's
+  row has the link the thread has now (written, not just sent: a write that
+  failed or was left out doesn't count, and a row with a link counts as
+  there from when it's sent), none of that thread's messages go
+  up, by any path (a phone's page of earlier ones included), and its row is
+  tried again every minute; its whole history goes once the row is there.
+  `share:view` reads the
+  row's share, so a message going first was readable through a link
+  already stopped.
+  Each write in flight is tracked as that write's own, so a flush that
+  fails after its rows went never forgets another write's row on its way,
+  and a row write that fails may have landed, so the next change to that
+  thread is written even if it's back to what was sent before.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line). The mirror keeps every one, and each
+  call (`role: "tool"`, one line), and one per `system.note` with `login` or `savedMessage`
+  (`role: "note"`, since backend API 78: a thread on another runner changed
+  login and nothing on the Mac said so, 13 Nov 2026). `relay:remoteTail` and
+  `relay:remoteMessages` give note rows to a runner that asks with
+  `notes: true` (one from before API 78 would draw a note as a tool call),
+  which plays them as `system.note` again. `phone:messages` gives them to an
+  app that asks the same way (API 79: the iPhone app and the website draw
+  them as the Mac does; one built before can't read the role). `phone:thread`,
+  the phone's search and the shared page leave them out: a note names logins. A note a
+  backend from before 78 couldn't take waits on the runner and goes up once
+  it can. No other note goes up. The mirror keeps every one, and each
   thread's whole history goes up once per deployment. A start sends what's
   newer than the last one it wrote (`sync-sent.json`), or asks
   `sync:messageHeads` on a full write. The row's `earliestSeq` is the seq of
@@ -3786,7 +6340,23 @@ the mirror back as state. The Mac app doesn't use it.
 - **Approvals.** An `approval.requested` puts `{ approvalId, kind:
   "approval", name, title, options, inputSummary? }` on the thread's row
   (`inputSummary` is one line: the command, the path, or the first string
-  in the input, at most 200 characters, never the whole input); a
+  in the input, at most 200 characters, never the whole input). A card that
+  line can't show all of (a command over 160 characters or on more than one
+  line, a command, path or address with anything but printable ASCII in
+  it, as anything else can draw differently from how a shell reads it
+  (U+2028, bidi and zero-width characters, Hebrew or Arabic letters, a
+  no-break space, wide characters: `REMOTE_LINE` in runner/src/tools.ts;
+  the Mac's own card writes controls and format characters out by name, as
+  `⟨U+2028⟩`), a path or address over 160 characters or with spaces at its
+  ends, a Codex patch to more than one file or asking to write under a
+  folder, in another folder or asking for the network, one scrubbing
+  changed (checked again as the row goes up, after any value found since),
+  an MCP tool with more than one short thing to read, any file edit (it
+  shows only its path there, and Allow writes all of it), a threadbear tool's own card, Codex asking for more access) has
+  only its non-allow options there, and its title says it can only be
+  allowed in the Mac app connected straight to its runner; the runner
+  refuses an allow or allowAlways that comes through the backend for one
+  (Daybreak, 7 Nov 2026); a
   `question.requested` puts `{ approvalId, kind: "question", questions }`.
   `approval.resolved`, or the thread no longer waiting, takes it off.
 - **End-of-turn cards** (API 14, 30 Oct 2026). The open card of asks
@@ -3866,7 +6436,13 @@ the mirror back as state. The Mac app doesn't use it.
   runner fetches each, sends it as an ordinary `ImageRef`, and
   `sync:finishCommand` deletes them from storage, whether or not the send
   worked. The phone uploads a photo as soon as it's picked, so one that's
-  never sent goes back with `phone:discardImage` (backend API 25). The phone's text can place its photos with `[Picture N]`
+  never sent goes back with `phone:discardImage` (backend API 25). Since
+  7 Nov 2026 the upload URL is the deployment's own `/phone/upload` with a
+  one-use ticket, which records the photo as that phone token's
+  (`phoneUploads`): a command takes only its own token's photos,
+  `discardImage` deletes only those (and not one still in a waiting
+  command), and one never sent is deleted after a day. A token gets 60
+  upload URLs an hour, 300 and 300 MB a day, 10 MB a photo. The phone's text can place its photos with `[Picture N]`
   markers, in `images`' order (Pictures in a message). A message row with
   pictures no marker places gets a `[1 picture]` line, as the pictures
   themselves stay on the Mac; the ones a marker places show as chips. `update` takes one
@@ -3926,7 +6502,7 @@ the mirror back as state. The Mac app doesn't use it.
   aren't scrubbed. `src/withhold.ts` says which tool calls' output must never
   upload.
 - **Full sync** (API 52, docs/full-convex.md step 4). `sync.full: true` in
-  `runner.json`, off by default; off, none of this runs. Each finished tool goes up
+  `runner.json`, off by default (the main runner offers it once, when a phone or browser is paired or another runner turns up: docs/full-convex.md step 6); off, none of this runs. Each finished tool goes up
   as one `eventBodies` row under its call's seq, the same seq as its `messages` row
   (`sync:appendBodies`, at most 50 rows or about 512 KB a mutation, behind the
   mirror's own writes): `text`, `ok`, `truncated`, `input` and `diffs` as JSON text,
@@ -3939,7 +6515,13 @@ the mirror back as state. The Mac app doesn't use it.
   in `sync-sent.json` (`bodies`), and a start reads only threads past that, up to
   20,000 events, then goes on from now. It's sent again only after a lost reply, and
   an identical row writes nothing. `runner.status`'s `sync.full` is `{ bodies, bytes,
-  withheld, unsent, pending, backendTooOld? }`. Reads: `phone:eventBody { token,
+  withheld, unsent, pending, backendTooOld? }`, and `sync.use` is `{ sent, bodies, io,
+  storage, since, warning? }`: bytes this runner sent in the last 30 days, the part
+  that was tool output, and estimates of a month's I/O and of stored tool output
+  against Convex's Free plan (`src/convex-use.ts`), with a `warning` (also a
+  `runner.notice` on connect) past 70% of either limit unless `sync.usageWarning`
+  is false. A runner can't read its team's real usage, so these are estimates of
+  this runner alone. Reads: `phone:eventBody { token,
   threadId, seq }` and `sync:remoteBody { key, threadId, seq }` answer `null`, `{ state:
   "withheld", reason? }`, `{ state: "expired" }` or `{ state: "text", text, ok?, truncated?,
   input?, diffs?, reasoning?, images?, cut? }`, one query per opening, never live;
@@ -3949,7 +6531,9 @@ the mirror back as state. The Mac app doesn't use it.
   queues a `picture` command for the thread's runner, which checks `sync.full` is on,
   the tool isn't withheld and `index` is one its result names in that thread's media
   folder, then uploads it (`sync:addHeldPicture`). `phone:heldPicture` has its URL for a
-  day (`pruneOld`). An older runner fails the command as unknown.
+  day (`pruneFiles`). An older runner fails the command as unknown. A runner key's
+  `addHeldPicture` is refused unless it has taken a `picture` command for that thread,
+  seq and index and not finished it yet, so there are only as many as were asked for.
 - **Status.** `runner.status` has `sync: { state: "off" | "ok" | "error",
   reason?, url?, runnerId?, name?, threads?, messages?, lastSyncAt?,
   lastError?, pending?, retryAt?, commands?: { state: "off" | "on" |
@@ -3985,16 +6569,38 @@ type Device = {
 }
 ```
 
-- `devices.pair` asks the backend (`sync:issueToken`, with the runner
-  key) for a token of that kind and name, good for `days`, and hands the
-  app the one link that carries it: the pairing link for a phone (the
-  app draws it as a QR code for the iPhone app to scan; `url` is
-  `sync.url`), or the website's sign-in link for a browser (the token in
-  the `#fragment`, which never reaches a server; the app opens it in the
-  default browser). The token is in that reply and nowhere else: the
-  runner never logs it, never writes it to disk, and no `tb` command
-  prints it, since a thread's transcript can command agents. The app
-  shows the QR code or opens the link, then forgets it.
+- `devices.pair` for a browser asks the backend (`sync:issueToken`,
+  with the runner key) for a token of that kind and name, good for
+  `days`, and hands the app the website's sign-in link (the token in the
+  `#fragment`, which never reaches a server; the app opens it in the
+  default browser). For a phone it asks for a pairing code instead
+  (`sync:issuePairingCode`, API 80): one use, good for ten minutes, with
+  only its SHA-256 kept. `pairingLink` is then the text the app draws as
+  a QR code: `TBPAIR1_` and the base64url (no padding) of
+  `url=<sync.url>&code=<tbp_…>&key=<runnerId>:<key>`. It's no link, so
+  no app on the phone can claim it and the Camera opens nothing with it;
+  the phone app's own scanner reads it and trades the code for the
+  phone's token with `tokens:claim({ code })`, once (Daybreak finding
+  127, 15 Nov 2026: the code used to be a `threadbear://pair` link with
+  the 90-day token in it, and any app can register that scheme). The
+  phone's token is made at the trade, so it shows in `devices.list` from
+  then; the reply's `device` stands for it until then, with the code's
+  id. A backend older than 80 has no pairing codes, and a phone doesn't
+  pair (`-32000`, the backend deploys with the runner's next update)
+  rather than getting a token in its QR code. The token and the code are
+  in that reply and nowhere else: the runner never logs them, never
+  writes them to disk, and no `tb` command prints them, since a thread's
+  transcript can command agents. The app shows the QR code or opens the
+  link, then forgets it. The phone apps no longer take an older runner's
+  `threadbear://pair?url=…&token=…` from anywhere (that token may already
+  have reached another app), and the backend's `sync:issueToken` refuses
+  `kind: "phone"`, so an older runner can't make one: it says to update.
+- A backend on this Mac only (`sync.url` on loopback: `setup
+  --self-hosted --local`, docs/self-hosting.md) can't pair a phone:
+  `devices.pair` with `kind: "phone"` is `-32000` saying why, before any
+  token is issued. A browser still signs in, at the loopback `sync.site`.
+  The app reads the same from `runner.status`'s `sync.url` and shows the
+  reason in place of the button.
 - `devices.list` is the backend's live list (`sync:listTokens`), never
   revoked ones; expired ones stay until revoked, so the list says why a
   phone stopped working. Nothing is cached in the runner.
@@ -4037,6 +6643,14 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   days; `convex/pushHealth.ts`). The runner puts it in `runner.status`'s
   `sync.pushFailing`, `tb status` says what's wrong and whose key it is,
   and it sends one `runner.notice` at warning level per failing run.
+  It answers `pushOff: true` when the backend can't send pushes at all
+  (`PUSH_RELAY=off` and no Apple key of its own: a self-hosted backend,
+  docs/self-hosting.md); the runner puts it in `runner.status`'s
+  `sync.pushOff`, which `tb status` and the app's Settings › Phone &
+  browser say. `runner.status`'s `sync.site` is the website's address:
+  runner.json's `sync.site` (a self-hosted backend's), else the
+  `.convex.site` twin of `sync.url`. A client that gets no `site` (an
+  older runner) works it out from `url` as before.
   Both steps refuse, changing nothing, while another runner is still on
   the main key: one `sync:runnersList` has seen in the last 30 days with
   no live runner key (the main key can't act as a runner that has one, so
@@ -4127,19 +6741,36 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   records it as that runner's (`storageOwners`); the URL dies with the key
   that asked for it, a file is at most 10 MB, a runner at most 300 URLs
   and 200 MB an hour, and one not attached within a day is deleted
-  (`pruneOld`). A
+  (`pruneFiles`). Each upload route (`/runner/upload`, `/phone/upload`,
+  `/relay/upload`; `convex/uploads.ts`) claims its one-use ticket in a
+  mutation before it reads a byte of the body, so of several requests with
+  one ticket only the first reads or stores anything; it reads the body no
+  further than the cap, whatever `Content-Length` says, and a claimed
+  ticket is spent even if the body is too big or breaks off (413, 400). A
   runner key may attach or delete only files it uploaded: the owner's and
-  the phone's have no record and are nobody's to take, named or not. And
+  the phone's are nobody's to take, named or not. A runner key's file goes
+  on one row (a picture, held picture or icon), never several, so one
+  small upload can't be named by any number of rows. And
   nothing is deleted while anything names it: a picture row, a project
   icon, or a phone command still pending or taken (`finishCommand` too).
-  The owner key still gets Convex's own upload URL.
+  Whether anything does is one indexed read per table that stops at the
+  first row, with a waiting command's files in `commandFiles` (rows that go
+  when the command ends), so a delete reads a few rows however many name
+  the file. Each upload counts as at least 64 KB against the 150 MB, so a
+  runner key keeps at most 2,400 files, and so as many picture rows. Rows
+  from before these limits were cut to them once (`sync:limitsMigration`,
+  started by the first heartbeat or `pruneFiles` run on a backend that has
+  it), and `pruneFiles` waits for that; until then a delete also looks
+  through waiting commands the old way, up to 2 MB a mutation, and keeps
+  the file past that. The owner key still gets Convex's
+  own upload URL.
 - **Share links.** A slug is one thread's for good. A runner key may put
   one on its thread only if no other row has it and no other runner's
   thread ever did: a deleted thread's slug, and the old one when Share
   again makes a new link, are tombstoned. The owner key may, and other
   rows with it lose it. `/s/<slug>` and its card show nothing if two rows
   have one slug (from before this).
-- **Taking a thread over.** Threads don't move between runners, but if the
+- **Taking a thread over.** Apart from a move (Moving a thread to another runner), threads don't change runner, but if the
   owner key writes a thread id another runner's row has, the thread starts
   clean: everything that runner wrote under the id (messages, pictures,
   share link, push state, its sidebar row, its Pocket cards on the thread)
@@ -4151,6 +6782,41 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
 - **Schedules.** A runner key can't take a schedule id any row has under
   another runner, an old mirrored row (before API 9) included, nor adopt
   one.
+- **Shared logins** (backend API 53). Every Mac signed in to a login reads
+  its room (Sync, Accounts, "Shared readings"), but a runner key writes
+  its own `accounts` rows with any provider, email and reading, so those
+  rows can't say which logins it really has: a tampered Mac's key could
+  name the main Mac's logins (`sync:pools` lists every pool's emails) and
+  say they were out of room until 2099, or full when they're spent, and
+  read the main Mac's readings of any email it guessed. So a runner key's
+  readings go to nobody, and the owner says which logins each runner
+  key's runner gets the main Mac's readings of: `tb runner logins
+  <runnerId> claude:you@example.com codex:you@example.com` on the main
+  Mac (`sync:setRunnerLogins`, the `runnerLogins` table; `none` clears),
+  and `tb runner logins` lists each keyed runner's list beside the logins
+  its rows name, which are only what it says it has. A new key, or one
+  revoked or replaced, starts with none. Then `sync:sharedUsage`: rows
+  under a runner id that has never had a key of its own are the owner
+  key's (only it can write them) and go to anyone they concern, marked
+  `byOwnerKey`, except a reading no honest runner writes (read after now,
+  or a reset further off than its window allows, an hour's slack either
+  way), which a runner from before this took in from a runner key and
+  wrote as its own. A runner key gets only those, of its listed logins,
+  with no runner id. Rows under a runner id that has or had a key of its own go
+  to nobody, the owner included: even one window the main Mac hadn't read
+  (a 5-hour one at 0%) would keep its pools off a login, and its own rows
+  would then pass it on to the other Macs as its word. The main Mac reads
+  its logins itself (Token Stats, its own turns). A runner key's readings
+  are still stored, for the phone to show that Mac's logins: read no later
+  than now, as its threads' activity is, and each window's reset no later
+  than its kind allows from now (5 hours, a day, 7 days, 31 days for a
+  month or anything else, each plus an hour for clocks), not now itself,
+  which would make every real window look reset. Before the owner lists
+  anything for it, a runner key's runner has its own readings only. A
+  runner from before API 53 takes what it's given as before, which is
+  only the main key's readings. `sync:pools` gives a runner key no
+  member named by another runner's id (a login with no email known, which
+  only counts on that runner).
 - **Pocket cards** a runner key files carry its runner id, set by the
   backend, and a thread id only if that thread is its own. The owner's
   `sync:pocketCards` gives them `filedBy` (that runner's id, which its
@@ -4186,7 +6852,12 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   - Messages: 12 KB a row and 48 MB a runner key in all. Past that its
     oldest anywhere go first, before a new one goes in, a few hundred a
     write; one there's still no room for waits (`skipped`) and is sent
-    again, so a new thread's are never the ones lost.
+    again, so a new thread's are never the ones lost. A row sent again
+    that grows (its buttons) is counted the same way (never evicting
+    itself), must still fit a row's 12 KB whole, and gives the bytes back
+    when it shrinks. Each runner key's count is checked against its rows
+    once, started by its heartbeat (`recountMessageBytes`), and only ever
+    raised by that.
   - A waiting question keeps exactly what its answer is matched on (its
     text, header and option labels); only option descriptions are cut, and
     if it still doesn't fit the card says to answer it on the Mac.
@@ -4197,6 +6868,13 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
     schedules 100 at 16 KB (text 12 KB: the longest real prompt on 5 Nov
     was 2,286 bytes), Pocket cards 50 (title 60, text 2,000), accounts 20 at
     8 KB, pushes 10 a minute.
+  - Pictures (reply, share and held): a type the runner sends (PNG, JPEG,
+    GIF, WebP, MP4, QuickTime), whole numbers for seq (0 to 2^49), index (0 to 100) and
+    size, `path` and `src` 2 KB each; refused otherwise. A page of messages
+    reads at most 300 of each kind of picture (the newest), an older page
+    only its own, and at most 8 MB of messages (then `hasMore`; a client
+    that pages by raising `limit` stops there, one using `beforeSeq` goes on).
+  - A finished command's `note`: 500 bytes (4,000 from the owner key).
   - Uploads: 10 MB a file, 200 MB an hour, 150 MB stored. Over an allowance
     is "later" (the upload route's 429): the runner keeps that picture and
     tries again after ten minutes, the rest of its flush going on; only a
@@ -4211,7 +6889,26 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   schedule) is refused when too big, so it hears why. The owner key isn't
   capped. `pruneOld` works 1,000 rows (20 messages) a run, finds finished
   commands by when they finished, drops thread tombstones after 30 days (a
-  share link's stay), and runs again if there's more.
+  share link's stay), and runs again if there's more. What frees stored
+  files is `pruneFiles`, a cron of its own, so one can't hold up the
+  other: held pictures past a day, uploads never attached in a day, and
+  commands no runner took or finished in 14 days (failed, their words
+  dropped, their photos deleted). It stops at 200 rows or 6 MB read,
+  counting 64 KB more for each file it checks. Finished commands are read
+  4 MB at most a run. A thread's messages and pictures go with it as far as
+  4 MB of reading in the mutation that removes it (tool output too), and
+  the rest in runs of their own (`dropThreadRows`). Until they've gone the
+  id is closed to messages, pictures and tool output (`threadClears`): a
+  runner key's go nowhere, and the owner's are answered as left out, with
+  the id in `closed` (a picture: `{ later: true }`), so what's left is only
+  ever the old rows, and the old pictures aren't listed as sent. Its runner
+  holds those back and tries again 30 seconds on: the row, the tool output,
+  the thread's whole history (a backend that has a message already writes
+  nothing) and, after the usual pause, the picture. A runner from before
+  this drops them until its next start, when it sends what's missing. The owner
+  taking over a runner key's thread that big waits the same way, and the
+  old runner can't write to it from then on. A thread removed meanwhile
+  leaves the rows to the run under way, and the id opens when they've gone.
 - **Refusals name nothing a key can't see.** They never say whose a
   thread, command, card or schedule is. Messages, pictures and reads for
   another runner's thread go as for an id with no row (dropped, empty);
@@ -4259,7 +6956,12 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   `phone:quickAsk`) goes to the online `byOwner` runner with no runner key
   and the most threads, and with none online to `"any"`, which only the
   owner key takes: it waits for the main Mac rather than going to a Mac
-  with a runner key. Picking a Mac on the phone still sends it there.
+  with a runner key. Picking a Mac on the phone still sends it there, and
+  so does Mike putting it in his runner order (`phone:setRunnerOrder`, API
+  56, a phone token only): then the first one online in that order takes
+  it. The order is only ever Mike's; nothing a runner reports moves it,
+  and the phone's runner picker only starts on a runner he's placed in it
+  (or else the main Mac, or else none, leaving it to the backend).
 - **What's still trusted from the mirror.** Nothing more than before: the
   phone still keeps runner keys from pairing links only, and the app still
   takes another runner's host only from its `.host` file (Secrets,
@@ -4272,14 +6974,15 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 
 | Function | Who | What "its own" means |
 |---|---|---|
-| `heartbeat` | its own | `runner.runnerId` is the key's; a name another runner has gets its id after it |
+| `heartbeat` | its own | `runner.runnerId` is the key's; a name another runner has gets its id after it; a `startedAt` that isn't an ISO time is left empty and a `threadCount` that isn't a whole number up to 1,000,000 is 0 (the Mac app reads them as a time and a count) |
 | `bye` | its own | `runnerId` |
 | `setPresence` | its own | `runnerId` |
 | `upsertThreads` | its own | each row's `runnerId` is the key's, and so is the row it replaces: no taking or moving another runner's thread, its secret card's key or where its commands go. A new row only under an id that's had nothing but its runner (Thread ids, above) |
 | `removeThreads` | its own | the row's runner; for an id with no row a runner key leaves what's there alone |
 | `prune` | its own | `runnerId`; each pruned thread's messages and pictures go too, and it gets a tombstone |
+| `sharedThreads` | its own | `runnerId`: the ids of its rows shared by link (API 60) |
 | `threadsOf` | its own | `runnerId` |
-| `appendMessages` | its own | each message's thread row is the key's runner's; one for an id with no row is dropped |
+| `appendMessages` | its own | each message's thread row is the key's runner's; one for an id with no row is dropped, and so is one whose seq isn't a whole number from 0 to 2^49 (any key, `appendBodies` too: the main Mac's relay makes event ids of seq times 8) |
 | `messageHeads` | its own | `runnerId` |
 | `replyImages` | its own | the thread's row is its runner's; none: empty |
 | `addReplyImage` | its own | the thread's row is its runner's, and the file no other runner's row uses; none: dropped, and the upload deleted if nothing uses it |
@@ -4291,23 +6994,25 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `projectIcons` | its own | `runnerId` |
 | `setProjectIcon` | its own | `runnerId`, and the file no other runner's row uses |
 | `iconUploadUrl` | any runner | a one-use URL, tied to the key that asked, that records the upload as its runner's; 300 an hour, 10 MB a file, 200 MB an hour |
-| `setAccounts` | its own | `runnerId` |
-| `upsertAccounts` | its own | `runnerId` |
-| `sharedUsage` | its own | readings only for logins its runner has (same provider and email); the owner gets all |
-| `pools` | any runner | the shared pools, which every runner follows |
+| `setAccounts` | its own | `runnerId`; each reading read no later than now, resets no further off than their window allows |
+| `upsertAccounts` | its own | as `setAccounts` |
+| `sharedUsage` | its own | only the main key's readings, and only of the logins the owner has listed for its runner (`setRunnerLogins`), with no runner id; never what its own accounts rows name. Nobody, the owner included, gets a runner key's readings |
+| `setRunnerLogins` | owner only | which logins a runner key's runner shares: its own rows say whatever its key likes |
+| `runnerLogins` | owner only | each keyed runner's listed logins, and the ones its rows name |
+| `pools` | any runner | the shared pools, which every runner follows; a runner key gets no member named by another runner's id |
 | `savePools` | owner only | pools reach the main Mac's logins and folders |
 | `adoptPools` | owner only | as `savePools`; a runner key's runner keeps its own until the main Mac sets them |
 | `setSchedules` | owner only | mirrored rows, for a runner on a pre-API 9 schedules.json: no runner key's runner needs it, and it could shadow another runner's ids (its runner stops mirroring, quietly) |
 | `schedules` | its own | lists only its runner's schedules; the owner sees all |
 | `schedulesSince` | its own | as `schedules`, and hears of only its own runner's rows and ids gone |
-| `saveSchedule` | its own | the schedule's `runnerId`, and every row with that id, mirrored ones too: no schedule on another runner; a runner key's ids are UUIDs |
+| `saveSchedule` | its own | the schedule's `runnerId`, and every row with that id, mirrored ones too: no schedule on another runner, nor an id gone from another runner within the day (`scheduleGone`, API 60); a runner key's ids are UUIDs |
 | `deleteSchedule` | its own | the schedule's runner |
 | `adoptSchedules` | its own | `runnerId`: replaces only its own old mirrored rows; for a runner key all or nothing (UUID ids no other runner has, within its caps), saying which it held back |
 | `claimSchedule` | its own | `runnerId` |
 | `releaseSchedule` | its own | the schedule's runner |
 | `scheduleRan` | its own | the schedule's runner |
 | `runnerWatch` | any runner | a time, nothing about any runner |
-| `setRunnerStats` | its own | the `runnerId` it reports for; `machine` and `os` cut to 128 bytes |
+| `setRunnerStats` | its own | the `runnerId` it reports for; `machine` and `os` cut to 128 bytes. From any key, each figure is a finite number from 0 up (`cpuPercent` at most 100, `cores` a whole number up to 1,000,000, bytes up to 1e18, `load1` up to 1,000,000, `uptimeSec` up to 3.2e10) or the call is refused: the Mac app's Swift stopped on `Int(1e20)` |
 | `watchRunnersFromMac` | owner only | wakes every runner to report |
 | `runnerStatsList` | owner only | every runner's figures |
 | `requestScheduleRun` | its own | the schedule's runner, so only the owner asks another runner to run one |
@@ -4319,10 +7024,13 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `removePocketCard` | its own | a card its runner filed |
 | `pocketCards` | its own | lists only the cards its runner filed; the owner sees all, with `filedBy` |
 | `setThreadIndex` | its own | `runnerId`; a new row for a thread another runner has or had is left out, so one thread id is one runner's |
-| `otherRunnersList` | owner only | other runners' `rpcUrl`s |
+| `otherRunnersList` | owner only | other runners' names, icons and when they were last heard |
+| `runnerOrder` | owner only | Mike's runner order, for the main Mac's Settings |
+| `setRunnerOrder` | owner only | a key that could move the order could put its own Mac first for Mike's phone's new threads |
 | `otherRunnersThreads` | owner only | other runners' sidebars |
 | `threadIndexSince` | owner only | other runners' sidebars |
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |
+| `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |
 | `addRunnerKey` | owner only | never for `"any"` or the asking Mac's own id (recorded, for the audit); over a live key only with `replace`; at most three live |
@@ -4337,13 +7045,35 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `remoteThread` | owner only | another runner's thread row, its open approval and card |
 | `queueCommand` | owner only | work for another runner: a thread's command goes to the runner the backend says has it |
 | `commandState` | owner only | |
-| `remoteAccounts` | owner only | another runner's logins |
+| `pictureUploadUrl` | owner only | a one-use `/relay/upload` URL for a picture going to another runner's thread, recorded in `relayUploads` |
+| `discardPictures` | owner only | deletes pictures uploaded through `pictureUploadUrl` for a command that wasn't queued, only ones nothing names |
+| `remoteAccounts` | owner only | another runner's logins, with their usage from API 77 |
 | `remoteBody` | owner only | one tool's output on another runner's thread (full sync) |
+| `fileRequest` | its own | a request for a thread on another runner, from one of its own threads (Asking another runner); never changed after; at most 5 waiting (one over two hours old doesn't count) and 50 kept, oldest going first, for a week at most |
+| `runnerRequest` | its own | a request its runner filed; the owner reads any |
+| `decideRequest` | owner only | claims a pending request, marks a claimed one allowed (with where it started) or hands it back, or denies a pending one |
+| `closeRequest` | its own | closes a pending request its runner filed, once its card has closed without it starting |
 | `appendBodies` | its own | each body's thread row is the key's runner's; a key's total is capped, oldest going first |
 | `addHeldPicture` | its own | one tool picture tapped on the website, on its own thread, gone after a day |
+| `startMove` | owner only | starts moving a thread to another runner (`convex/moves.ts`, Moving a thread to another runner) |
+| `cancelMove` | owner only | before anything is unpacked |
+| `moves` | its own | the moves its runner is in, either side |
+| `moveInfo` | its own | the move's old runner: what the thread is (folder, repo, login), once |
+| `moveReady` | its own | the move's new runner: its plan and sealing key |
+| `moveFrozen` | its own | the move's old runner: the thread is frozen |
+| `moveChunkUrl` | its own | the move's old runner: an upload URL for one chunk, charged to its stored bytes with a move's worth of room, usable only while the move is packing, 24 a move at most |
+| `movePacked` | its own | the move's old runner: its own uploads, 12 at most |
+| `moveChunks` | its own | the move's new runner: the chunks' URLs |
+| `moveClaim` | its own | the move's new runner: the switch |
+| `moveDone` | its own | the move's new runner |
+| `moveFailed` | its own | either of the move's runners, before the switch |
+| `moveDropChunks` | owner only | the main Mac's own chunks for a move that ended before it was packed: deletes those no going move names and nothing else uses |
 
-`sync:uploadTicketOk` and `sync:redeemUpload` are internal, for
-`/runner/upload`.
+`sync:claimUpload` and `sync:finishUpload` are internal, for
+`/runner/upload` (`phone:claimPhoneUpload`/`finishPhoneUpload` and
+`relay:claimRelayUpload`/`finishRelayUpload` the same for the other two
+routes), and `share:shareImageFile` for `/share/image/`; `moves:rehomeRows` (a moved thread's rows to its new
+runner) and `moves:expireMoves` (the cron) are internal too.
 
 ## Sharing
 
@@ -4376,6 +7106,11 @@ type ThreadShare = {
   When the thread is shared the runner looks through its whole history,
   then sends new ones as they come; each file goes once (`sync:shareImages`
   says what's up), at most 10 MB. Stopping sharing drops them all.
+  Anyone but Mike gets them as `<site>/share/image/<slug>/<id>`, which
+  answers only while the thread is shared under that link (checked at
+  every request, `no-store`), so stopping sharing or Share again with a
+  new link stops the old URLs at once, before the runner has dropped the
+  files. Mike's own token gets the files' storage URLs.
 - As the page is public and a path is only what the agent wrote, a file
   goes up only if it's really a PNG, JPEG, GIF or WebP by its bytes (the
   type sent is the one its bytes say, not its name's), isn't itself a
@@ -4443,9 +7178,85 @@ instead, and the app draws it as a card from the thread's own agent. The
 runner doesn't take either kind for Mike's: they leave reviews open and
 don't stop a turn for a waiting login switch, and `read_thread` and the
 handoff note label them as the agent's. `delete_thread` always asks for approval,
-even in a thread with full access, and no tool can delete, interrupt, snooze
+even in a thread with full access. Outside full access the tools that
+change something or act elsewhere ask too (`pin`, `show_options` and
+`show_panel` among them, as they can open a URL or a panel that runs
+commands), and the ones that only read or end the turn
+(`NEVER_ASK_TOOLS`: `end_turn`, the list and read tools, `unpin`,
+`ask_secret`) never do, in any mode. No tool can delete, interrupt, snooze
 or archive the thread that's calling it; `tb` inside a thread refuses the
-same. There's no tool for restarting the runner: that's `runner.restart`.
+same.
+
+Raising access. From a thread whose mode isn't `full`, or whose CLI runs in a
+sandbox (see "Sandboxed threads"), a call that would let
+something run with more access than the caller has puts up its own
+`approval.requested` (options `["allow", "deny"]`, the title saying what it
+would do) and waits for it, whatever the CLI's rules or Auto's classifier
+said about the tool: `update_thread` or `update_schedule` setting a mode
+above the target's (`ask` < `auto` < `full`), `create_thread` or a
+`new_thread` `schedule_message` with a mode above the caller's,
+`send_message`, `move_thread`, `schedule_message` or `update_thread`'s
+`title` to a thread with more access than the caller (a title reaches its
+agent and others', as in a new thread's same-work note; `tb` refuses the
+same rename), `join_project` putting such a thread in a project,
+`update_project` changing the title, goals, state, notes or folders of a
+project such a thread is in (by the project's list or the thread's own), `move_thread` of a thread a schedule's check runs for
+(the check runs in its folder), `update_schedule` changing the text, title, time,
+folder or paused state of a schedule whose runs are above the caller or that
+has a check, and any `check`. A thread's access there is the most its agent
+has now (`Runner.accessOf`): its mode, or more while a turn that had more is
+still running, as a Codex turn keeps the mode it started with. Setting the
+mode a thread or schedule already has is left out of the write, so it can't
+raise it back if it lands after the mode was lowered. Without a `permissionMode`, a thread such a
+caller starts or schedules gets the caller's mode, not `full`. For a
+sandboxed caller, outside its sandbox is more access whatever the mode: a
+thread in a folder that isn't in one, on a Codex login or on another
+runner, a message to such a thread, a new-thread schedule (the runner
+starts those), a check, moving a thread out of a sandbox, and `pin`,
+`show_options` and `show_panel` (the Mac app opens what they name). The
+card's title says "outside the sandbox". A folder on a card is where it
+really leads, links followed, and that's the folder used; one that leads
+elsewhere by the time Mike answers is refused (full access callers keep
+the path as written). `join_project`'s card shows the project's whole
+brief (title, folders, goals, state, notes, Notion board and its cards, links), and one
+that changed while the card was up is refused; `update_project` asks for
+the Notion board and links too. A project with a folder that's a link can't
+be joined to such a thread this way at all, as the link can be pointed
+elsewhere after the card; Mike can do it himself. A message's sender line is
+on its card, one line, and goes as shown. From a sandboxed caller, changing the
+login or pool of a thread or schedule outside its sandbox asks as well
+(the login's config folder is mounted in the sandbox). A card shows every argument of the call whole, never a
+first part of one: a string longer than an event takes (16 KB) is refused
+with no card. Denied or
+expired, nothing changes and the tool says so; a message from Mike declines
+it. Lowering a mode never asks, and a `full` thread is never asked. There's no tool for restarting the runner: that's `runner.restart`.
+
+Other runners' threads, as the Mac's sidebar has them (`remoteThreads.list`),
+reach the tools through the relay (see "Other runners' threads through the
+backend"), so only on the owner key: `list_threads` lists and searches them
+with this runner's (the same lists and the same word match on title and
+preview), each row's flags ending `on <runner name>`; `read_thread` reads
+one's messages from `threads.events` in relay seqs (its settings say the
+runner, and tool output stays there; like the app's view, it still has
+messages an edit there took out, as `thread.rewound` isn't mirrored);
+`send_message` sends with `threads.send`, and says the message is queued
+rather than sent when that runner hasn't taken it (`queued`). A thread id or prefix is looked for in both, and one that
+fits threads in both is refused like any other. `interrupt_thread` stops
+one with `threads.interrupt`, and `update_thread` snoozes, wakes,
+archives or unarchives one with `threads.update` (an archive with
+`archivedBy: "agent"`, below); its title, model, pool and mode stay with
+that runner, which alone knows whether Mike named it, and snoozing until
+the next release isn't asked of it. `move_thread` and `delete_thread`
+say it's on that runner rather than that it's missing. A
+runner that isn't watching the list (no app connected lately) starts the
+watch and waits up to 3 seconds for its answer, rows and all (a refusal or
+an error ends the wait); one that runs out isn't waited for again for a
+minute. A draining runner has stopped its sync, so its kept turns ask the
+primary instead: `remoteThreads.list` with `forTools: true` over its link
+for the list (the primary answers as for its own tools, the wait
+included), and the other calls passed on to the primary, whose relay
+takes them as it does the Mac app's. With sync off, a runner key or the backend failing, they see this
+runner's threads only.
 
 | Variable | Value |
 |---|---|
@@ -4454,6 +7265,7 @@ same. There's no tool for restarting the runner: that's `runner.restart`.
 | `THREADBEAR_RUNNER_HOME` | the runner's data dir too, which agents never change: the scripts' guards against restarting the runner a thread runs on go by it |
 | `THREADBEAR_RUNNER_VERSION` | the runner's version, as in `hello` |
 | `THREADBEAR_MEDIA_DIR` | the thread's media folder (`<data dir>/threads/<id>/media`): the only place a shared page's pictures come from (see "Sharing") |
+| `THREADBEAR_NODE` | the Node binary the runner runs on, so the repo's scripts a thread runs (`check.sh`, `tb land`, `deploy-runner.sh`, a worktree's setup) use the same one (`runner/scripts/find-node.sh`) |
 
 The runner also puts its own `bin/` (the release's, or the checkout's for a
 runner run from source) at the front of `PATH`, so a bare `tb` in a thread
@@ -4463,6 +7275,11 @@ is the `tb` that matches the runner.
 
 Either side may be upgraded first, so each tolerates the other:
 
+- An app that doesn't know an ACP agent reads `provider: "opencode"` as a
+  plain string and shows it under its fallback heading.
+- An app older than `hello.providers` ignores it. A newer app talking to a
+  runner older than it falls back to what it knows of Claude and Codex, and
+  gives a provider it doesn't know no capabilities.
 - An app older than Codex support reads `provider: "codex"` as a plain
   string, an unknown tool `kind` (`image`) as `other` and `ultra` as text;
   lists Codex models under its fallback heading; and may still send a
@@ -4477,6 +7294,10 @@ Either side may be upgraded first, so each tolerates the other:
 - An app older than Showing panels ignores `panelRequest`, so a request
   waits until Mike's next message clears it, and `show_panel` says it's
   waiting. A newer app never sees one from an older runner.
+- An app older than a pin's `highlight` request opens Highlights for it,
+  and no longer opens the pin by itself (the runner stopped sending
+  `show`). A newer app talking to an older runner never opens a shown pin
+  by itself; it's in Highlights.
 - An app older than pools sends `accountId` with every `threads.create`,
   so its threads are pinned as before, and it ignores `pools`, `poolId`,
   `waitingForRoom` and `pools.updated`. A newer app talking to a runner

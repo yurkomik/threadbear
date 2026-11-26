@@ -241,6 +241,8 @@ public struct CliStatus: Sendable, Hashable, Decodable, Identifiable {
     public var inUse: [InUse]
     /// Codex: the kept version "Go back" returns to.
     public var previousVersion: String?
+    /// An agent with no version feed: Update is offered at any time.
+    public var canUpdateNow: Bool = false
     public var checkedAt: Date?
     public var hold: Hold?
     public var update: Update?
@@ -275,13 +277,14 @@ public struct CliStatus: Sendable, Hashable, Decodable, Identifiable {
         policy = (try? c.decodeIfPresent(String.self, forKey: .policy)) ?? "auto"
         inUse = c.lossyArray(InUse.self, forKey: .inUse)
         previousVersion = try? c.decodeIfPresent(String.self, forKey: .previousVersion)
+        canUpdateNow = ((try? c.decodeIfPresent(Bool.self, forKey: .canUpdateNow)) ?? nil) ?? false
         checkedAt = ((try? c.decodeIfPresent(String.self, forKey: .checkedAt)) ?? nil).flatMap(ISO8601.parse)
         hold = try? c.decodeIfPresent(Hold.self, forKey: .hold)
         update = try? c.decodeIfPresent(Update.self, forKey: .update)
     }
 
     enum CodingKeys: String, CodingKey {
-        case provider, path, managedBy, installedVersion, latestVersion, status, policy, inUse, previousVersion, checkedAt, hold, update
+        case provider, path, managedBy, installedVersion, latestVersion, status, policy, inUse, previousVersion, canUpdateNow, checkedAt, hold, update
     }
 }
 
@@ -330,12 +333,24 @@ public enum ThreadStatus: String, Sendable, Hashable, Codable {
 }
 
 public enum PermissionMode: String, Sendable, Hashable, Codable {
-    case full, ask, auto
+    /// plan is "Plan first": the agent reads and plans but changes nothing
+    /// until Mike approves its plan (docs/protocol.md, "Plan first").
+    case full, ask, auto, plan
+    /// A mode from a newer runner that this app doesn't know. It used to be
+    /// read as Full access, the least safe reading, and a schedule made
+    /// from such a thread then asked for full access (9 Nov review). Now
+    /// it shows as unknown, and anything this app sends for it says Ask
+    /// before edits (`sent`), the strictest mode that still runs turns.
+    case unknown
 
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
-        self = PermissionMode(rawValue: raw) ?? .full
+        self = PermissionMode(rawValue: raw) ?? .unknown
     }
+
+    /// What to send the runner for this mode: never `unknown`, which no
+    /// runner takes, and never anything looser than Ask in its place.
+    public var sent: PermissionMode { self == .unknown ? .ask : self }
 }
 
 public struct ImageRef: Sendable, Hashable, Codable {
@@ -355,8 +370,9 @@ public struct ImageRef: Sendable, Hashable, Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         path = try c.decode(String.self, forKey: .path)
         mediaType = try c.decodeIfPresent(String.self, forKey: .mediaType) ?? "image/png"
-        width = try c.decodeIfPresent(Double.self, forKey: .width).map { Int($0) }
-        height = try c.decodeIfPresent(Double.self, forKey: .height).map { Int($0) }
+        // Never Int(_:) of a number off the wire, which traps on 1e100.
+        width = try c.decodeIfPresent(Double.self, forKey: .width).flatMap { $0.wholeCount(atMost: 1_000_000) }
+        height = try c.decodeIfPresent(Double.self, forKey: .height).flatMap { $0.wholeCount(atMost: 1_000_000) }
     }
 }
 
@@ -486,6 +502,21 @@ public struct ConvexLogin: Sendable, Equatable, Decodable {
         self.url = url
         self.code = code
         self.message = message
+    }
+}
+
+public extension ConvexLogin {
+    /// The page to open: only ever Convex's own device sign-in
+    /// (LinkPolicy.convexSignIn). The runner may be another Mac's, and its
+    /// answer is opened on this one, so a `file:` URL or another site from
+    /// it must never reach the browser or another app (Daybreak, 7 Nov).
+    var page: URL? { LinkPolicy.convexSignIn(url) }
+
+    /// Why the sign-in stops: a page that isn't Convex's, from the first
+    /// answer or any later one. Nil when there's no page or it's fine.
+    var refusedPage: String? {
+        guard url != nil, page == nil else { return nil }
+        return "The runner's sign-in page isn't Convex's (\(LinkPolicy.convexSignInHost)), so Threadbear didn't open it. Run npx convex login on that Mac instead."
     }
 }
 
@@ -646,6 +677,10 @@ public struct PatchInfo: Sendable, Hashable, Codable, Identifiable {
     public var matched: [String]?
     /// A `when` or `badge` function that threw or took too long.
     public var liveError: String?
+    /// A patch that loads without a hash (a home patch) runs something
+    /// Threadbear can't follow, so threads that ask first ask before every
+    /// file edit: what, where, and what to change.
+    public var editsAsk: String?
     /// The patch file's icon: a symbol, or a picture (as Panel's).
     public var icon: String?
     public var iconFile: String?
@@ -657,12 +692,16 @@ public struct PatchInfo: Sendable, Hashable, Codable, Identifiable {
     /// With `untrusted`: the local files it imports, which the hash covers
     /// too, so Patches can say what else trusting it would run.
     public var helpers: [String]?
+    /// With `untrusted`, a folder's Claude Code settings in a thread that
+    /// asks before tools run: what they'd let run without asking, in words.
+    public var grants: [String]?
 
     public init(id: String, source: String = "project", file: String? = nil, error: String? = nil, folder: String? = nil, projectId: String? = nil,
-                matched: [String]? = nil, liveError: String? = nil, untrusted: String? = nil, hash: String? = nil, helpers: [String]? = nil) {
+                matched: [String]? = nil, liveError: String? = nil, untrusted: String? = nil, hash: String? = nil, helpers: [String]? = nil, grants: [String]? = nil) {
         self.untrusted = untrusted
         self.hash = hash
         self.helpers = helpers
+        self.grants = grants
         self.matched = matched
         self.liveError = liveError
         self.id = id
@@ -683,11 +722,13 @@ public struct PatchInfo: Sendable, Hashable, Codable, Identifiable {
         projectId = (try? c.decodeIfPresent(String.self, forKey: .projectId)) ?? nil
         matched = (try? c.decodeIfPresent([String].self, forKey: .matched)) ?? nil
         liveError = (try? c.decodeIfPresent(String.self, forKey: .liveError)) ?? nil
+        editsAsk = (try? c.decodeIfPresent(String.self, forKey: .editsAsk)) ?? nil
         icon = (try? c.decodeIfPresent(String.self, forKey: .icon)) ?? nil
         iconFile = (try? c.decodeIfPresent(String.self, forKey: .iconFile)) ?? nil
         untrusted = (try? c.decodeIfPresent(String.self, forKey: .untrusted)) ?? nil
         hash = (try? c.decodeIfPresent(String.self, forKey: .hash)) ?? nil
         helpers = (try? c.decodeIfPresent([String].self, forKey: .helpers)) ?? nil
+        grants = (try? c.decodeIfPresent([String].self, forKey: .grants)) ?? nil
     }
 }
 
@@ -788,7 +829,7 @@ public struct Subagent: Sendable, Hashable, Codable, Identifiable {
         background = try c.decodeIfPresent(Bool.self, forKey: .background) ?? false
         activity = try c.decodeIfPresent(String.self, forKey: .activity)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
-        toolUses = try c.decodeIfPresent(Double.self, forKey: .toolUses).map { Int($0) }
+        toolUses = try c.decodeIfPresent(Double.self, forKey: .toolUses).flatMap { $0.wholeCount() }
         startedAt = try c.decodeIfPresent(String.self, forKey: .startedAt).flatMap(ISO8601.parse) ?? Date(timeIntervalSince1970: 0)
         endedAt = try c.decodeIfPresent(String.self, forKey: .endedAt).flatMap(ISO8601.parse)
     }
@@ -950,15 +991,167 @@ public struct PanelRequest: Sendable, Hashable, Codable {
     /// Where a closed one opens: "tab", "left", "right", "top", "bottom" or
     /// "window". Nil for its usual place.
     public var `where`: String?
+    /// `pin` with `show`: the highlight to open in the pane, over
+    /// Highlights (`panel` is "highlights", `title` the pin's).
+    public var highlight: String?
+    /// show_panel's `reload`: a web panel's page is loaded afresh as it's
+    /// shown, as the agent has changed it.
+    public var reload: Bool?
     public var at: String
 
-    public init(id: String, panel: String, title: String, where: String? = nil, at: String = "") {
+    public init(id: String, panel: String, title: String, where: String? = nil, highlight: String? = nil, reload: Bool? = nil, at: String = "") {
         self.id = id
         self.panel = panel
         self.title = title
         self.where = `where`
+        self.highlight = highlight
+        self.reload = reload
         self.at = at
     }
+}
+
+/// What's still open on a thread's done card, as its runner checked it
+/// (protocol "Loose ends", experiment looseEnds): `seq` is the card's
+/// turn.completed, and no ends means it checked and nothing's left.
+public struct LooseEnds: Sendable, Hashable, Codable {
+    public var seq: Int
+    public var ends: [LooseEnd]
+
+    public init(seq: Int, ends: [LooseEnd]) {
+        self.seq = seq
+        self.ends = ends
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let seq = c.lenientInt(forKey: .seq) else {
+            throw DecodingError.dataCorruptedError(forKey: .seq, in: c, debugDescription: "No seq")
+        }
+        self.seq = seq
+        ends = c.lossyArray(LooseEnd.self, forKey: .ends)
+    }
+
+    enum CodingKeys: String, CodingKey { case seq, ends }
+
+    /// Any that should stop a plain Archive: a booked check-in doesn't, as
+    /// the thread comes back when it runs.
+    public var anyOpen: Bool { ends.contains { !$0.isBooked } }
+}
+
+/// Review by another lab's ledger (protocol "Review by another lab"):
+/// what the reviewer found, round by round, and what the agent did about
+/// each, on the turn that answered them (`turn.completed`'s `review`).
+public struct LabReview: Sendable, Hashable, Decodable {
+    public struct Finding: Sendable, Hashable, Decodable {
+        public var id: Int
+        public var round: Int
+        /// high, medium or low.
+        public var severity: String
+        public var claim: String
+        public var `where`: String?
+        public var `case`: String?
+        /// fixed, disputed or left; nil when the agent didn't answer.
+        public var outcome: String?
+        public var note: String?
+
+        public init(id: Int, round: Int = 1, severity: String = "medium", claim: String, where: String? = nil, case: String? = nil, outcome: String? = nil, note: String? = nil) {
+            self.id = id
+            self.round = round
+            self.severity = severity
+            self.claim = claim
+            self.where = `where`
+            self.case = `case`
+            self.outcome = outcome
+            self.note = note
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = (try? c.decodeIfPresent(Int.self, forKey: .id)) ?? 0
+            round = (try? c.decodeIfPresent(Int.self, forKey: .round)) ?? 1
+            severity = (try? c.decodeIfPresent(String.self, forKey: .severity)) ?? "medium"
+            claim = (try? c.decodeIfPresent(String.self, forKey: .claim)) ?? ""
+            `where` = (try? c.decodeIfPresent(String.self, forKey: .where)) ?? nil
+            `case` = (try? c.decodeIfPresent(String.self, forKey: .case)) ?? nil
+            outcome = (try? c.decodeIfPresent(String.self, forKey: .outcome)) ?? nil
+            note = (try? c.decodeIfPresent(String.self, forKey: .note)) ?? nil
+        }
+
+        enum CodingKeys: String, CodingKey { case id, round, severity, claim, `where`, `case`, outcome, note }
+    }
+
+    /// "Codex (codex-1)".
+    public var reviewer: String
+    /// Another lab, not a fresh session of the same one.
+    public var independent: Bool
+    public var rounds: Int
+    /// The latest round's review thread.
+    public var threadId: String
+    /// The latest round found nothing that holds up.
+    public var passed: Bool
+    /// A round's reviewer gave no verdict, so there are no findings to list.
+    public var unstructured: Bool
+    /// Fixes made in the last round there is, which no review looked at.
+    public var unchecked: Bool
+    public var findings: [Finding]
+
+    public init(reviewer: String, independent: Bool = true, rounds: Int = 1, threadId: String = "", passed: Bool = false, unstructured: Bool = false, unchecked: Bool = false, findings: [Finding] = []) {
+        self.reviewer = reviewer
+        self.independent = independent
+        self.rounds = rounds
+        self.threadId = threadId
+        self.passed = passed
+        self.unstructured = unstructured
+        self.unchecked = unchecked
+        self.findings = findings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        reviewer = (try? c.decodeIfPresent(String.self, forKey: .reviewer)) ?? "Another lab"
+        independent = (try? c.decodeIfPresent(Bool.self, forKey: .independent)) ?? true
+        rounds = (try? c.decodeIfPresent(Int.self, forKey: .rounds)) ?? 1
+        threadId = (try? c.decodeIfPresent(String.self, forKey: .threadId)) ?? ""
+        passed = (try? c.decodeIfPresent(Bool.self, forKey: .passed)) ?? false
+        unstructured = (try? c.decodeIfPresent(Bool.self, forKey: .unstructured)) ?? false
+        unchecked = (try? c.decodeIfPresent(Bool.self, forKey: .unchecked)) ?? false
+        findings = c.lossyArray(Finding.self, forKey: .findings).filter { !$0.claim.isEmpty }
+    }
+
+    enum CodingKeys: String, CodingKey { case reviewer, independent, rounds, threadId, passed, unstructured, unchecked, findings }
+
+    /// The one line over the findings: who, how many rounds, how it came out.
+    public var heading: String {
+        let who = independent ? "Reviewed by \(reviewer)" : "Reviewed by a fresh \(reviewer) session"
+        let rounds = self.rounds > 1 ? ", \(self.rounds) rounds" : ""
+        let open = findings.filter { $0.outcome == nil || $0.outcome == "left" }.count
+        let result: String
+        if unstructured { result = "see its reply" }
+        else if unchecked { result = "last fixes not re-reviewed" }
+        else if passed { result = findings.isEmpty ? "nothing found" : "passed" }
+        else if open > 0 { result = "\(open) open" }
+        else { result = "all answered" }
+        return "\(who)\(rounds): \(result)"
+    }
+}
+
+public struct LooseEnd: Sendable, Hashable, Codable {
+    /// unlanded, uncommitted, unpushed, unmerged, thread, open (the agent's word) or scheduled; a later kind shows as its text.
+    public var kind: String
+    public var text: String
+    /// The thread it's about (kind thread).
+    public var threadId: String?
+    /// When a booked check-in runs (kind scheduled), ISO.
+    public var at: String?
+
+    public init(kind: String, text: String, threadId: String? = nil, at: String? = nil) {
+        self.kind = kind
+        self.text = text
+        self.threadId = threadId
+        self.at = at
+    }
+
+    public var isBooked: Bool { kind == "scheduled" }
 }
 
 /// Whether anyone with its link can read a thread on the website
@@ -1060,6 +1253,9 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
     /// Every login in its pool is out of room: it carries on by itself at
     /// `until`.
     public var waitingForRoom: WaitingForRoom?
+    /// Whether a turn that hits its login's limit waits for room and
+    /// carries on by itself. On unless Mike turned it off on the limit box.
+    public var carryOnAtReset = true
     /// Its last turn couldn't reach the API (the internet went): it carries
     /// on by itself once the runner reaches it again. Since when.
     public var waitingForNetwork: Date?
@@ -1090,12 +1286,25 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
     /// Mike's last message to it, one line, for the sidebar's "You: ...".
     /// Nil until he's sent one, and from runners before it (3 Nov).
     public var asked: String?
+    /// The librarian's search words, space-separated (docs/protocol.md,
+    /// "Search"): the sidebar's search matches them too. Nil until a look
+    /// has given some, and from an older runner.
+    public var keywords: String?
     /// A panel the agent asked to show Mike, waiting for him to look at the
     /// thread. Nil when there's none, and from a runner older than this.
     public var panelRequest: PanelRequest?
     /// Who else can read it on the website. Nil until it's first shared,
     /// and from a runner older than sharing.
     public var share: ThreadShare?
+    /// What's still open on its done card (protocol "Loose ends"). Nil when
+    /// it wasn't checked: the experiment's off, the last turn needs Mike,
+    /// or a runner older than this.
+    public var looseEnds: LooseEnds?
+    /// A move to another runner under way, or one that failed in the last
+    /// minute, with its note (docs/protocol.md, "Moving a thread to another
+    /// runner"). On another runner's thread, from what the main Mac's runner
+    /// knows of it. Nil otherwise, and from a runner older than moves.
+    public var moving: ThreadMoving?
     /// Set by the app for another runner's thread (docs/protocol.md,
     /// "Other runners' threads"): which runner it lives on, so its rows can
     /// say so and its requests go there. Nil for this Mac's own. Never on
@@ -1118,9 +1327,12 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
         subagents: [Subagent] = [], projects: [ThreadProject] = [], pendingReviews: Int? = nil, worktree: ThreadWorktree? = nil, needs: String? = nil, asks: [Ask] = [], asksSeq: Int? = nil,
         highlightsAt: Date? = nil,
         schedule: ThreadSchedule? = nil, poolId: String? = nil, waitingForRoom: WaitingForRoom? = nil,
-        panelRequest: PanelRequest? = nil, share: ThreadShare? = nil, startedBy: ThreadStartedBy? = nil
+        panelRequest: PanelRequest? = nil, share: ThreadShare? = nil, startedBy: ThreadStartedBy? = nil,
+        looseEnds: LooseEnds? = nil, moving: ThreadMoving? = nil
     ) {
         self.id = id
+        self.looseEnds = looseEnds
+        self.moving = moving
         self.title = title
         self.cwd = cwd
         self.accountId = accountId
@@ -1207,11 +1419,11 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
         starredAt = try date(.starredAt)
         onOldRunner = ((try? c.decodeIfPresent(Bool.self, forKey: .onOldRunner)) ?? nil) ?? false
         preview = try c.decodeIfPresent(String.self, forKey: .preview) ?? ""
-        lastSeq = try c.decodeIfPresent(Int.self, forKey: .lastSeq) ?? 0
-        lastSeenSeq = try c.decodeIfPresent(Int.self, forKey: .lastSeenSeq) ?? 0
+        lastSeq = c.lenientInt(forKey: .lastSeq) ?? 0
+        lastSeenSeq = c.lenientInt(forKey: .lastSeenSeq) ?? 0
         nativeSessionId = try c.decodeIfPresent(String.self, forKey: .nativeSessionId)
-        contextTokens = try c.decodeIfPresent(Double.self, forKey: .contextTokens).map { Int($0) }
-        contextWindow = ((try? c.decodeIfPresent(Double.self, forKey: .contextWindow)) ?? nil).map { Int($0) }
+        contextTokens = try c.decodeIfPresent(Double.self, forKey: .contextTokens).flatMap { $0.wholeCount() }
+        contextWindow = ((try? c.decodeIfPresent(Double.self, forKey: .contextWindow)) ?? nil).flatMap { $0.wholeCount() }
         costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd)
         panels = c.lossyArray(Panel.self, forKey: .panels)
         actions = c.lossyArray(Action.self, forKey: .actions)
@@ -1222,6 +1434,7 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
         projects = c.lossyArray(ThreadProject.self, forKey: .projects)
         poolId = ((try? c.decodeIfPresent(String.self, forKey: .poolId)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         waitingForRoom = (try? c.decodeIfPresent(WaitingForRoom.self, forKey: .waitingForRoom)) ?? nil
+        carryOnAtReset = ((try? c.decodeIfPresent(Bool.self, forKey: .carryOnAtReset)) ?? nil) ?? true
         waitingForNetwork = (try? c.nestedContainer(keyedBy: NetworkWaitKeys.self, forKey: .waitingForNetwork))
             .flatMap { try? $0.decode(String.self, forKey: .since) }
             .flatMap(ISO8601.parse)
@@ -1230,13 +1443,16 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
         sample = (try? c.decodeIfPresent(Bool.self, forKey: .sample)) ?? false
         needs = (try? c.decodeIfPresent(String.self, forKey: .needs)) ?? nil
         asks = c.lossyArray(Ask.self, forKey: .asks)
-        asksSeq = (try? c.decodeIfPresent(Int.self, forKey: .asksSeq)) ?? nil
+        asksSeq = c.lenientInt(forKey: .asksSeq)
         highlightsAt = ((try? c.decodeIfPresent(String.self, forKey: .highlightsAt)) ?? nil).flatMap(ISO8601.parse)
         schedule = (try? c.decodeIfPresent(ThreadSchedule.self, forKey: .schedule)) ?? nil
         startedBy = (try? c.decodeIfPresent(ThreadStartedBy.self, forKey: .startedBy)) ?? nil
         asked = (try? c.decodeIfPresent(String.self, forKey: .asked)) ?? nil
+        keywords = (try? c.decodeIfPresent(String.self, forKey: .keywords)) ?? nil
         panelRequest = (try? c.decodeIfPresent(PanelRequest.self, forKey: .panelRequest)) ?? nil
         share = (try? c.decodeIfPresent(ThreadShare.self, forKey: .share)) ?? nil
+        looseEnds = (try? c.decodeIfPresent(LooseEnds.self, forKey: .looseEnds)) ?? nil
+        moving = (try? c.decodeIfPresent(ThreadMoving.self, forKey: .moving)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1283,6 +1499,7 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
         if !projects.isEmpty { try c.encode(projects, forKey: .projects) }
         try c.encodeIfPresent(poolId, forKey: .poolId)
         try c.encodeIfPresent(waitingForRoom, forKey: .waitingForRoom)
+        if !carryOnAtReset { try c.encode(false, forKey: .carryOnAtReset) }
         if let since = waitingForNetwork {
             var w = c.nestedContainer(keyedBy: NetworkWaitKeys.self, forKey: .waitingForNetwork)
             try w.encode(ISO8601.format(since), forKey: .since)
@@ -1296,15 +1513,18 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
         try c.encodeIfPresent(schedule, forKey: .schedule)
         try c.encodeIfPresent(startedBy, forKey: .startedBy)
         try c.encodeIfPresent(asked, forKey: .asked)
+        try c.encodeIfPresent(keywords, forKey: .keywords)
         try c.encodeIfPresent(panelRequest, forKey: .panelRequest)
         try c.encodeIfPresent(share, forKey: .share)
+        try c.encodeIfPresent(looseEnds, forKey: .looseEnds)
+        try c.encodeIfPresent(moving, forKey: .moving)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, cwd, accountId, provider, model, effort, modelInUse, effortInUse, permissionMode, status, live, needsYou, pendingReviews
         case createdAt, updatedAt, lastActivityAt, snoozedUntil, snoozedUntilRestart, snoozedUntilRelease, wakeWhen, waitingOn, woke, archivedAt, starredAt, onOldRunner, preview
         case lastSeq, lastSeenSeq, nativeSessionId, contextTokens, contextWindow, costUsd, panels, actions, hooks, patches, background, subagents
-        case projects, worktree, needs, asks, asksSeq, highlightsAt, schedule, startedBy, asked, poolId, waitingForRoom, waitingForNetwork, panelRequest, share, sample
+        case projects, worktree, needs, asks, asksSeq, highlightsAt, schedule, startedBy, asked, keywords, poolId, waitingForRoom, carryOnAtReset, waitingForNetwork, panelRequest, share, sample, looseEnds, moving
     }
 
     enum NetworkWaitKeys: String, CodingKey { case since }
@@ -1352,6 +1572,95 @@ public struct ThreadSummary: Sendable, Hashable, Codable, Identifiable {
     public func isSnoozed(at now: Date) -> Bool {
         guard let snoozedUntil else { return false }
         return snoozedUntil > now
+    }
+}
+
+/// `threads.movePreview`'s answer: the target runner's guess for the
+/// folder and login, its logins to pick from, what won't come, and what
+/// stops the move (empty when it can go). Read leniently.
+public struct MovePreview: Sendable, Hashable, Decodable {
+    public struct Login: Sendable, Hashable, Decodable, Identifiable {
+        public var id: String
+        public var title: String
+        public var email: String?
+
+        public init(id: String, title: String, email: String? = nil) {
+            self.id = id
+            self.title = title
+            self.email = email
+        }
+    }
+
+    public var cwd: String?
+    public var accountId: String?
+    public var accounts: [Login]
+    public var leftBehind: [String]
+    public var problems: [String]
+    /// It gets a new worktree of its own in `cwd`'s repo.
+    public var worktree: Bool
+    /// That repo is cloned there first.
+    public var clone: String?
+
+    /// The thread's own runner said what it would leave behind. An older
+    /// one says nothing, and an empty `leftBehind` from it means nothing.
+    public var sourceChecked: Bool
+
+    /// Nothing to decide or be told: Move to goes without showing the sheet.
+    public var canGoAsIs: Bool { sourceChecked && problems.isEmpty && leftBehind.isEmpty && cwd != nil && accountId != nil }
+
+    public init(cwd: String? = nil, accountId: String? = nil, accounts: [Login] = [], leftBehind: [String] = [], problems: [String] = [], worktree: Bool = false, clone: String? = nil, sourceChecked: Bool = false) {
+        self.sourceChecked = sourceChecked
+        self.cwd = cwd
+        self.accountId = accountId
+        self.accounts = accounts
+        self.leftBehind = leftBehind
+        self.problems = problems
+        self.worktree = worktree
+        self.clone = clone
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cwd = (try? c.decodeIfPresent(String.self, forKey: .cwd)) ?? nil
+        accountId = (try? c.decodeIfPresent(String.self, forKey: .accountId)) ?? nil
+        accounts = c.lossyArray(Login.self, forKey: .accounts)
+        leftBehind = ((try? c.decodeIfPresent([String].self, forKey: .leftBehind)) ?? nil) ?? []
+        problems = ((try? c.decodeIfPresent([String].self, forKey: .problems)) ?? nil) ?? []
+        worktree = ((try? c.decodeIfPresent(Bool.self, forKey: .worktree)) ?? nil) ?? false
+        clone = (try? c.decodeIfPresent(String.self, forKey: .clone)) ?? nil
+        sourceChecked = ((try? c.decodeIfPresent(Bool.self, forKey: .sourceChecked)) ?? nil) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey { case cwd, accountId, accounts, leftBehind, problems, worktree, clone, sourceChecked }
+}
+
+/// `ThreadSummary.moving`: the move a thread is in, from the runner that
+/// has it. `state` is the move's own (asking, ready, packing, unpacking,
+/// claimed, failed, cancelled), kept as text so a new one still shows.
+public struct ThreadMoving: Sendable, Hashable, Codable {
+    public var moveId: String
+    public var to: String
+    public var toName: String
+    public var state: String
+    public var note: String?
+
+    public init(moveId: String, to: String, toName: String, state: String, note: String? = nil) {
+        self.moveId = moveId
+        self.to = to
+        self.toName = toName
+        self.state = state
+        self.note = note
+    }
+
+    /// It went wrong or was called off; the note says why.
+    public var ended: Bool { state == "failed" || state == "cancelled" }
+
+    /// The row's line: "Moving to Cloud", or what stopped it.
+    public var line: String {
+        if state == "cancelled" { return "Move to \(toName) cancelled" }
+        if state == "failed" { return "Couldn't move to \(toName)" + (note.map { ": \($0)" } ?? "") }
+        if state == "ready" { return "Moving to \(toName) once this turn ends" }
+        return "Moving to \(toName)"
     }
 }
 
@@ -1423,6 +1732,18 @@ public struct WaitingOn: Sendable, Hashable, Codable {
     enum CodingKeys: String, CodingKey { case threadId, title, until, done }
 }
 
+extension ThreadSummary {
+    /// The thread as it will be once "Wake when…" has landed: put away, its
+    /// row saying Thinking… until the runner has worked out when.
+    public func hibernating(said: String) -> ThreadSummary {
+        var thread = self
+        thread.snoozedUntil = .distantFuture
+        thread.snoozedUntilRestart = false
+        thread.wakeWhen = WakeWhen(said: said, pending: true)
+        return thread
+    }
+}
+
 public struct WakeWhen: Sendable, Hashable, Codable {
     public var said: String
     public var topic: String?
@@ -1465,14 +1786,19 @@ public struct RunnerDefaults: Sendable, Hashable, Codable {
     /// at folders: the app applies those itself (`Pools.forFolder`). Nil
     /// from a runner older than pools.
     public var poolId: String?
+    /// The mode a new thread starts on when it names none (runner.json's
+    /// `defaults.permissionMode`), which the composer starts on. Nil from a
+    /// runner that has none or predates it: Full access.
+    public var permissionMode: PermissionMode?
 
-    public init(cwd: String, accountId: String, model: String? = nil, models: [String: String] = [:], efforts: [String: String] = [:], poolId: String? = nil) {
+    public init(cwd: String, accountId: String, model: String? = nil, models: [String: String] = [:], efforts: [String: String] = [:], poolId: String? = nil, permissionMode: PermissionMode? = nil) {
         self.cwd = cwd
         self.accountId = accountId
         self.model = model
         self.models = models
         self.efforts = efforts
         self.poolId = poolId
+        self.permissionMode = permissionMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -1483,6 +1809,11 @@ public struct RunnerDefaults: Sendable, Hashable, Codable {
         models = Self.strings(c, .models)
         efforts = Self.strings(c, .efforts)
         poolId = ((try? c.decodeIfPresent(String.self, forKey: .poolId)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+        // A mode this app doesn't know stays `.unknown`: read as none, the
+        // composer fell back to Full access and asked for it. Plan first is
+        // never a default (the runner ignores it too).
+        permissionMode = ((try? c.decodeIfPresent(String.self, forKey: .permissionMode)) ?? nil)
+            .map { PermissionMode(rawValue: $0) ?? .unknown }.flatMap { $0 == .plan ? nil : $0 }
     }
 
     /// The model a new thread on `provider` gets when it names none.
@@ -1497,7 +1828,7 @@ public struct RunnerDefaults: Sendable, Hashable, Codable {
         return raw.compactMapValues(\.stringValue)
     }
 
-    enum CodingKeys: String, CodingKey { case cwd, accountId, model, models, efforts, poolId }
+    enum CodingKeys: String, CodingKey { case cwd, accountId, model, models, efforts, poolId, permissionMode }
 }
 
 public struct HelloResult: Sendable, Hashable, Decodable {
@@ -1513,28 +1844,48 @@ public struct HelloResult: Sendable, Hashable, Decodable {
     /// Nil from a runner older than pools: the app then works as before,
     /// with providers in the picker's rail and an account chip.
     public var pools: [Pool]?
+    /// What each provider is called and can do; empty from an older runner.
+    public var providers: [ProviderInfo]
+    /// The experiments on for the runner (docs/experiments.md); empty from
+    /// a runner older than this.
+    public var experiments: Set<String>
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        runnerVersion = try c.decodeIfPresent(String.self, forKey: .runnerVersion) ?? "?"
-        `protocol` = try c.decodeIfPresent(Int.self, forKey: .protocol) ?? 1
-        accounts = try c.decodeIfPresent([Account].self, forKey: .accounts) ?? []
+        // Each read leniently, as accounts.updated reads its list: one odd
+        // field or account here made hello throw, and the app reconnected
+        // forever without ever connecting (9 Nov review).
+        runnerVersion = ((try? c.decodeIfPresent(String.self, forKey: .runnerVersion)) ?? nil) ?? "?"
+        `protocol` = c.lenientInt(forKey: .protocol) ?? 1
+        accounts = c.lossyArray(Account.self, forKey: .accounts)
         defaults = (try? c.decodeIfPresent(RunnerDefaults.self, forKey: .defaults))
             ?? RunnerDefaults(cwd: "", accountId: accounts.first?.id ?? "claude-main")
         if defaults.accountId.isEmpty { defaults.accountId = accounts.first?.id ?? "claude-main" }
         clis = c.lossyArray(CliStatus.self, forKey: .clis)
         updates = try? c.decodeIfPresent(RunnerUpdates.self, forKey: .updates)
         pools = c.contains(.pools) ? c.lossyArray(Pool.self, forKey: .pools) : nil
+        providers = c.lossyArray(ProviderInfo.self, forKey: .providers)
+        experiments = Set(((try? c.decodeIfPresent([String].self, forKey: .experiments)) ?? nil) ?? [])
     }
 
     enum CodingKeys: String, CodingKey {
-        case runnerVersion, `protocol`, accounts, defaults, clis, updates, pools
+        case runnerVersion, `protocol`, accounts, defaults, clis, updates, pools, experiments, providers
     }
 }
 
 /// What the runner's own update is doing (protocol "Runner updates"): hello's
 /// `updates` and `runner.updates`. Read leniently.
 public struct RunnerUpdates: Sendable, Hashable, Decodable {
+    public struct BehindRunner: Sendable, Hashable, Decodable {
+        public var name: String
+        public var problem: String
+
+        public init(name: String, problem: String) {
+            self.name = name
+            self.problem = problem
+        }
+    }
+
     public struct OldRunner: Sendable, Hashable, Decodable {
         public var version: String
         public var threads: [String]
@@ -1556,24 +1907,45 @@ public struct RunnerUpdates: Sendable, Hashable, Decodable {
     /// Mike's releases, for a fork (protocol "Mike's releases").
     public struct Upstream: Sendable, Hashable, Decodable {
         public struct Release: Sendable, Hashable, Decodable {
+            /// One verified release's notes, or its commit subjects as a fallback.
+            public struct Notes: Sendable, Hashable, Decodable {
+                public var tag: String
+                public var lines: [String]
+
+                public init(tag: String, lines: [String]) {
+                    self.tag = tag
+                    self.lines = lines
+                }
+            }
+
             public var tag: String
+            /// The commit the verified tag names: what Bring them in merges,
+            /// rather than a ref name a later fetch could move.
+            public var commit: String?
             public var changes: Int
             public var subjects: [String]
+            /// Each verified release main doesn't have yet, with notes or subjects,
+            /// newest first. Empty from an older runner.
+            public var notes: [Notes]
 
-            public init(tag: String, changes: Int, subjects: [String] = []) {
+            public init(tag: String, commit: String? = nil, changes: Int, subjects: [String] = [], notes: [Notes] = []) {
                 self.tag = tag
+                self.commit = commit
                 self.changes = changes
                 self.subjects = subjects
+                self.notes = notes
             }
 
             public init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 tag = ((try? c.decodeIfPresent(String.self, forKey: .tag)) ?? nil) ?? "?"
+                commit = (try? c.decodeIfPresent(String.self, forKey: .commit)) ?? nil
                 changes = ((try? c.decodeIfPresent(Int.self, forKey: .changes)) ?? nil) ?? 0
                 subjects = ((try? c.decodeIfPresent([String].self, forKey: .subjects)) ?? nil) ?? []
+                notes = c.lossyArray(Notes.self, forKey: .notes).filter { !$0.lines.isEmpty }
             }
 
-            enum CodingKeys: String, CodingKey { case tag, changes, subjects }
+            enum CodingKeys: String, CodingKey { case tag, commit, changes, subjects, notes }
         }
 
         /// off, idle, checking, available or failed.
@@ -1583,13 +1955,16 @@ public struct RunnerUpdates: Sendable, Hashable, Decodable {
         public var release: Release?
         /// Mike's own runner: the last release tag it made.
         public var publishedTag: String?
+        /// Mike's own runner: why today's release is waiting on GitHub's checks.
+        public var heldWhy: String?
 
-        public init(state: String, reason: String? = nil, checkout: String? = nil, release: Release? = nil, publishedTag: String? = nil) {
+        public init(state: String, reason: String? = nil, checkout: String? = nil, release: Release? = nil, publishedTag: String? = nil, heldWhy: String? = nil) {
             self.state = state
             self.reason = reason
             self.checkout = checkout
             self.release = release
             self.publishedTag = publishedTag
+            self.heldWhy = heldWhy
         }
 
         public init(from decoder: Decoder) throws {
@@ -1599,18 +1974,21 @@ public struct RunnerUpdates: Sendable, Hashable, Decodable {
             checkout = (try? c.decodeIfPresent(String.self, forKey: .checkout)) ?? nil
             release = (try? c.decodeIfPresent(Release.self, forKey: .release)) ?? nil
             publishedTag = ((try? c.decodeIfPresent(Published.self, forKey: .published)) ?? nil)?.tag
+            heldWhy = ((try? c.decodeIfPresent(Held.self, forKey: .held)) ?? nil)?.why
         }
 
         private struct Published: Decodable { var tag: String }
-        enum CodingKeys: String, CodingKey { case state, reason, checkout, release, published }
+        private struct Held: Decodable { var why: String }
+        enum CodingKeys: String, CodingKey { case state, reason, checkout, release, published, held }
 
         /// A newer release than main has, to bring in.
         public var available: Bool { state == "available" && (release?.changes ?? 0) > 0 }
     }
 
-    /// off, idle, checking, building, waiting or failed.
+    /// off, idle, checking, available, building, waiting or failed.
     public var state: String
     public var commit: String?
+    public var installCommit: String?
     public var subject: String?
     public var reason: String?
     public var oldRunners: [OldRunner]
@@ -1620,31 +1998,42 @@ public struct RunnerUpdates: Sendable, Hashable, Decodable {
     public var launcherReason: String?
     /// Left out by runners before 30 Oct 2026, and while it's off.
     public var upstream: Upstream?
+    /// This machine can't follow GitHub's main properly (a commit made only
+    /// here, GitHub out of reach, hours behind). Nil while it's fine.
+    public var followProblem: String?
+    /// The other runners saying that of themselves (the main Mac's runner).
+    public var behindRunners: [BehindRunner]
 
-    public init(state: String = "idle", commit: String? = nil, subject: String? = nil, reason: String? = nil, oldRunners: [OldRunner] = [], launcherChanged: Bool = false, launcherReason: String? = nil, upstream: Upstream? = nil) {
+    public init(state: String = "idle", commit: String? = nil, installCommit: String? = nil, subject: String? = nil, reason: String? = nil, oldRunners: [OldRunner] = [], launcherChanged: Bool = false, launcherReason: String? = nil, upstream: Upstream? = nil, followProblem: String? = nil, behindRunners: [BehindRunner] = []) {
         self.state = state
         self.commit = commit
+        self.installCommit = installCommit
         self.subject = subject
         self.reason = reason
         self.oldRunners = oldRunners
         self.launcherChanged = launcherChanged
         self.launcherReason = launcherReason
         self.upstream = upstream
+        self.followProblem = followProblem
+        self.behindRunners = behindRunners
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         state = ((try? c.decodeIfPresent(String.self, forKey: .state)) ?? nil) ?? "idle"
         commit = (try? c.decodeIfPresent(String.self, forKey: .commit)) ?? nil
+        installCommit = (try? c.decodeIfPresent(String.self, forKey: .installCommit)) ?? nil
         subject = (try? c.decodeIfPresent(String.self, forKey: .subject)) ?? nil
         reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? nil
         oldRunners = c.lossyArray(OldRunner.self, forKey: .oldRunners)
         launcherChanged = ((try? c.decodeIfPresent(Bool.self, forKey: .launcherChanged)) ?? nil) ?? false
         launcherReason = (try? c.decodeIfPresent(String.self, forKey: .launcherReason)) ?? nil
         upstream = (try? c.decodeIfPresent(Upstream.self, forKey: .upstream)) ?? nil
+        followProblem = (try? c.decodeIfPresent(String.self, forKey: .followProblem)) ?? nil
+        behindRunners = c.lossyArray(BehindRunner.self, forKey: .behindRunners)
     }
 
-    enum CodingKeys: String, CodingKey { case state, commit, subject, reason, oldRunners, launcherChanged, launcherReason, upstream }
+    enum CodingKeys: String, CodingKey { case state, commit, installCommit, subject, reason, oldRunners, launcherChanged, launcherReason, upstream, followProblem, behindRunners }
 
     /// Something's on its way: a release being built or about to start, an
     /// old runner still finishing turns, or a LaunchAgent to reinstall.
@@ -1662,10 +2051,15 @@ struct RunnerUpdatesParams: Decodable {
 /// Fast parser and formatter for the protocol's ISO 8601 UTC strings.
 public enum ISO8601 {
     /// Parses "2026-10-26T13:44:00Z", with optional fractional seconds and a
-    /// "+hh:mm" offset. Hand-rolled because thread lists parse thousands of these.
+    /// "+hh:mm" (or "+hhmm") offset; no zone at all is read as UTC. Hand-rolled
+    /// because thread lists parse thousands of these. Anything else is nil:
+    /// these strings come from other runners and the backend, and an offset
+    /// of "+////" once reached `byte - 48` on a byte below "0", which traps
+    /// (Daybreak, 7 Nov 2026), so every byte is checked before it's used.
     public static func parse(_ text: String) -> Date? {
         let utf8 = Array(text.utf8)
-        guard utf8.count >= 19 else { return nil }
+        // The longest real one is nanoseconds and an offset, 35 bytes.
+        guard utf8.count >= 19, utf8.count <= 64 else { return nil }
         func number(_ start: Int, _ length: Int) -> Int? {
             var value = 0
             for index in start..<(start + length) {
@@ -1676,30 +2070,43 @@ public enum ISO8601 {
             }
             return value
         }
-        guard let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
-              let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2)
+        func byte(_ index: Int, is choices: String) -> Bool {
+            index < utf8.count && choices.utf8.contains(utf8[index])
+        }
+        guard byte(4, is: "-"), byte(7, is: "-"), byte(10, is: "Tt "), byte(13, is: ":"), byte(16, is: ":"),
+              let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+              let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2),
+              (1...12).contains(month), (1...31).contains(day), hour <= 23, minute <= 59, second <= 60
         else { return nil }
         var index = 19
         var fraction = 0.0
         if index < utf8.count, utf8[index] == UInt8(ascii: ".") {
             index += 1
+            let digits = index
             var scale = 0.1
             while index < utf8.count, utf8[index] >= 48, utf8[index] <= 57 {
                 fraction += Double(utf8[index] - 48) * scale
                 scale /= 10
                 index += 1
             }
+            guard index > digits else { return nil }
         }
         var offsetSeconds = 0
         if index < utf8.count {
             let sign = utf8[index]
-            if sign == UInt8(ascii: "+") || sign == UInt8(ascii: "-") {
-                let rest = Array(utf8[(index + 1)...]).filter { $0 != UInt8(ascii: ":") }
-                guard rest.count >= 4 else { return nil }
-                let hours = Int(rest[0] - 48) * 10 + Int(rest[1] - 48)
-                let minutes = Int(rest[2] - 48) * 10 + Int(rest[3] - 48)
+            if sign == UInt8(ascii: "Z") || sign == UInt8(ascii: "z") {
+                index += 1
+            } else if sign == UInt8(ascii: "+") || sign == UInt8(ascii: "-") {
+                // "+hh:mm" or "+hhmm", each a digit, and a real offset.
+                let colon = byte(index + 3, is: ":") ? 1 : 0
+                guard let hours = number(index + 1, 2), let minutes = number(index + 3 + colon, 2),
+                      hours <= 23, minutes <= 59 else { return nil }
                 offsetSeconds = (hours * 3600 + minutes * 60) * (sign == UInt8(ascii: "+") ? 1 : -1)
+                index += 5 + colon
+            } else {
+                return nil
             }
+            guard index == utf8.count else { return nil }
         }
         let days = daysFromCivil(year: year, month: month, day: day)
         let seconds = Double(days * 86_400 + hour * 3600 + minute * 60 + second - offsetSeconds) + fraction
@@ -1729,6 +2136,25 @@ public enum ISO8601 {
 /// you"): the action, where he does it, and the words to send back. With
 /// options it's a decision: a line of why, the likely answers, and the
 /// agent's own pick (an index into options).
+/// An ask's command, with the id of the button that runs it once the
+/// runner has made the card. `running` and `failed` are the runner's own
+/// copy of the button's state, for a client that only has the card.
+public struct AskRun: Sendable, Hashable, Codable {
+    public var command: String
+    public var buttonId: String?
+    public var cwd: String?
+    public var running: Bool?
+    public var failed: String?
+
+    public init(command: String, buttonId: String? = nil, cwd: String? = nil, running: Bool? = nil, failed: String? = nil) {
+        self.command = command
+        self.buttonId = buttonId
+        self.cwd = cwd
+        self.running = running
+        self.failed = failed
+    }
+}
+
 public struct Ask: Sendable, Hashable, Codable {
     public var action: String
     public var where_: String?
@@ -1742,6 +2168,8 @@ public struct Ask: Sendable, Hashable, Codable {
     public var suggested: Int?
     /// Where to go to do it or judge it, shown as buttons on the card.
     public var links: [AskLink]
+    /// A command the card offers to run (docs/protocol.md, "Run on the card").
+    public var run: AskRun?
     /// Ticked on the open card (only in a summary's `asks`).
     public var ticked: Bool
 
@@ -1778,6 +2206,7 @@ public struct Ask: Sendable, Hashable, Codable {
         let pick = (try? c.decodeIfPresent(Int.self, forKey: .suggested)) ?? nil
         suggested = pick.flatMap { options.indices.contains($0) ? $0 : nil }
         links = c.lossyArray(AskLink.self, forKey: .links)
+        run = (try? c.decodeIfPresent(AskRun.self, forKey: .run)) ?? nil
         ticked = ((try? c.decodeIfPresent(Bool.self, forKey: .ticked)) ?? nil) ?? false
     }
 
@@ -1791,11 +2220,12 @@ public struct Ask: Sendable, Hashable, Codable {
         if !optionNotes.isEmpty { try c.encode(optionNotes, forKey: .optionNotes) }
         try c.encodeIfPresent(suggested, forKey: .suggested)
         if !links.isEmpty { try c.encode(links, forKey: .links) }
+        try c.encodeIfPresent(run, forKey: .run)
         if ticked { try c.encode(true, forKey: .ticked) }
     }
 
     enum CodingKeys: String, CodingKey {
-        case action, reply, ticked, why, options, optionNotes, suggested, links
+        case action, reply, ticked, why, options, optionNotes, suggested, links, run
         case where_ = "where"
     }
 }

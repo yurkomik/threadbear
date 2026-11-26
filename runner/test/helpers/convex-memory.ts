@@ -6,9 +6,17 @@
 // from convex/schema.ts, so an index read is ordered as Convex orders it.
 // Enough of the API for sync.ts, phone.ts, share.ts and lib.ts; not a
 // Convex emulator.
+//
+// Validators are Convex's own (convex/values), and checked as a deployment
+// checks them (convex-validate.ts): `call` refuses args or a return value its
+// function's validators don't allow, and a row a function writes that its
+// table in convex/schema.ts doesn't allow. Rows a test inserts itself aren't
+// checked, as some stand for rows from before a rule on purpose.
 import fs from 'node:fs';
 import path from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
+import { v } from 'convex/values';
+import { objectProblem, problem } from './convex-validate.ts';
 
 const CONVEX = path.join(import.meta.dirname, '../../../convex');
 
@@ -20,17 +28,26 @@ export class ConvexError extends Error {
   }
 }
 
-// Validators are only ever read for `.fields` (v.object's), at load time.
-const v: Record<string, (...a: unknown[]) => unknown> = new Proxy({}, { get: (_, p) => (p === 'object' ? (fields: unknown) => ({ fields }) : () => ({})) });
 const fnRef = (prefix: string[]): unknown => new Proxy(() => prefix.join('.'), { get: (_, p) => (p === Symbol.toPrimitive ? () => prefix.join('.') : fnRef([...prefix, String(p)])) });
 
-// defineTable keeps each table's indexes, for withIndex's order.
-type Def = { __idx: Record<string, string[]>; index: (n: string, f: string[]) => Def; searchIndex: () => Def };
-const defineTable = (): Def => {
-  const def: Def = { __idx: {}, index: (n, f) => ((def.__idx[n] = f), def), searchIndex: () => def };
+// defineTable keeps each table's indexes, for withIndex's order, and its
+// fields (an object of validators, or one validator), for checking writes.
+type V = Parameters<typeof problem>[0];
+type Def = { __idx: Record<string, string[]>; __fields: unknown; index: (n: string, f: string[]) => Def; searchIndex: () => Def };
+const defineTable = (fields: unknown): Def => {
+  const def: Def = { __idx: {}, __fields: fields, index: (n, f) => ((def.__idx[n] = f), def), searchIndex: () => def };
   return def;
 };
 let indexes: Record<string, Record<string, string[]>> = {};
+let tableFields: Record<string, unknown> = {};
+
+const isValidator = (x: unknown): x is V => Boolean(x && typeof x === 'object' && (x as { isConvexValidator?: unknown }).isConvexValidator);
+
+// What's wrong with a document against fields (an object of validators, or a validator), or null.
+function fitProblem(fields: unknown, doc: Record<string, unknown>): string | null {
+  if (fields === undefined || fields === null) return null;
+  return isValidator(fields) ? problem(fields, doc) : objectProblem(fields as Record<string, V>, doc);
+}
 
 const fakes: Record<string, Record<string, unknown>> = {
   'convex/values': { v, ConvexError },
@@ -69,6 +86,7 @@ function loadIndexes(): void {
   if (Object.keys(indexes).length) return;
   const schema = load('schema').__default as Record<string, Def>;
   indexes = Object.fromEntries(Object.entries(schema).map(([t, d]) => [t, d.__idx]));
+  tableFields = Object.fromEntries(Object.entries(schema).map(([t, d]) => [t, d.__fields]));
 }
 
 type Row = Record<string, any> & { _id: string; _creationTime: number };
@@ -83,8 +101,24 @@ export function memoryBackend() {
   const get = (row: Row, f: string) => f.split('.').reduce<any>((a, k) => a?.[k], row);
   const cmp = (a: unknown, b: unknown) => (a === b ? 0 : a === undefined ? -1 : b === undefined ? 1 : (a as any) < (b as any) ? -1 : 1);
 
-  // Rows read by queries (what Convex's read limits count), for tests that a function reads only what it should.
-  const counter = { reads: 0 };
+  // Rows read by queries (what Convex's read limits count), for tests that a
+  // function reads only what it should, and their bytes (as JSON, close to
+  // Convex's own size), for its 16 MiB a mutation.
+  const counter = { reads: 0, bytes: 0 };
+  const read = (r: Row) => {
+    counter.reads++;
+    counter.bytes += Buffer.byteLength(JSON.stringify(r));
+  };
+  const find = (id: string) => Object.values(tables).flat().find((x) => x._id === id) ?? null;
+  // Inside a function (call), every row written is checked against its table.
+  const inCall = { depth: 0 };
+  const tableOf = (id: string) => Object.keys(tables).find((t) => tables[t]!.some((r) => r._id === id));
+  const checkRow = (table: string | undefined, row: Record<string, unknown>) => {
+    if (!inCall.depth || !table) return;
+    const { _id, _creationTime, ...doc } = row;
+    const p = fitProblem(tableFields[table], doc);
+    if (p) throw new Error(`convex-memory: a row in ${table} that convex/schema.ts doesn't allow, at ${p}`);
+  };
   const db = {
     query(table: string) {
       const preds: ((r: Row) => boolean)[] = [];
@@ -122,28 +156,42 @@ export function memoryBackend() {
         },
         async first() {
           const r = rows()[0] ?? null;
-          if (r) counter.reads++;
+          if (r) read(r);
           return r;
         },
         async unique() {
           const r = rows();
-          counter.reads += r.length;
+          r.forEach(read);
           if (r.length > 1) throw new Error(`convex-memory: unique() found ${r.length} rows in ${table}`);
           return r[0] ?? null;
         },
         async collect() {
           const r = rows();
-          counter.reads += r.length;
+          r.forEach(read);
           return r;
         },
         async take(n: number) {
+          // Convex refuses a count that isn't a whole number.
+          if (!Number.isInteger(n) || n < 0) throw new Error(`convex-memory: take(${n})`);
           const r = rows().slice(0, n);
-          counter.reads += r.length;
+          r.forEach(read);
           return r;
+        },
+        // A page in the index's order, its cursor the last row's key, as
+        // Convex's are: rows deleted along the way don't shift the next page.
+        async paginate({ numItems, cursor }: { numItems: number; cursor: string | null }) {
+          const keyOf = (r: Row) => [...order.map((f) => get(r, f)), r._creationTime];
+          const after = (k: unknown[], c: unknown[]) => k.reduce<number>((acc, x, i) => acc || cmp(x, c[i]), 0) > 0;
+          const last = cursor ? (JSON.parse(cursor) as unknown[]) : undefined;
+          const all = rows().filter((r) => !last || after(keyOf(r), last));
+          const page = all.slice(0, numItems);
+          page.forEach(read);
+          const end = page.at(-1);
+          return { page, isDone: page.length >= all.length, continueCursor: end ? JSON.stringify(keyOf(end)) : (cursor ?? '') };
         },
         async *[Symbol.asyncIterator]() {
           for (const r of rows()) {
-            counter.reads++;
+            read(r);
             yield r;
           }
         },
@@ -151,24 +199,35 @@ export function memoryBackend() {
       return q;
     },
     async insert(table: string, doc: Record<string, unknown>) {
+      checkRow(table, doc);
       const _id = `${table}:${++next}`;
       all(table).push({ ...doc, _id, _creationTime: next } as Row);
       return _id;
     },
+    // A get counts toward the bytes, not the rows (reads() is queries' rows).
     async get(id: string) {
-      return Object.values(tables).flat().find((r) => r._id === id) ?? null;
+      const r = find(id);
+      if (r) counter.bytes += Buffer.byteLength(JSON.stringify(r));
+      return r;
     },
     async patch(id: string, p: Record<string, unknown>) {
-      const row = await db.get(id);
+      const row = find(id);
       if (!row) throw new Error(`convex-memory: no row ${id}`);
+      const next: Record<string, unknown> = { ...row };
+      for (const [k, x] of Object.entries(p)) {
+        if (x === undefined) delete next[k];
+        else next[k] = x;
+      }
+      checkRow(tableOf(id), next);
       for (const [k, x] of Object.entries(p)) {
         if (x === undefined) delete row[k];
         else row[k] = x;
       }
     },
     async replace(id: string, doc: Record<string, unknown>) {
-      const row = await db.get(id);
+      const row = find(id);
       if (!row) throw new Error(`convex-memory: no row ${id}`);
+      checkRow(tableOf(id), doc);
       for (const k of Object.keys(row)) if (k !== '_id' && k !== '_creationTime') delete row[k];
       Object.assign(row, doc);
     },
@@ -189,9 +248,17 @@ export function memoryBackend() {
       deleted.push(id);
       files.delete(id);
     },
+    // An HTTP action's store (convex/uploads.ts takeUpload).
+    async store(blob: Blob) {
+      const id = `stored${++next}`;
+      files.add(id);
+      return id;
+    },
   };
   const scheduled: unknown[] = [];
   const ctx = { db, storage, scheduler: { runAfter: async (_ms: number, fn: unknown, args: unknown) => void scheduled.push({ fn: String(fn), args }) } };
+  // For call: rows written meanwhile are checked.
+  Object.defineProperty(ctx, CALLS, { value: inCall });
   return {
     ctx,
     rows: (t: string) => all(t),
@@ -200,13 +267,45 @@ export function memoryBackend() {
     deleted,
     scheduled,
     reads: () => counter.reads,
+    bytesRead: () => counter.bytes,
+    resetReads: () => ((counter.reads = 0), (counter.bytes = 0)),
   };
 }
 
-/** Calls a function as the deployment would: its handler with ctx and args. */
-export async function call(ctx: unknown, fn: { handler: (ctx: any, args: any) => unknown }, args: Record<string, unknown>): Promise<any> {
-  return fn.handler(ctx, args);
+const CALLS = Symbol('convex-memory calls');
+
+// What every thread row a runner sends has (convex/schema.ts threadFields'
+// required ones), for tests that only care about a few: spread it first.
+const AT = '2026-11-01T00:00:00.000Z';
+export const THREAD_BASICS = { cwd: '/Users/m/x', accountId: 'claude-main', provider: 'claude', status: 'idle', unread: false, preview: '', createdAt: AT, lastActivityAt: AT, lastActivityMs: Date.parse(AT) } as const;
+
+/**
+ * Calls a function as the deployment would: its args checked against its
+ * validators, its handler with ctx and args, the rows it writes checked
+ * against the schema, and what it returns against its `returns`.
+ */
+export async function call(ctx: unknown, fn: { handler: (ctx: any, args: any) => unknown; args?: unknown; returns?: unknown }, args: Record<string, unknown>): Promise<any> {
+  const argsProblem = fitProblem(fn.args, args);
+  if (argsProblem) throw new ArgumentValidationError(`convex-memory: args its validators don't allow, at ${argsProblem}`);
+  const inCall = (ctx as Record<symbol, { depth: number } | undefined>)[CALLS];
+  if (inCall) inCall.depth++;
+  let out: unknown;
+  try {
+    out = await fn.handler(ctx, args);
+  } finally {
+    if (inCall) inCall.depth--;
+  }
+  if (isValidator(fn.returns)) {
+    // Convex returns null for a handler that returned nothing.
+    const p = problem(fn.returns, out === undefined ? null : out, 'the return value');
+    if (p) throw new Error(`convex-memory: a return value its validator doesn't allow, at ${p}`);
+  }
+  return out;
 }
+
+// Thrown before the handler runs, as Convex's own argument validation is:
+// not a ConvexError, so outcome() rethrows it rather than reading a kind.
+export class ArgumentValidationError extends Error {}
 
 /** The ConvexError kind a call threw, or "ok". */
 export async function outcome(p: Promise<unknown>): Promise<string> {
@@ -218,4 +317,11 @@ export async function outcome(p: Promise<unknown>): Promise<string> {
     if (kind) return kind;
     throw e;
   }
+}
+
+/** A ticket's claim and finish, as /runner/upload, /phone/upload or /relay/upload has them, with a file already stored. */
+export async function claimAndFinish(ctx: unknown, claim: any, finish: any, a: { ticket: unknown; storageId: string; bytes: number }): Promise<unknown> {
+  const c = await call(ctx, claim, { ticket: a.ticket });
+  if (c === false || c === 'later') return c;
+  return call(ctx, finish, { ticket: a.ticket, claim: c.claim, storageId: a.storageId, bytes: a.bytes });
 }

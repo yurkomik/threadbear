@@ -27,6 +27,9 @@ export class FolderCache {
   private mtimes = new Map<string, Entry<number | undefined>>();
   private texts = new Map<string, Entry<string | undefined>>();
   private loading = new Map<string, Promise<unknown>>();
+  // Bumped by clear(): a read started before it is answered to whoever
+  // waits, but not kept, as it may be from before the change that cleared.
+  private generation = 0;
   private ttlMs: number;
   private now: () => number;
 
@@ -38,8 +41,11 @@ export class FolderCache {
     this.now = now;
   }
 
-  // Forgets everything: the next reads go to the disk.
+  // Forgets everything: the next reads go to the disk, including any
+  // already going, which aren't kept when they land.
   clear(): void {
+    this.generation++;
+    this.loading.clear();
     this.listings.clear();
     this.kinds.clear();
     this.mtimes.clear();
@@ -81,15 +87,11 @@ export class FolderCache {
     });
   }
 
-  // A small text file (a .env); undefined when it can't be read.
+  // A small text file (a .env); undefined when it can't be read, or is
+  // over MAX_TEXT_BYTES. These are a cloned repo's files, read again every
+  // few seconds, so a huge one is left out rather than read whole.
   text(file: string): string | undefined {
-    return this.cached(this.texts, file, () => {
-      try {
-        return fs.readFileSync(file, 'utf8');
-      } catch {
-        return undefined;
-      }
-    });
+    return this.cached(this.texts, file, () => readSmallSync(file));
   }
 
   // Lists these folders off the event loop, at most once each however many
@@ -114,12 +116,7 @@ export class FolderCache {
   async warmTexts(files: Iterable<string>): Promise<void> {
     await Promise.all(
       [...new Set(files)].map((f) =>
-        this.load(this.texts, 't:', f, () =>
-          fs.promises.readFile(f, 'utf8').then(
-            (t) => t,
-            () => undefined,
-          ),
-        ),
+        this.load(this.texts, 't:', f, () => readSmall(f)),
       ),
     );
   }
@@ -151,6 +148,7 @@ export class FolderCache {
   private async load<T>(map: Map<string, Entry<T>>, prefix: string, key: string, read: () => Promise<T>): Promise<void> {
     if (this.fresh(map.get(key))) return;
     const id = prefix + key;
+    const generation = this.generation;
     let pending = this.loading.get(id) as Promise<T> | undefined;
     if (!pending) {
       pending = read();
@@ -158,10 +156,51 @@ export class FolderCache {
     }
     try {
       const value = await pending;
-      map.set(key, { at: this.now(), value });
+      if (this.generation === generation) map.set(key, { at: this.now(), value });
     } finally {
-      this.loading.delete(id);
+      // Only its own: after a clear another read may have this id.
+      if (this.loading.get(id) === pending) this.loading.delete(id);
     }
+  }
+}
+
+// A .env is a few hundred bytes; convex dev's is under 1 KB.
+export const MAX_TEXT_BYTES = 64 * 1024;
+
+// The file's text, or undefined when it can't be read or has more than
+// MAX_TEXT_BYTES. Reads one byte past the limit rather than trusting a
+// stat, so a file that grows in between is still caught. Opened without
+// blocking, so a FIFO named .env.local reads as empty rather than waiting
+// for a writer with the event loop held.
+const READ_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK;
+
+function readSmallSync(file: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, READ_FLAGS);
+    const buf = Buffer.alloc(MAX_TEXT_BYTES + 1);
+    let got = 0;
+    for (let n; got < buf.length && (n = fs.readSync(fd, buf, got, buf.length - got, got)) > 0; ) got += n;
+    return got > MAX_TEXT_BYTES ? undefined : buf.toString('utf8', 0, got);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+async function readSmall(file: string): Promise<string | undefined> {
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(file, READ_FLAGS);
+    const buf = Buffer.alloc(MAX_TEXT_BYTES + 1);
+    let got = 0;
+    for (let n; got < buf.length && (n = (await fh.read(buf, got, buf.length - got, got)).bytesRead) > 0; ) got += n;
+    return got > MAX_TEXT_BYTES ? undefined : buf.toString('utf8', 0, got);
+  } catch {
+    return undefined;
+  } finally {
+    await fh?.close();
   }
 }
 

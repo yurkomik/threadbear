@@ -7,7 +7,7 @@
 # its data folder.
 #
 #   Tools/dev-app.sh start [--mock [--fixtures DIR]...] [--home DIR]
-#                          [--appearance light|dark] [--size WxH] [--id NAME]
+#                          [--appearance light|dark] [--size WxH] [--bear-date 2026-12-24T23:00] [--id NAME] [--no-build]
 #   Tools/dev-app.sh do '<json>'... [--timeout S]
 #   Tools/dev-app.sh shot <file.png> [--sheet] [--settings]   (the sheet over it, the Settings window, or with both the sheet over Settings)
 #   Tools/dev-app.sh menu <file.png> '{"x":854,"y":19}'   (a real menu, opened and captured; realMenu in app/README.md)
@@ -80,16 +80,21 @@ die() {
   if [ -n "$CLEANUP_ID" ]; then
     local id="$CLEANUP_ID"
     CLEANUP_ID=""
+    # Its folder going while the start ran means something else cleaned it
+    # up, which used to leave only "tail: ...: No such file or directory".
+    [ -f "$(instance_dir "$id")/instance" ] ||
+      echo "dev-app: $id's folder was removed while it was starting (another dev-app.sh, or a stop of it); start again" >&2
     stop_one "$id" >/dev/null 2>&1 || true
   fi
   exit 1
 }
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
+# THREADBEAR_NODE, else the node on PATH, else nvm's newest, else Homebrew's
+# (find-node.sh, which says what's missing on stderr).
 node_bin() {
-  local NODE
   . "$APP_ROOT/../runner/scripts/find-node.sh"
-  if [ -x "$NODE" ]; then printf '%s' "$NODE"; else command -v node || die "no node binary (set THREADBEAR_NODE)"; fi
+  threadbear_find_node
 }
 
 # The folder with symlinks resolved, or as given if it doesn't exist.
@@ -125,7 +130,7 @@ load_instance() {
   [ -f "$dir/instance" ] || die "no instance $1 (Tools/dev-app.sh status lists them)"
   I_ID="$1"; I_DIR="$dir"
   I_PID=""; I_MOCK_PID=""; I_DATA=""; I_BUNDLE=""; I_BUNDLE_ID=""; I_RUNNER=""
-  I_THREAD=""; I_CHECKOUT=""; I_CREATED=0; I_STARTED=0
+  I_THREAD=""; I_CHECKOUT=""; I_CREATED=0; I_STARTED=0; I_STARTER=""; I_STARTER_SINCE=""
   while IFS='=' read -r key value; do
     case "$key" in
       pid) I_PID="$value" ;;
@@ -138,6 +143,8 @@ load_instance() {
       checkout) I_CHECKOUT="$value" ;;
       created) I_CREATED="$value" ;;
       started) I_STARTED="$value" ;;
+      starter) I_STARTER="$value" ;;
+      starter_since) I_STARTER_SINCE="$value" ;;
     esac
   done <"$dir/instance"
   I_LOG="$dir/automation.log"
@@ -173,6 +180,17 @@ home_runner_running() {
   pid="$(printf '%s' "$raw" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')"
   [ -n "$pid" ] || pid="$(printf '%s' "$raw" | tr -dc '0-9')"
   alive "$pid"
+}
+
+# When a process started, as ps tells it: with the pid, it names one
+# process, so a pid reused since doesn't pass for the one recorded.
+started_at() { ps -p "$1" -o lstart= 2>/dev/null | sed 's/^ *//;s/ *$//'; }
+
+# The dev-app.sh that's starting or rebuilding this instance is still at it
+# (building, usually). start writes its pid and start time with the first
+# lines of the instance, rebuild before it stops the old app.
+starter_running() {
+  alive "$I_STARTER" && [ -n "$I_STARTER_SINCE" ] && [ "$(started_at "$I_STARTER")" = "$I_STARTER_SINCE" ]
 }
 
 # "yours", or the thread and checkout that started it.
@@ -228,13 +246,21 @@ default_id() {
 
 # Cleans up instances whose app has quit: the caller's straight away, other
 # threads' once they've been quiet for a while (their log may be wanted).
-# A start still under way (no pid yet) is left for 10 minutes.
+# A start still under way (no pid yet), or a rebuild, is left alone while
+# the dev-app.sh doing it is running, however long its build takes: with a load of 150
+# one took over 20 minutes, and another thread's start reaped it at 10 and
+# its own start died at the end (6 Nov). One whose dev-app.sh has gone
+# (killed before it could clean up, or from an older dev-app.sh that didn't
+# record itself) is left for 10 minutes.
 reap() {
   local id now; now="$(date +%s)"
   find "$BUILD_LOGS" -name '*.log' -mtime +1 -delete 2>/dev/null || true
   for id in $(all_ids); do
     load_instance "$id"
     app_running && continue
+    # A start, or a rebuild between quitting the old app and launching the
+    # new one (its pid is the old app's then).
+    starter_running && continue
     if [ -z "$I_PID" ]; then
       [ $(( now - I_CREATED )) -gt 600 ] || continue
     elif ! is_mine; then
@@ -321,7 +347,8 @@ show_build_errors() {
 build_binary() {
   mkdir -p "$BUILD_LOGS"
   local log="$BUILD_LOGS/$1.log"
-  if ! swift build --package-path "$APP_ROOT" --product Threadbear >"$log" 2>&1; then
+  # One Threadbear build at a time on this machine (scripts/one-build.sh).
+  if ! "$APP_ROOT/../scripts/one-build.sh" swift build --disable-keychain --package-path "$APP_ROOT" --product Threadbear >"$log" 2>&1; then
     show_build_errors "$log"
     return 1
   fi
@@ -360,7 +387,25 @@ launch_app() {
   rm -f "$I_LOG"
   # open -g launches it without bringing it forward; the app then puts its
   # window behind everything as soon as it's there (Automation.swift).
-  open -g -n "$I_BUNDLE" --stdout "$I_DIR/app.stdout" --stderr "$I_DIR/app.stderr" --args "${app_args[@]}"
+  # BROWSERBEAR_HOME given to start points the Browser panel at a stand-in
+  # BrowserBear (a fake socket and agent/tabs.json) rather than the real one
+  # on this Mac, and rebuild keeps it. open doesn't pass the shell's
+  # environment on by itself.
+  local env_args=() bear_home=""
+  [ -f "$I_DIR/browserbear.home" ] && bear_home="$(cat "$I_DIR/browserbear.home")"
+  [[ -n "$bear_home" ]] && env_args+=(--env "BROWSERBEAR_HOME=$bear_home")
+  [ -x "$I_BUNDLE/Contents/MacOS/Threadbear" ] && [ -f "$I_BUNDLE/Contents/Info.plist" ] ||
+    die "the bundle at $I_BUNDLE is incomplete (no executable or Info.plist); start again"
+  # Registered with LaunchServices first, and handed to open as the
+  # application (-a) rather than as a path. Run under taskpolicy -b on a
+  # busy Mac (11 Nov), open took the bundle for a plain folder (no
+  # registration for it reached lsd) and asked a new Finder (-n) to show it,
+  # which macOS refuses: "Launchd job spawn failed", POSIX error 162, which
+  # launchctl error reads as a code signing issue. With -a, open can only
+  # launch it as an app or say why it can't.
+  "$LSREGISTER" -f "$I_BUNDLE" >/dev/null 2>&1 || true
+  open -g -n ${env_args[@]+"${env_args[@]}"} -a "$I_BUNDLE" --stdout "$I_DIR/app.stdout" --stderr "$I_DIR/app.stderr" --args "${app_args[@]}" ||
+    die "open couldn't launch $I_BUNDLE (if it says error 162, it took the bundle for a folder; start again)"
   for i in $(seq 1 200); do
     pid="$(bundle_pid "$I_BUNDLE")"
     [ -n "$pid" ] && break
@@ -373,11 +418,13 @@ launch_app() {
   I_PID="$pid"
   for i in $(seq 1 400); do grep -qx ready "$I_LOG" 2>/dev/null && break; sleep 0.05; done
   grep -qx ready "$I_LOG" 2>/dev/null || { cat "$I_LOG" >&2 2>/dev/null || true; die "the app didn't take commands (see $I_DIR/app.stderr)"; }
-  send '{"cmd":"waitFor","ready":true,"timeout":20}' >/dev/null || { tail -n 20 "$I_DIR/app.log" >&2; die "the app didn't connect to the runner"; }
+  # TB_DEV_APP_NO_READY: a spec of what the app shows before its first list
+  # (the loading rows) needs to look at it before the list lands.
+  [ -n "${TB_DEV_APP_NO_READY:-}" ] || send '{"cmd":"waitFor","ready":true,"timeout":20}' >/dev/null || { tail -n 20 "$I_DIR/app.log" >&2; die "the app didn't connect to the runner"; }
 }
 
 cmd_start() {
-  local mode="" home="" appearance="" size="" fixtures=()
+  local mode="" home="" appearance="" size="" bear_date="" no_build="" fixtures=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --mock) mode=mock ;;
@@ -385,7 +432,11 @@ cmd_start() {
       --home) home="${2:?--home needs a folder}"; shift ;;
       --appearance) appearance="${2:?--appearance needs light or dark}"; shift ;;
       --size) size="${2:?--size needs WxH}"; shift ;;
+      --bear-date) bear_date="${2:?--bear-date needs a date, like 2026-12-24T23:00}"; shift ;;
       --id) ID="${2:?--id needs a name}"; shift ;;
+      # The behaviour specs (features/) build once and start the app for
+      # every scenario, so they don't each spend seconds finding nothing to do.
+      --no-build) no_build=1 ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option for start: $1" ;;
     esac
@@ -434,13 +485,18 @@ cmd_start() {
     echo "thread=$OWNER_THREAD"
     echo "checkout=$CHECKOUT"
     echo "created=$(date +%s)"
-  } >"$dir/instance"
+    # So reap leaves it alone while this start is under way.
+    echo "starter=$$"
+    echo "starter_since=$(started_at $$)"
+  } >"$dir/instance.tmp"
+  # Whole, or a reap reading it half written finds no created or starter.
+  mv "$dir/instance.tmp" "$dir/instance"
   CLEANUP_ID="$ID"
   trap 'die "start failed"' ERR
   load_instance "$ID"
 
   echo "Building the debug app..."
-  build_binary "$ID" || false
+  [ -n "$no_build" ] || build_binary "$ID" || false
   install_bundle
 
   local runner
@@ -495,7 +551,10 @@ cmd_start() {
       --automation-idle-quit "$IDLE_QUIT_SECONDS"
     [ -z "$appearance" ] || printf '%s\n' --appearance "$appearance"
     [ -z "$size" ] || printf '%s\n' --window-size "$size"
+    # The date the bear goes by: its Santa hat, and bedtime under an empty Inbox.
+    [ -z "$bear_date" ] || printf '%s\n' -ThreadbearBearDate "$bear_date"
   } >"$dir/app.args"
+  [[ -n "${BROWSERBEAR_HOME:-}" ]] && printf '%s' "$BROWSERBEAR_HOME" >"$dir/browserbear.home"
   launch_app
   trap - ERR
   CLEANUP_ID=""
@@ -616,9 +675,13 @@ cmd_dump() {
 }
 
 cmd_rebuild() {
+  # --no-build quits and reopens the same binary, keeping its data and
+  # settings: a spec's "opened again" (features/ steps).
+  local no_build=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --id) ID="${2:?--id needs an id}"; shift ;;
+      --no-build) no_build=1 ;;
       *) die "unknown option for rebuild: $1" ;;
     esac
     shift
@@ -629,9 +692,14 @@ cmd_rebuild() {
   local status selection
   status="$(send '{"cmd":"status"}')" || exit 1
   selection="$(printf '%s' "$status" | sed -n 's/.*"selection":"\([^"]*\)".*/\1/p')"
-  echo "Building the debug app..."
-  # The running app stays up if the build fails.
-  build_binary "$I_ID" || exit 1
+  if [ "$no_build" = 0 ]; then
+    echo "Building the debug app..."
+    # The running app stays up if the build fails.
+    build_binary "$I_ID" || exit 1
+  fi
+  # So reap leaves it while the old app's gone and the new one isn't up.
+  set_field starter "$$"
+  set_field starter_since "$(started_at $$)"
   # Before the quit: the mock checks app.pid every 2 s and exits once that
   # app is gone, and a check landing between the quit and the removal used
   # to take the mock (and its state) down with the old build. A missing

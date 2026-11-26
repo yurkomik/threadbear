@@ -1,7 +1,10 @@
 # Step 6: a second runner (Bruce)
 
-Draft, 29 Oct 2026. Nothing here is built. It follows `docs/plan.md`
-("Build order") and the multi-runner notes in `docs/convex-backend.md`.
+The design this started from, 29 Oct 2026, kept as a record. Second runners
+are built and supported: INSTALL.md sets one up, and the guide's "If you run
+Threadbear on more than one Mac" says how it behaves today, which differs
+from this draft in places. It follows `docs/plan.md` ("Build order") and the
+multi-runner notes in `docs/convex-backend.md`.
 
 The plan said Tinker Desk. On 29 Oct Mike moved it to Bruce: Tinker Desk is
 kept for testing clean installs of Threadbear as a new user would, and a
@@ -47,7 +50,7 @@ remote thread breaks wherever the app treats a path as a file on this Mac:
 - **Folders.** The composer's folder picker and `cwd` checks read this
   Mac's disk. Patches (`appliesTo`) look in this Mac's folders.
 - **Accounts and pools** are per runner. Bruce has one Claude login
-  (mike.cann@gmail.com), Codex installed and signed in, and no Token Stats
+  (mike@example.net), Codex installed and signed in, and no Token Stats
   accounts folder.
 
 ## Runs on: picking a runner
@@ -176,7 +179,7 @@ Checked 29 Oct over SSH:
 ## Questions for Mike
 
 1. Part 2's shape: the M5's runner fronts Bruce's, one socket for the app?
-2. Which Claude login goes on Bruce? Today it's mike.cann@gmail.com.
+2. Which Claude login goes on Bruce? Today it's mike@example.net.
 
 Decided 29 Oct: schedules first, held in Convex (part 1). Every thread and
 schedule has its runner set by Mike or the agent: this Mac by default in

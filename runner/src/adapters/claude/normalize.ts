@@ -8,6 +8,7 @@ import type { AdapterOutput, AgentWrite, SubagentUpdate, TurnResult } from '../t
 import type { NormalizerContext } from '../context.ts';
 import { EDIT_TOOLS, PlanTracker, computeEditDiff, toolKind, toolTitle, truncateInput } from '../../tools.ts';
 import { diffLines } from '../../diff.ts';
+import { safeEnd } from '../../safe-cut.ts';
 
 // The file helpers moved to ../context.ts so the Codex normaliser shares
 // them; re-exported for the callers and tests that import them from here.
@@ -55,6 +56,12 @@ export class ClaudeNormalizer {
   private authFailed = false; // this turn's login was refused (signed out, or its session ran out)
   private afterCompact = false;
   private agentTasks = new Set<string>(); // task ids that are sub-agents
+  // The Agent call's tool_use_id -> its task id, and the model last reported
+  // for each: a sub-agent's own messages name their tool_use_id, not the task.
+  private agentByToolUse = new Map<string, string>();
+  private agentModels = new Map<string, string>();
+  private model?: string; // the session's model, from init
+  private contextNow?: number; // tokens in the context at the last model call
 
   constructor(ctx: NormalizerContext) {
     this.ctx = ctx;
@@ -67,11 +74,16 @@ export class ClaudeNormalizer {
 
   handle(msg: AnyMsg): AdapterOutput[] {
     const out: AdapterOutput[] = [];
-    // Subagent traffic stays inside its Agent tool call for now.
-    if (msg.parent_tool_use_id) return out;
+    // Subagent traffic stays inside its Agent tool call for now, but what
+    // model it ran on goes on the sub-agent's row (Mike asked 12 Nov).
+    if (msg.parent_tool_use_id) {
+      this.subagentModel(msg, out);
+      return out;
+    }
     switch (msg.type) {
       case 'command_lifecycle':
         this.lifecycle = true;
+        if (typeof msg.command_uuid === 'string' && ['queued', 'started', 'cancelled'].includes(msg.state)) out.push({ kind: 'messageState', id: msg.command_uuid, state: msg.state });
         if (msg.state === 'started') {
           this.turn = 'user';
           if (typeof msg.command_uuid === 'string') this.command = msg.command_uuid;
@@ -136,6 +148,7 @@ export class ClaudeNormalizer {
     if (typeof msg.subtype === 'string' && msg.subtype.startsWith('task_')) this.subagentTask(msg, out);
     if (msg.subtype === 'init' && typeof msg.session_id === 'string') {
       out.push({ kind: 'session', nativeSessionId: msg.session_id, model: msg.model });
+      if (typeof msg.model === 'string') this.model = msg.model;
       // The version of the CLI running this session, so CLI updates know
       // which versions are in use (the runner notes a change).
       if (typeof msg.claude_code_version === 'string' && msg.claude_code_version) out.push({ kind: 'cliVersion', version: msg.claude_code_version });
@@ -149,7 +162,7 @@ export class ClaudeNormalizer {
       // and the note says why.
       const text = typeof msg.summary === 'string' && msg.summary.trim() ? oneLineNote(msg.summary) : 'A background task finished.';
       if (this.turn === 'none') this.pendingNote = this.pendingNote ? `${this.pendingNote}\n${text}` : text;
-      else out.push({ kind: 'event', event: { type: 'system.note', text } });
+      else out.push({ kind: 'event', event: { type: 'system.note', text, wake: true } });
     } else if (msg.subtype === 'background_tasks_changed' && Array.isArray(msg.tasks)) {
       const tasks = (msg.tasks as AnyMsg[])
         .filter((t) => !t.ambient && typeof t.task_id === 'string')
@@ -160,6 +173,15 @@ export class ClaudeNormalizer {
       out.push({ kind: 'tasks', tasks });
     } else if (msg.subtype === 'informational' && msg.level === 'warning' && typeof msg.content === 'string') {
       out.push({ kind: 'event', event: { type: 'system.note', text: msg.content } });
+    } else if (msg.subtype === 'permission_denied') {
+      // A call refused without a card (Auto's safety check, a deny rule):
+      // its result tells the agent, and this tells Mike why (David, 8 Nov 2026).
+      const reason = typeof msg.decision_reason === 'string' ? msg.decision_reason.trim().slice(0, 1000) : '';
+      const tool = typeof msg.tool_name === 'string' && msg.tool_name ? msg.tool_name : 'A tool call';
+      if (reason) {
+        const text = msg.decision_reason_type === 'classifier' ? `Auto mode's safety check stopped ${tool}: ${reason}` : `${tool} was refused: ${reason}`;
+        out.push({ kind: 'event', event: { type: 'system.note', text } });
+      }
     }
   }
 
@@ -174,7 +196,10 @@ export class ClaudeNormalizer {
       if (msg.ambient || msg.skip_transcript) return;
       this.agentTasks.add(id);
       const update: SubagentUpdate = { id, started: true, status: 'running', background: msg.is_backgrounded === true };
-      if (typeof msg.tool_use_id === 'string') update.itemId = msg.tool_use_id;
+      if (typeof msg.tool_use_id === 'string') {
+        update.itemId = msg.tool_use_id;
+        this.agentByToolUse.set(msg.tool_use_id, id);
+      }
       if (typeof msg.parent_task_id === 'string') update.parentId = msg.parent_task_id;
       if (typeof msg.description === 'string') update.description = msg.description;
       if (typeof msg.subagent_type === 'string') update.agentType = msg.subagent_type;
@@ -212,6 +237,17 @@ export class ClaudeNormalizer {
     }
   }
 
+  // A sub-agent's assistant message names the model it ran on. Sent once
+  // per change, as a fallback model can take over mid-run.
+  private subagentModel(msg: AnyMsg, out: AdapterOutput[]): void {
+    if (msg.type !== 'assistant') return;
+    const id = this.agentByToolUse.get(String(msg.parent_tool_use_id));
+    const model = realModel(msg.message?.model);
+    if (!id || !model || this.agentModels.get(id) === model) return;
+    this.agentModels.set(id, model);
+    out.push({ kind: 'subagent', update: { id, model } });
+  }
+
   private stream(msg: AnyMsg, out: AdapterOutput[]): void {
     const ev = msg.event as AnyMsg | undefined;
     if (!ev) return;
@@ -244,7 +280,10 @@ export class ClaudeNormalizer {
       }
       case 'message_delta': {
         const tokens = contextTokens(ev.usage);
-        if (tokens !== undefined) out.push({ kind: 'context', contextTokens: tokens });
+        if (tokens !== undefined) {
+          this.contextNow = tokens;
+          out.push({ kind: 'context', contextTokens: tokens });
+        }
         break;
       }
       default:
@@ -500,6 +539,10 @@ export class ClaudeNormalizer {
     }
     this.limitRejected = false;
     this.authFailed = false;
+    // Only the result says how big the model's window is (modelUsage), so
+    // a client can show how full the context is.
+    const window = contextWindowOf(msg.modelUsage, this.model);
+    if (window !== undefined && this.contextNow !== undefined) out.push({ kind: 'context', contextTokens: this.contextNow, contextWindow: window });
     out.push({ kind: 'result', result });
   }
 }
@@ -566,6 +609,19 @@ export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWind
   return { windows, blocked };
 }
 
+// The session model's window from a result's modelUsage, keyed by model
+// name. Other models the turn used (a sub-agent, a title) have entries
+// too, so it's the session model's entry, matched without a "[1m]"-style
+// suffix on either side, or the only entry there is.
+function contextWindowOf(modelUsage: unknown, model: string | undefined): number | undefined {
+  if (!modelUsage || typeof modelUsage !== 'object') return undefined;
+  const entries = Object.entries(modelUsage as Record<string, AnyMsg>).filter(([, u]) => typeof u?.contextWindow === 'number' && u.contextWindow > 0);
+  const bare = (name: string) => name.replace(/\[.*\]$/, '');
+  const own = model ? entries.find(([k]) => k === model) ?? entries.find(([k]) => bare(k) === bare(model)) : undefined;
+  if (own) return own[1].contextWindow as number;
+  return entries.length === 1 ? (entries[0][1].contextWindow as number) : undefined;
+}
+
 function contextTokens(usage: AnyMsg | undefined): number | undefined {
   if (!usage || typeof usage.input_tokens !== 'number') return undefined;
   return (
@@ -585,7 +641,8 @@ function truncateText(text: string, itemId: string, ctx: NormalizerContext): { t
   } catch {
     blobPath = undefined;
   }
-  const cut = cutUtf8(text, LIMITS.toolResultText);
+  const bytesCut = cutUtf8(text, LIMITS.toolResultText);
+  const cut = bytesCut.slice(0, safeEnd(text, bytesCut.length));
   return blobPath ? { text: cut, truncated: true, blobPath } : { text: cut, truncated: true };
 }
 
@@ -608,15 +665,19 @@ export function cutUtf8(text: string, max: number): string {
 // the file by the time the runner looks (a command run straight after may
 // have changed it). Undefined when it can't be rebuilt (no originalFile,
 // text that has moved): then nothing is trusted, and a patch waits for
-// Mike as one written any other way does.
+// Mike as one written any other way does. `base`: an edit's originalFile's
+// hash, as the rest of the file is that and not the agent's (F21); null
+// for a Write, or an edit of a file that was missing or empty.
 export function wroteFromResult(name: string, input: Record<string, unknown>, tur: AnyMsg | undefined): AgentWrite | undefined {
   const file = (typeof tur?.filePath === 'string' && tur.filePath) || (typeof input.file_path === 'string' ? input.file_path : '');
   if (!file) return undefined;
   let after: string | null = null;
+  let base: string | null = null;
   if (name === 'Write') {
     after = typeof tur?.content === 'string' ? tur.content : typeof input.content === 'string' ? input.content : null;
   } else {
     let text: string | null = typeof tur?.originalFile === 'string' ? tur.originalFile : tur?.originalFile === null ? '' : null;
+    if (text) base = sha256Of(text);
     const edits =
       name === 'MultiEdit'
         ? Array.isArray(input.edits)
@@ -631,7 +692,11 @@ export function wroteFromResult(name: string, input: Record<string, unknown>, tu
     after = text;
   }
   if (after === null) return undefined;
-  return { path: file, sha256: crypto.createHash('sha256').update(Buffer.from(after, 'utf8')).digest('hex') };
+  return { path: file, sha256: sha256Of(after), base };
+}
+
+function sha256Of(text: string): string {
+  return crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
 }
 
 // One edit as Claude Code's Edit applies it: an empty old_string makes a
@@ -683,4 +748,10 @@ function summariseServerResult(content: unknown): string {
     .map((r) => [r.title, r.url].filter(Boolean).join(' '))
     .filter(Boolean)
     .join('\n');
+}
+
+// A model id worth showing: the CLI writes "<synthetic>" on messages it
+// made up itself (an API error, an interrupt), which ran on no model.
+export function realModel(model: unknown): string | undefined {
+  return typeof model === 'string' && model && !model.startsWith('<') ? model : undefined;
 }

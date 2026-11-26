@@ -116,11 +116,34 @@ test('a background subagent asking for approval after its turn ended keeps the r
   void s.sink.requestApproval({ name: 'Write', title: 'Write x', input: {}, canAlwaysAllow: false, signal: new AbortController().signal });
   assert.equal(h.runner.get(thread.id).status, 'waiting');
   assert.deepEqual(r.request({}).waitingFor, [thread.id]);
-  // It waits on Mike, not on the thread finishing, and says so.
+  // It waits on Alex, not on the thread finishing, and says so.
   assert.deepEqual(notices(h), ['The runner will restart when you answer 1 thread.']);
   assert.deepEqual(r.helloNotices(), [{ level: 'info', message: 'The runner will restart when you answer 1 thread.' }]);
   await tick();
   assert.equal(state.restarts, 0);
+});
+
+test('an idle restart waits for a running turn.end hook, and goes once it has ended', async () => {
+  const root = tmpDir();
+  const project = path.join(root, 'app');
+  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
+  fs.writeFileSync(path.join(project, '.threadbear/patches/h.ts'), `export default { hooks: [{ title: "Slow", on: "turn.end", run: "sleep 0.3", tell: "never" }] };`);
+  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
+  const { r, state } = withRestarter(h);
+  const { thread } = create(h, { cwd: project });
+  await tick();
+  await h.runner.patchesIdle();
+  const s = h.adapter.last;
+  s.init();
+  s.result('completed');
+  assert.equal(h.runner.get(thread.id).status, 'idle', 'nothing else holds it');
+  assert.deepEqual(r.request({ when: 'idle' }).waitingFor, [thread.id]);
+  await tick();
+  assert.equal(state.restarts, 0);
+  const end = Date.now() + 5000;
+  while (state.restarts === 0 && Date.now() < end) await new Promise((res) => setTimeout(res, 10));
+  assert.equal(state.restarts, 1);
+  assert.ok(h.events(thread.id).some((e) => e.type === 'action.run' && e.trigger === 'turn.end'), 'with its result in the thread');
 });
 
 test('a send while a restart is pending still works, and the restart waits for it', async () => {
@@ -668,7 +691,8 @@ test("cancelling a deploy's restart points current back at the running release",
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).lastGood, 'A', 'the rest is kept');
 
   // A restart that wasn't a deploy's leaves current alone.
-  fs.rmSync(path.join(dir, 'current'));
+  // A symlink to a directory: unlink it, rmSync refuses it (Node 24.12).
+  fs.unlinkSync(path.join(dir, 'current'));
   fs.symlinkSync(path.join('releases', 'B'), path.join(dir, 'current'));
   r.request({});
   assert.deepEqual(r.request({ cancel: true }), { scheduled: false, waitingFor: [] });
@@ -692,7 +716,7 @@ test('a runner stopped some other way while a restart waits counts as restarted 
   // T deploys at 0 and its restart waits for A's long turn.
   r.request({ resume: { threadId: t.id, text: 'check it' } });
   h.clock.advance(20 * MIN);
-  // Mike stops waiting: launchctl kickstart sends SIGTERM, and main.ts's stop.
+  // Alex stops waiting: launchctl kickstart sends SIGTERM, and main.ts's stop.
   r.stopping();
   assert.equal(saved(h).shutdownAt, new Date(h.clock.now()).toISOString());
   await h.runner.shutdown();
@@ -781,7 +805,7 @@ test('a thread someone has written in since it asked is not resumed over them', 
   s.init();
   r.request({ resume: { threadId: thread.id, text: 'Check that your change works, then carry on.' } });
   s.result();
-  // Mike: "stop, don't carry on". The restart still waits for the other thread.
+  // Alex: "stop, don't carry on". The restart still waits for the other thread.
   h.runner.send(thread.id, "stop, don't carry on");
   s.result();
   so.result();
@@ -928,7 +952,9 @@ test('runner.restart and runner.status over the WebSocket, with the pending noti
   const url = `ws://127.0.0.1:${port}/rpc`;
   const { thread } = create(h);
   h.adapter.last.init();
-  const c = await RunnerClient.connect(url, 'tok');
+  // Not the 5 s a real client allows: with the Mac's load near 100 (6 Nov)
+  // the handshake took longer and failed every tb land's check.
+  const c = await RunnerClient.connect(url, 'tok', { authTimeoutMs: 30_000 });
   try {
     assert.deepEqual((await c.call('runner.status')).running, [thread.id]);
     assert.deepEqual(await c.call('runner.restart', { resume: { threadId: thread.id, text: 'go on' } }), { scheduled: true, waitingFor: [thread.id] });
@@ -959,6 +985,8 @@ test('every CLI gets THREADBEAR_THREAD_ID, THREADBEAR_HOME and THREADBEAR_RUNNER
   // Where a picture goes to be on the thread's shared page (docs/protocol.md, "Sharing").
   assert.equal(env.THREADBEAR_MEDIA_DIR, path.join(h.home, 'threads', thread.id, 'media'));
   assert.match(env.THREADBEAR_RUNNER_VERSION, /^\d+\.\d+\.\d+\+/);
+  // The Node it runs on, for the repo's scripts (scripts/find-node.sh).
+  assert.equal(env.THREADBEAR_NODE, process.execPath);
   // This runner's bin/ first, so a bare `tb` in the thread is its tb.
   assert.equal(env.PATH.split(':')[0], path.resolve(import.meta.dirname, '..', '..', 'bin'));
   assert.ok(fs.existsSync(path.join(env.PATH.split(':')[0], 'tb')));

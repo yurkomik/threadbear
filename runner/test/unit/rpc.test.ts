@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeHarness } from '../helpers/fakes.ts';
+import { makeHarness, tick } from '../helpers/fakes.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
 import { RpcError } from '../../src/protocol.ts';
@@ -10,9 +10,59 @@ import { patiently } from '../helpers/patience.ts';
 import { WebSocket, WebSocketServer } from 'ws';
 import crypto from 'node:crypto';
 import net from 'node:net';
+import fs from 'node:fs';
 import { authProof, isNonce, newNonce } from '../../src/rpc-auth.ts';
+import { scheduledSendMethods } from '../../src/handover.ts';
+
+test('the draining server queues scheduled messages with their origin and rejects a moved thread', async () => {
+  const h = makeHarness();
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: TOKEN, runner: h.runner, log: nullLogger, onlyOwn: true, methods: scheduledSendMethods(h.runner) });
+  const { port } = await server.listen();
+  const client = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, TOKEN, { server: 'drain' });
+  try {
+    const { thread } = h.runner.create({ text: 'Measure', accountId: 'claude-3' });
+    const session = h.adapter.last;
+    session.init();
+    session.out({ kind: 'tasks', tasks: [{ id: 'shell', type: 'local_bash', kind: 'shell', description: 'blocked command' }] });
+    await h.runner.beginDrain([thread.id], { onHandedOver: () => assert.fail('shell still holds the thread') });
+    await assert.rejects(client.call('drain.sendScheduled', { threadId: thread.id, text: 'Inspect', scheduleId: 's1' }), (e: { code: number }) => e.code === -32020);
+    assert.equal(session.sent.length, 1);
+    session.result('completed');
+    await tick();
+    await client.call('drain.sendScheduled', { threadId: thread.id, text: 'Inspect', scheduleId: 's1' });
+    await patiently(() => session.sent.length === 2);
+    const msg = h.events(thread.id).filter((e) => e.type === 'user.message').at(-1)!;
+    assert.equal(msg.origin, 'schedule');
+    assert.equal(msg.scheduleId, 's1');
+    await assert.rejects(client.call('drain.sendScheduled', { threadId: 'gone', text: 'Inspect', scheduleId: 's1' }), (e: { code: number }) => e.code === -32030);
+    await assert.rejects(client.call('drain.sendScheduled', { threadId: thread.id, text: 'Inspect' }), (e: { code: number }) => e.code === -32602);
+  } finally { client.close(); await server.close(); }
+});
 
 const TOKEN = 'test-token-0123456789';
+
+test('a keyed draining send acknowledges an existing delivery while its turn is still running', async () => {
+  const h = makeHarness();
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: TOKEN, runner: h.runner, log: nullLogger, onlyOwn: true, methods: scheduledSendMethods(h.runner) });
+  const { port } = await server.listen();
+  const client = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, TOKEN, { server: 'drain' });
+  try {
+    const { thread } = h.runner.create({ text: 'Measure', accountId: 'claude-3' });
+    const s = h.adapter.last;
+    s.init();
+    s.out({ kind: 'tasks', tasks: [{ id: 'shell', type: 'local_bash', kind: 'shell', description: 'blocked shell' }] });
+    s.result('completed');
+    await tick();
+    await h.runner.beginDrain([thread.id], { onHandedOver: () => assert.fail('the shell keeps it here') });
+    const request = { threadId: thread.id, text: 'Inspect', scheduleId: 's1', run: 'due:slot-1' };
+    const first = await client.call('drain.sendScheduledOnce', request);
+    const retry = await client.call('drain.sendScheduledOnce', request);
+    assert.deepEqual(retry, first);
+    assert.equal(s.sent.length, 2);
+    await assert.rejects(client.call('drain.sendScheduledOnce', { ...request, run: '' }), (e: { code: number }) => e.code === -32602);
+    await assert.rejects(client.call('drain.sendScheduledOnce', { ...request, run: 'x'.repeat(201) }), (e: { code: number }) => e.code === -32602);
+  } finally { client.close(); await server.close(); }
+});
 // What the runner's main server binds its proofs to.
 const main = (port: number) => ({ server: 'primary' as const, port });
 
@@ -61,6 +111,10 @@ test('challenge auth, hello, and JSON-RPC errors', async () => {
   await assert.rejects(c.call('threads.create', { text: 'x', accountId: 'claude-42' }), (e: { code: number }) => e.code === -32010);
   await assert.rejects(c.call('threads.create', { text: 'x', effort: 'huge' }), (e: { code: number; message: string }) => e.code === -32602 && /effort must be one of/.test(e.message));
   await assert.rejects(c.call('nope.method'), (e: { code: number }) => e.code === -32601);
+  // A byline kind from a newer caller: the thread still starts, with none.
+  const bylined = await c.call('threads.create', { text: 'x', accountId: 'claude-3', startedBy: { kind: 'robot', label: 'R2' } });
+  assert.equal(bylined.thread.startedBy, undefined);
+  await assert.rejects(c.call('threads.create', { text: 'x', accountId: 'claude-3', startedBy: { kind: 7, label: 'R2' } }), (e: { code: number }) => e.code === -32602);
   c.close();
   await server.close();
 });
@@ -428,7 +482,9 @@ test('subscribe replays the gap then streams; thread.updated goes to everyone', 
   assert.equal(seen.thread.lastSeenSeq, page.lastSeq);
   const list = await b.call('threads.list', { include: ['inbox', 'snoozed', 'archived'] });
   assert.deepEqual(list.threads.map((t: { id: string }) => t.id), [id]);
-  await assert.rejects(b.call('threads.list', { include: ['bogus'] }), (e: { code: number }) => e.code === -32602);
+  // A bucket this runner doesn't know is left out, never a failed list.
+  assert.deepEqual((await b.call('threads.list', { include: ['inbox', 'pinned'] })).threads.map((t: { id: string }) => t.id), [id]);
+  assert.deepEqual((await b.call('threads.list', { include: ['pinned'] })).threads, []);
   await assert.rejects(b.call('threads.send', { threadId: id, text: 'x', answers: [{ action: 'a' }] }), (e: { code: number }) => e.code === -32602);
   // A phone command the primary passed on keeps its origin; nothing else
   // can be claimed.
@@ -596,7 +652,7 @@ test('clis.* call CliUpdates and return at once; without it they are -32601; cli
     ['setPolicy', 'codex', 'notify'],
   ]);
   const badParams = (e: { code: number }) => e.code === -32602;
-  await assert.rejects(c.call('clis.update', { provider: 'grok' }), badParams);
+  await assert.rejects(c.call('clis.update', { provider: 'gemini' }), badParams);
   await assert.rejects(c.call('clis.update', {}), badParams);
   await assert.rejects(c.call('clis.update', { provider: 'codex', version: '../../evil' }), badParams);
   await assert.rejects(c.call('clis.update', { provider: 'codex', force: 'yes' }), badParams);
@@ -653,6 +709,37 @@ test('threads.panelShown clears the thread\'s panel request, and goes to a drain
   }
 });
 
+// Every request that names a thread goes to the draining runner holding it.
+// patches.trust wasn't on the list, so pressing Trust on a thread that was
+// finishing its turn on the old runner during an update said "Thread not
+// found" (Mike, 7 Nov). This reads the methods from rpc.ts so a new one
+// can't miss the list again.
+test('every request about a thread reaches the draining runner that has it', async () => {
+  const src = fs.readFileSync(new URL('../../src/rpc.ts', import.meta.url), 'utf8');
+  const named = new Set<string>();
+  for (const block of src.split(/\n\s*case '/).slice(1)) {
+    const method = block.slice(0, block.indexOf("'"));
+    const body = block.slice(0, block.search(/\n\s*(case '|default:)/) >>> 0);
+    if (/'threadId'/.test(body)) named.add(method);
+  }
+  // Only this connection's own subscription list; nothing to pass on.
+  named.delete('threads.unsubscribe');
+  assert.ok(named.has('patches.trust') && named.has('actions.run'), [...named].join(', '));
+  const calls: string[] = [];
+  const remote = { owns: (id: string) => id === 'away-3', call: async (_id: string, method: string) => { calls.push(method); return {}; }, summaries: () => [], search: async () => [] };
+  const { server, url } = await serve({ remote: remote as any });
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    // threads.showPanel only goes on with a Mac app to show it.
+    await c.call('hello', { client: 'threadbear-mac' });
+    for (const method of named) await c.call(method, { threadId: 'away-3' }).catch((e) => assert.fail(`${method}: ${e.message}`));
+    assert.deepEqual(calls.sort(), [...named].sort());
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
 test('requests about a draining runner\'s thread go to it; a moved answer is handled here', async () => {
   const away = { id: 'away-1', title: 'Busy elsewhere', status: 'running', lastActivityAt: '2099-01-01T00:00:00.000Z' } as any;
   const calls: { threadId: string; method: string }[] = [];
@@ -695,4 +782,135 @@ test('requests about a draining runner\'s thread go to it; a moved answer is han
     c.close();
     await server.close();
   }
+});
+
+// THREADBEAR-F (7 Nov): a thread finishing its turn on a draining runner ran
+// list_schedules all, which looks up ~200 schedules' thread titles at once.
+// Each lookup asked the new runner for every thread's summary (2.8 MB with
+// 931 threads), so a dozen answers sat unsent in one tick and the new runner
+// closed the draining runner's link as "not reading". A lookup now asks for
+// its one thread, and an older runner that lists them all still works.
+test("a draining runner's lookups of other threads ask the new runner for just those", async () => {
+  const { h, server, port } = await serve({ closeBytes: 256 * 1024 });
+  const { PrimaryLink, primaryElsewhere } = await import('../../src/handover.ts');
+  const ids = Array.from({ length: 60 }, (_, i) => h.runner.create({ text: `thread ${i} ${'x'.repeat(2000)}`, accountId: 'claude-3' }).thread.id);
+  const link = new PrimaryLink('127.0.0.1', port, TOKEN);
+  const elsewhere = primaryElsewhere(link, { has: () => false });
+  try {
+    const found = await Promise.all(ids.map((id) => elsewhere.find(id)));
+    assert.deepEqual(found.map((t) => t?.id), ids);
+    assert.equal(await elsewhere.find('missing'), undefined);
+    // An older runner ignores ids and sends the lot; find still picks its own.
+    const old = primaryElsewhere({ call: async () => ({ threads: h.runner.list(['inbox', 'snoozed', 'archived']) }) } as any, { has: () => false });
+    assert.equal((await old.find(ids[3]))?.id, ids[3]);
+  } finally {
+    link.close();
+    await server.close();
+  }
+});
+
+test('threads.list with ids answers only those threads, here and on a draining runner', async () => {
+  const away = { id: 'away-1', title: 'Busy elsewhere', status: 'running', lastActivityAt: '2099-01-01T00:00:00.000Z' } as any;
+  const remote = { owns: (id: string) => id === away.id, call: async () => ({}), summaries: () => [away], search: async () => [] };
+  const { h, server, url } = await serve({ remote: remote as any });
+  const a = h.runner.create({ text: 'one', accountId: 'claude-3' }).thread;
+  h.runner.create({ text: 'two', accountId: 'claude-3' });
+  const archived = h.runner.create({ text: 'three', accountId: 'claude-3' }).thread;
+  h.runner.update({ threadId: archived.id, archived: true });
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const ids = (r: { threads: { id: string }[] }) => r.threads.map((t) => t.id).sort();
+    assert.deepEqual(ids(await c.call('threads.list', { include: ['inbox', 'snoozed', 'archived'], ids: [a.id, away.id, archived.id, 'nope'] })), [a.id, archived.id, away.id].sort());
+    // include still applies.
+    assert.deepEqual(ids(await c.call('threads.list', { ids: [a.id, archived.id] })), [a.id]);
+    await assert.rejects(c.call('threads.list', { ids: 'x' }), (e: { code: number }) => e.code === -32602);
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
+// The same on the tools' side (Codex's review of the fix): every tool that
+// takes a thread id listed all of them to resolve it, so a dozen parallel
+// read_thread calls on a draining runner were the same pile-up. A whole id
+// is looked up by itself; a prefix still needs the list.
+test("the agent tools resolve a whole thread id without listing every thread", async () => {
+  const h = makeHarness();
+  const { buildThreadbearTools } = await import('../../src/threadbear-mcp.ts');
+  const self = h.runner.create({ text: 'me', accountId: 'claude-3' }).thread;
+  const other = h.runner.create({ text: 'the other one', accountId: 'claude-3' }).thread;
+  let lists = 0;
+  const control = new Proxy(h.runner, {
+    get(target, key) {
+      const v = Reflect.get(target, key, target);
+      if (key === 'list') return (...a: unknown[]) => (lists++, (v as Function).apply(target, a));
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  const read = buildThreadbearTools(control as any, self.id).find((t) => t.name === 'read_thread')!;
+  const whole = await read.handler({ threadId: other.id } as never, {} as never);
+  assert.equal(whole.isError, undefined, JSON.stringify(whole));
+  assert.match(JSON.stringify(whole), /the other one/);
+  assert.equal(lists, 0);
+  const prefix = await read.handler({ threadId: other.id.slice(0, 8) } as never, {} as never);
+  assert.match(JSON.stringify(prefix), /the other one/);
+  assert.equal(lists, 1);
+  const missing = await read.handler({ threadId: '00000000-0000-0000-0000-000000000000' } as never, {} as never);
+  assert.equal(missing.isError, true);
+});
+
+// Daybreak 113: the app showed a thread moving here as this Mac's while its
+// old runner (a secondary) still owned it, and the message went there
+// through the relay. With the runner it shows the thread on, a send or an
+// edit that would reach any other is refused and goes nowhere.
+test('a send naming the runner it is shown on never reaches another', async () => {
+  const relayed: { id: string; method: string; text?: unknown }[] = [];
+  let owner = 'runner_secondary';
+  const relay = {
+    owns: (id: string) => id === 'moving',
+    ownerOf: (id: string) => (id === 'moving' ? owner : undefined),
+    call: async (id: string, method: string, p: Record<string, unknown>) => { relayed.push({ id, method, text: p.text }); return { turnId: '', queued: true }; },
+    create: async () => ({}),
+    listFolder: async () => ({}),
+    logins: async () => ({}),
+  };
+  let moving = false;
+  const { h, server, url } = await serve({ relay, relayMoving: (id) => moving && id === 'moving' });
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const refused = async (params: Record<string, unknown>, method = 'threads.send') => {
+      const e = await c.call(method, params).then(() => undefined, (err: { code?: number }) => err);
+      assert.ok(e, `${method} ${JSON.stringify(params)} went through`);
+      return e.code;
+    };
+    // Shown as this Mac's, still the secondary's: refused, nothing relayed.
+    assert.equal(await refused({ threadId: 'moving', text: 'SENSITIVE', runnerId: null, images: [{ path: '/tmp/x.png' }] }), -32031);
+    assert.equal(await refused({ threadId: 'moving', seq: 3, text: 'SENSITIVE', runnerId: null }, 'threads.edit'), -32031);
+    // Shown on a third runner (a destination that never listed it): refused too.
+    assert.equal(await refused({ threadId: 'moving', text: 'SENSITIVE', runnerId: 'runner_cloud' }), -32031);
+    assert.equal(await refused({ threadId: 'moving', text: 'x', runnerId: '' }), -32602);
+    assert.equal(await refused({ threadId: 'moving', text: 'x', runnerId: 7 }), -32602);
+    assert.equal(relayed.length, 0, "nothing relayed");
+    // Shown where it is: goes, as before.
+    await c.call('threads.send', { threadId: 'moving', text: 'hello', runnerId: 'runner_secondary' });
+    assert.deepEqual(relayed.map((r) => r.text), ['hello']);
+    // Once it's moved on, the old name is refused.
+    owner = 'runner_cloud';
+    assert.equal(await refused({ threadId: 'moving', text: 'late', runnerId: 'runner_secondary' }), -32031);
+    // This Mac's own thread: shown as another runner's, refused; as this Mac's, sent.
+    const { thread } = h.runner.create({ text: 'Local', accountId: 'claude-3' });
+    assert.equal(await refused({ threadId: thread.id, text: 'x', runnerId: 'runner_secondary' }), -32031);
+    await c.call('threads.send', { threadId: thread.id, text: 'mine', runnerId: null });
+    // An older app says nothing, and its send is routed as before...
+    await c.call('threads.send', { threadId: 'moving', text: 'old app' });
+    assert.deepEqual(relayed.map((r) => r.text), ['hello', 'old app']);
+    // ...except while a move is under way, when it may have shown the
+    // thread as already here (Codex's review): refused, nothing relayed.
+    moving = true;
+    assert.equal(await refused({ threadId: 'moving', text: 'SENSITIVE from an old app' }), -32031);
+    assert.equal(await refused({ threadId: 'moving', seq: 3, text: 'SENSITIVE' }, 'threads.edit'), -32031);
+    assert.deepEqual(relayed.map((r) => r.text), ['hello', 'old app']);
+    // This Mac's own threads are never held up by it.
+    await c.call('threads.send', { threadId: thread.id, text: 'still mine' });
+  } finally { c.close(); await server.close(); }
 });

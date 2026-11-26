@@ -7,4 +7,5 @@ set -euo pipefail
 for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREADBARE_}"; [ -n "${!n+x}" ] || export "$n=${!v}"; done
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 . scripts/find-node.sh
+NODE="$(threadbear_find_node)" || exit 1
 exec "$NODE" --test --test-reporter=spec --test-concurrency=1 test/deploy/*.test.ts

@@ -11,6 +11,9 @@
 // key the deployment's RUNNER_KEY was set to (`npx convex env set`).
 // THREADBEAR_SYNC=off turns it off whatever runner.json says, which
 // check.sh sets so no test runner ever writes to the real project.
+import { wellFormedJson } from './well-formed-json.ts';
+import { moveInfoFrom, type MoveInfo, type MovePreview, type MoveRow, type MovesBackend } from './moves.ts';
+import { START_CARD } from './cross-runner.ts';
 import { asPushFailing, pushFailingText, type PushFailing } from './push-failing.ts';
 import { wakeNote } from './wake-note.ts';
 import type { PoolBackend } from './shared-pools.ts';
@@ -29,8 +32,9 @@ import { extForMediaType, sniffImage } from './media.ts';
 import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
-import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel } from './protocol.ts';
-import type { Account, ArchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, EffortLevel, ImageRef, OpenAsk, PersistedEvent, Project, Question, Schedule, ThreadSummary } from './protocol.ts';
+import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, remoteCreateModeOf } from './protocol.ts';
+import type { Account, ArchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, EffortLevel, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Project, Question, ReplyButton, Schedule, ThreadSummary } from './protocol.ts';
+import { REMOTE_ALLOW_REFUSED, remoteCardShowsAll, summaryField } from './tools.ts';
 import type { Notification } from './runner.ts';
 import type { ScheduleBackend, StoredSchedule } from './schedules.ts';
 import { followSchedules } from './schedule-follow.ts';
@@ -43,6 +47,13 @@ import { Scrubber, type ScrubStatus } from './scrub.ts';
 import { scrubEveryString } from './redaction.ts';
 import { withholdReason } from './withhold.ts';
 import { BodyCollector, prepareBody, type BodyDoc, type RawBody } from './full-sync.ts';
+import type { ConvexUse, ConvexUseTally } from './convex-use.ts';
+import { cutSafely } from './safe-cut.ts';
+import { siteOf } from './convex-admin.ts';
+import { withNetworkCause } from './network-cause.ts';
+import { credentialUrlProblem } from './secure-url.ts';
+// How soon what the backend left out of a closed thread id goes again.
+const CLOSED_RETRY_MS = 30_000;
 // A `call` for files.list answers with at most this many entries (the backend keeps it a day).
 const CALL_ENTRIES = 500;
 
@@ -50,6 +61,8 @@ const CALL_ENTRIES = 500;
 // thread's preview and working line change many times a second.
 export const SYNC_COALESCE_MS = 2000;
 export const HEARTBEAT_MS = 60_000;
+// How many heartbeats a finishCommand that failed is tried again with.
+export const FINISH_TRIES = 60;
 // How often other runners' usage readings are read (followSharedUsage).
 export const SHARED_USAGE_POLL_MS = 5 * 60_000;
 // Threads per upsert mutation, and messages per append.
@@ -57,6 +70,11 @@ export const SYNC_BATCH = 50;
 export const MESSAGE_BATCH = 100;
 // A message longer than this is cut on the phone; the Mac has it all.
 export const MESSAGE_CHARS = 8000;
+// A login's note (role "note") is a sentence or two of the runner's.
+const NOTE_CHARS = 500;
+// A plan gets more room: it's read whole on the phone before Go ahead, and
+// one cut at 8,000 would hide the steps at the end that it approves.
+export const PLAN_CHARS = 24_000;
 // Older messages per "Load earlier messages" on the phone.
 export const PAGE_SIZE = 50;
 // How many events are read back for a page or the first text message.
@@ -86,6 +104,10 @@ export const USAGE_COPY_MS = 10 * 60_000;
 // thread's patch links load a moment after the runner starts, so comparing at
 // once sees every thread with links as changed (464 of Mike's 716, each start).
 export const SETTLE_MS = 20_000;
+// linkSent's "the mirror's link isn't known": never a slug.
+const LINK_UNKNOWN = '?';
+// How often a row whose thread's messages are held for it is tried again.
+export const ROW_RETRY_MS = 60_000;
 // How often what's been sent is saved (sync-cache.ts), and on stopping.
 const CACHE_SAVE_MS = 30_000;
 const BACKOFF_MIN_MS = 5000;
@@ -98,13 +120,18 @@ const ALL: ('inbox' | 'snoozed' | 'archived')[] = ['inbox', 'snoozed', 'archived
 export type SyncConfig = {
   enabled: boolean;
   url?: string;
+  site?: string;
+  // Why runner.json's (or THREADBEAR_SYNC_URL's) url wasn't used (config.ts):
+  // the off reason in place of "no sync.url".
+  urlRefused?: string;
   name?: string;
   runnerId?: string;
   icon?: string;
-  rpcUrl?: string;
   pastedPictures?: boolean;
   // Full sync (docs/full-convex.md step 4): tool output, input and diffs go up too.
   // Off unless it's asked for; off, nothing here writes eventBodies.
+  // false hides the estimate's warning near Convex's Free limits (convex-use.ts).
+  usageWarning?: boolean;
   full?: boolean;
 };
 
@@ -114,12 +141,28 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 52;
+export const BACKEND_API_VERSION = 80;
+// From this one a message row can be a login's note (role "note"): a thread
+// that moved to another login or is waiting for room says so on another Mac.
+export const LOGIN_NOTES_API_VERSION = 78;
+const HELD_NOTES = 200;
+// From this one sync:sharedThreads lists a runner's rows shared by link, which
+// it checks against its own threads on every start and every
+// SHARE_RECONCILE_MS (reconcileShares).
+export const SHARED_THREADS_API_VERSION = 60;
+// How often the shared rows are checked again while the runner keeps running:
+// a stop or a delete the mirror missed doesn't wait for the next start.
+export const SHARE_RECONCILE_MS = 60 * 60_000;
+// From this one a runner key's archived threads stay in the sidebar table, so
+// those an older backend dropped go again, once (thread-index.ts resendArchived).
+export const ARCHIVED_INDEX_API_VERSION = 54;
 // From this one the main Mac reads and steers other runners' threads through
 // the backend (convex/relay.ts): commands can be `interrupt` or `call`, and a
 // pending approval carries its event's seq (docs/protocol.md, "Other
 // runners' threads through the backend").
 export const RELAY_API_VERSION = 44;
+// Pictures in a message to another runner's thread (relay.ts, relay:queueCommand's images).
+export const RELAY_PICTURES_API_VERSION = 63;
 // From this one the Mac app's Runners panel can ask for every runner's machine
 // figures (runners.stats): sync:watchRunnersFromMac and sync:runnerStatsList,
 // on top of the website's runnerStats rows (API 45).
@@ -127,10 +170,16 @@ export const MAC_RUNNER_STATS_API_VERSION = 46;
 // From this one an owned schedule can carry `poolId`, the pool that picks
 // its threads' login. An older backend's validator would turn it down.
 export const SCHEDULE_POOLS_API_VERSION = 36;
-// From this one an owned schedule can carry `check` (experiment scheduleChecks).
+// From this one an owned schedule can carry `check`.
 export const SCHEDULE_CHECK_API_VERSION = 51;
+// From this one it can carry `checkTimeoutSecs` too.
+export const SCHEDULE_CHECK_TIMEOUT_API_VERSION = 55;
 // Pools shared between runners: the pools table (shared-pools.ts).
 export const SHARED_POOLS_API_VERSION = 38;
+// From this one sync:pools gives other runners' keys a member that has an
+// email and a runner id too, so a login sharing its email with another
+// here can be saved by id (pools.ts memberOf, issue 18).
+export const POOL_PINS_API_VERSION = 75;
 // Other runners' usage readings of the same logins (sync:sharedUsage).
 export const SHARED_USAGE_API_VERSION = 39;
 // From this one the backend scrubs secrets again before storing what a runner
@@ -165,6 +214,10 @@ export function sharedUsageArgs<K>(key: K, runnerId: string | undefined, backend
 // bullets), so the phone shows end-of-turn cards. An older backend's
 // validators would turn the write down, so it gets them without.
 export const ASKS_API_VERSION = 14;
+// From this one an ask on that card keeps its optionNotes (what each answer
+// does), so the relay's card on a Mac draws them; an older backend's
+// validator doesn't know the field, so it gets the asks without.
+export const OPTION_NOTES_API_VERSION = 61;
 // From this backend version a project's picture goes up to file storage
 // (sync:iconUploadUrl, sync:setProjectIcon); an older backend gets the
 // project without it and the phone shows its symbol or first letter.
@@ -181,8 +234,7 @@ export const SCHEDULES_API_VERSION = 9;
 // From this one the heartbeat carries the runner's icon (machine.ts); an
 // older backend's validator would turn the heartbeat down.
 export const RUNNER_ICON_API_VERSION = 11;
-// From this one there's the sidebar table (thread-index.ts) and the
-// heartbeat carries rpcUrl (step 6 part 2).
+// From this one there's the sidebar table (thread-index.ts).
 export const THREAD_INDEX_API_VERSION = 12;
 // From this one a thread's row carries `woke` (back from hibernating, not
 // opened yet), for the phone's "Woke up". An older backend's validator
@@ -228,6 +280,10 @@ export const LINKS_API_VERSION = 28;
 // (sync:otherRunnersList and sync:threadIndexSince), rather than read whole
 // on every change.
 export const INDEX_SINCE_API_VERSION = 29;
+// sync:runnerOrder and sync:setRunnerOrder, for the Mac's Settings > Runners.
+export const RUNNER_ORDER_API_VERSION = 58;
+// Moving a thread to another runner (convex/moves.ts).
+export const MOVES_API_VERSION = 64;
 // Only the projects that changed go up (sync:upsertProjects), after the
 // whole list once per start.
 export const PROJECTS_DIFF_API_VERSION = 30;
@@ -253,6 +309,15 @@ export const INDEX_ASKED_API_VERSION = 32;
 // phone's "6 min later · Mine the repo finished" divider. An older
 // backend's validator would turn the row down, so it goes without.
 export const WOKE_BY_API_VERSION = 33;
+// From this one a message row whose text links button:<id> carries those
+// buttons' state (docs/protocol.md, "Reply buttons"), sent again when one is
+// pressed, and the phone can queue a `press` command. An older backend's
+// validator would turn the row down, so it goes without.
+export const BUTTONS_API_VERSION = 59;
+// From this one a message row can be `plan`: a Plan first plan
+// (plan.proposed) in full, for the phone's plan card and sheet. An older
+// backend's validator would turn the row down, so it goes as a plain reply.
+export const PLAN_API_VERSION = 72;
 // From this one a thread row's pendingApproval can be a secret (docs/protocol.md,
 // "Secrets"), answered with phone:secret. An older backend's validator would
 // turn the whole row down, so it goes without the card.
@@ -261,6 +326,28 @@ export const SECRETS_API_VERSION = 35;
 // (runner-stats.ts), and its heartbeat carries `pressure`; an older backend's
 // validator would turn the heartbeat down.
 export const RUNNER_STATS_API_VERSION = 45;
+// From this one a heartbeat can carry `followProblem` (follow-origin.ts); an
+// older backend's validator would turn the heartbeat down.
+export const FOLLOW_PROBLEM_API_VERSION = 67;
+// The done card's loose ends (docs/protocol.md, "Loose ends") on a thread
+// row, for the phone's done card. An older backend's validator would turn
+// the row down, so it goes without.
+export const LOOSE_ENDS_API_VERSION = 73;
+// What another Mac's relay needs to draw a thread's cards as its own Mac
+// does: another lab's review ledger from the last turn and the turn the
+// done card's fields are from (`review` and `cardTurn` on a thread row), and
+// what became of a plan (`planDecision` on its message row). An older
+// backend's validator would turn the rows down, so they go without.
+export const RELAY_CARDS_API_VERSION = 76;
+// How far back a plan's resolution looks for its plan when planSeqs doesn't
+// have it (planEvent): a plan waits while Mike's away, and background work
+// goes on writing events meanwhile.
+const PLAN_LOOKBACK = 20_000;
+// From this one a thread's row and its threadIndex row carry `keywords`, the
+// librarian's search words (keywords.ts), and phone:search matches them and
+// every message's text. An older backend's validator would turn the row
+// down, so it goes without.
+export const KEYWORDS_API_VERSION = 74;
 // How far back a start looks for pictures, as new ones go up as they come.
 // Reading a whole log for each thread is too much to do for all of them on
 // every start, and it's the threads in use that Mike opens on the phone.
@@ -272,6 +359,7 @@ export type SyncStatus = {
   state: 'off' | 'ok' | 'error';
   reason?: string; // why it's off
   url?: string;
+  site?: string; // the website: sync.site, else the .convex.site twin of url
   runnerId?: string;
   name?: string;
   threads?: number; // rows written since start
@@ -284,6 +372,9 @@ export type SyncStatus = {
   // and what stayed on the runner. withheld: its command or file can hold secrets.
   // unsent: given up on (too big, over a key's budget, or the check failed).
   full?: { bodies: number; bytes: number; withheld: number; unsent: number; pending: number; backendTooOld?: boolean };
+  // Roughly how much of a Free plan this runner uses (convex-use.ts), with a
+  // warning near its limits unless runner.json's sync.usageWarning is false.
+  use?: ConvexUse;
   // The phone's commands: whether the runner is listening for them, how
   // many it has applied since start, and the last one that failed.
   commands?: { state: 'off' | 'on' | 'error'; applied: number; failed: number; lastError?: string };
@@ -293,6 +384,9 @@ export type SyncStatus = {
   // The backend says RUNNER_KEY_NEXT is still set (the owner key only hears
   // it): a rotation (tb runner rotate-owner) waiting for --finish.
   ownerKeyRotating?: boolean;
+  // The backend can't send phone notifications at all (convex/pushHealth.ts
+  // pushOff): a self-hosted backend, where the push relay doesn't reach.
+  pushOff?: boolean;
   // Schedules a runner key couldn't put in the backend, so all of them stay
   // in this runner's schedules.json (schedules.ts heldLocal; the log says which).
   schedulesHeld?: number;
@@ -312,7 +406,7 @@ export type SyncStatus = {
 // The approval or question a thread is waiting on, as the phone sees it.
 export type PendingApproval =
   // seq: the event's (API 44), for the main Mac's transcript of this thread.
-  | { approvalId: string; kind: 'approval'; seq?: number; name: string; title: string; options: ApprovalOption[]; inputSummary?: string }
+  | { approvalId: string; kind: 'approval'; seq?: number; name: string; title: string; options: ApprovalOption[]; inputSummary?: string; planSeq?: number }
   | { approvalId: string; kind: 'question'; seq?: number; questions: Question[] }
   // docs/protocol.md, "Secrets": key is the runner's public key, which the
   // phone seals its answer to.
@@ -340,6 +434,7 @@ export type ThreadDoc = {
   woke?: { at: string; since?: string };
   startedBy?: { kind: string; label: string; icon?: string; why?: string };
   asked?: string;
+  keywords?: string;
   archivedAt?: string;
   starredAt?: string;
   costUsd?: number;
@@ -351,6 +446,9 @@ export type ThreadDoc = {
   asks?: PhoneAsk[];
   asksSeq?: number;
   next?: string[];
+  looseEnds?: { kind: string; text: string; threadId?: string; at?: string }[];
+  review?: LabReviewLedger;
+  cardTurn?: string;
   needs?: 'you' | 'nothing';
   pendingReviews?: number;
   waitingForRoom?: { until: string; accountId?: string };
@@ -362,12 +460,35 @@ export type ThreadDoc = {
 // An open ask as the phone sees it (convex/schema.ts): no `where`, which the
 // paragraph already says, and only web links, as a file on the Mac can't
 // be opened from the phone.
-export type PhoneAsk = { action: string; why?: string; reply?: string; options?: string[]; suggested?: number; links?: { title: string; url: string }[]; ticked?: boolean };
+export type PhoneAsk = { action: string; why?: string; reply?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: { title: string; url: string }[]; ticked?: boolean };
 
 // A text message, or one line for a tool call (role "tool", since backend
 // API 2): what the phone and the website show of a thread.
 export type WokeByDoc = { kind: string; description: string };
-export type MessageDoc = { threadId: string; seq: number; role: 'user' | 'assistant' | 'tool'; text: string; origin?: string; toolKind?: string; summary?: true; turn?: string; wokeBy?: WokeByDoc[]; at: string; pagedAt?: number };
+export type MessageDoc = { threadId: string; seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: true; plan?: true; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: WokeByDoc[]; buttons?: MessageButton[]; at: string; pagedAt?: number };
+// A reply button as a message row carries it (API 59): enough to draw it
+// and say where it goes, never its brief or message, which stay on the Mac.
+// target: the new thread's folder name, or the title of the thread it messages.
+export type MessageButton = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
+
+// The button ids an assistant message links, as [title](button:<id>).
+export function linkedButtonIds(text: string): string[] {
+  const ids = new Set<string>();
+  for (const m of text.matchAll(/\]\(button:([a-z0-9]{8})\)/g)) ids.add(m[1]!);
+  return [...ids];
+}
+
+export function messageButton(b: ReplyButton): MessageButton {
+  const target = b.start ? path.basename(b.start.cwd) : b.send?.threadTitle;
+  return {
+    id: b.id,
+    title: b.title,
+    kind: b.start ? 'start' : 'send',
+    ...(target ? { target } : {}),
+    ...(b.pressed ? { pressedThreadId: b.pressed.threadId } : {}),
+    ...(b.failed && !b.pressed ? { failed: b.failed.error } : {}),
+  };
+}
 
 // What woke each turn the CLI started itself (turn.started's wokeBy), held
 // until that turn's first message row takes it. Rows are what the phone
@@ -378,7 +499,7 @@ export class WokeRows {
   see(e: PersistedEvent): void {
     if (e.type === 'turn.started' && e.wokeBy?.length) {
       // A few short lines: a shell's description can be its whole command.
-      this.pending.set(e.turnId, e.wokeBy.slice(0, 5).map((t) => ({ kind: t.kind, description: t.description.slice(0, 200) })));
+      this.pending.set(e.turnId, e.wokeBy.slice(0, 5).map((t) => ({ kind: t.kind, description: cutSafely(t.description, 200) })));
     } else if (e.type === 'turn.completed') {
       this.pending.delete(e.turnId);
     }
@@ -409,6 +530,10 @@ export type RunnerStatsRow = {
   os?: string;
 };
 const STATS_WATCH_EVERY_MS = 20_000;
+// Rows remembered for the buttons they link, and how far back a press looks
+// for one it doesn't remember (a thread keeps its last 200 buttons).
+const BUTTON_ROWS = 500;
+const BUTTON_SCAN_EVENTS = 5000;
 
 export type Post = (kind: 'mutation' | 'query', fn: string, args: Record<string, unknown>) => Promise<unknown>;
 
@@ -444,6 +569,9 @@ type Host = {
   listProjects?: () => Project[];
   listSchedules?: () => Schedule[];
   listAccounts?: () => Account[];
+  // The thread's reply buttons (buttons.list); absent in small tests, and
+  // then no row carries any.
+  buttons?: (threadId: string) => ReplyButton[];
 };
 
 // What the phone's commands are applied through: the runner's own
@@ -454,18 +582,40 @@ type Host = {
 export type CommandHost = {
   // origin: absent for a message Mike sent from the main Mac (a command `from: "mac"`).
   send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone'; answers?: AskAnswer[] }): unknown;
-  respondApproval(p: { threadId: string; approvalId: string; decision: ApprovalDecision; message?: string; answers?: Record<string, string> }): unknown;
+  respondApproval(p: { threadId: string; approvalId: string; decision: ApprovalDecision; message?: string; answers?: Record<string, string>; remote?: boolean }): unknown;
   answerSecret(p: { threadId: string; approvalId: string; secret?: string; decline?: boolean }): unknown;
-  update(p: { threadId: string; title?: string; snoozedUntil?: string | null; archived?: boolean; verdict?: ArchiveVerdict; starred?: boolean }): unknown;
+  update(p: {
+    threadId: string;
+    title?: string;
+    snoozedUntil?: string | null;
+    archived?: boolean;
+    verdict?: ArchiveVerdict;
+    starred?: boolean;
+    // A login or model change from the main Mac (API 77).
+    accountId?: string;
+    model?: string | null;
+    carryOn?: boolean;
+    unconfine?: boolean;
+    byAgent?: boolean;
+  }): unknown;
+  // Hibernate in Mike's words (threads.hibernateWhen): a `snooze: { said }` update from the main Mac.
+  hibernateWhen?(p: { threadId: string; said: string }): unknown;
   // Seen up to the last event it has.
   markSeen(threadId: string): unknown;
-  create(p: { text: string; images?: ImageRef[]; cwd?: string; accountId?: string; model?: string; effort?: EffortLevel; permissionMode?: 'ask' | 'full' | 'auto'; origin?: 'phone' }): { thread: ThreadSummary };
+  create(p: { text: string; images?: ImageRef[]; cwd?: string; accountId?: string; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone' }): { thread: ThreadSummary };
   // Stops the thread's turn (a command from the main Mac, API 44).
   interrupt?(threadId: string): unknown;
   share(threadId: string, p: { access: 'off' | 'link'; newLink?: boolean }): unknown;
   quickAsk(p: { question: string; answer: string; sources?: { title: string; url: string }[]; askedAt?: number }): { thread: ThreadSummary };
   // The website's Pause, Resume and Run now (API 45). Absent in small tests.
   schedule?: (p: { scheduleId: string; action: 'pause' | 'resume' | 'run' }) => unknown;
+  // A reply button's press from the phone or website (API 59), buttons.press.
+  pressButton?: (threadId: string, buttonId: string) => unknown;
+  // The phone's slash command palette (API 62): threads.commands.
+  threadCommands?: (threadId: string) => unknown;
+  // The Mac's Move sheet (`moves.describe` and `moves.preview` calls).
+  moveDescribe?: (threadId: string) => Promise<MoveInfo>;
+  movePreview?: (p: { info: MoveInfo; cwd?: string; accountId?: string }) => Promise<MovePreview>;
 };
 
 export type SyncDeps = {
@@ -508,9 +658,14 @@ export type SyncDeps = {
   sharedUsage?: { setShared(rows: SharedReading[]): void };
   // This machine's figures (runner-stats.ts). Absent in tests, which report none.
   sample?: () => Promise<MachineStats>;
+  // What this machine has to say about following GitHub's main, for the
+  // heartbeat (update.ts, status().followProblem).
+  followProblem?: () => string | undefined;
   // For the sidebar table (thread-index.ts): telling the app about other
   // runners' threads, and the data dir their tokens are copied into.
   publish?: (n: Notification) => void;
+  // Counts what goes up, for the estimate of Convex use (convex-use.ts).
+  use?: ConvexUseTally;
   home?: string;
   // When the backend turns this runner's key down: a notice for the app,
   // the key on disk now (readSyncKey, so a new one from tb runner add is
@@ -521,7 +676,20 @@ export type SyncDeps = {
   // What takes secrets out of everything sent (src/scrub.ts). Left out, the
   // shape rules alone: there's always a scrubber on the way up.
   scrubber?: Scrubber;
+  // A thread finishing its turn on the release that handed over to this one
+  // (handover.ts, peers.owns): not here yet, but not gone either, so its row
+  // isn't taken out of the mirror for being missing; and all of those, for a
+  // full write's prune. Absent in small tests.
+  elsewhere?: (threadId: string) => boolean;
+  elsewhereIds?: () => string[];
 };
+
+// How long a row whose thread isn't here (and that wasn't deleted here) waits
+// before it's taken out of the mirror: a thread between two releases (a
+// draining one whose connection dropped is let go of before its threads are
+// taken in) isn't here for a few seconds, and removing its row takes its
+// messages with it.
+export const MISSING_GRACE_MS = 2 * 60_000;
 
 // What tb status and the app say while the backend turns this runner's
 // key down (keyRejected). Every minute's heartbeat is still tried, so it
@@ -539,16 +707,31 @@ export function keyRejected(e: unknown): boolean {
 
 // POST /api/mutation or /api/query on a Convex deployment, the plain HTTP
 // API, so a write needs no client and a fake is one function.
+//
+// Every body has the runner key in it, so: only to an https URL, or plain
+// http to this Mac (config.ts already turns sync off for any other, this
+// is for any caller that didn't go through it), and never a redirect, as
+// fetch sends a 307's or 308's body on to wherever it points. Convex's
+// /api/mutation and /api/query answer without one.
 export function convexPoster(url: string, fetchFn: typeof fetch = fetch): Post {
   const base = url.replace(/\/+$/, '');
+  const problem = credentialUrlProblem(base);
   return async (kind, fn, args) => {
+    if (problem) throw new Error(`The sync URL ${problem}.`);
     const res = await fetchFn(`${base}/api/${kind}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: fn, args, format: 'json' }),
+      // No half emoji (a cut through one in a message or a tool line):
+      // the phone and the website read these back strictly too (well-formed-json.ts).
+      body: wellFormedJson(JSON.stringify({ path: fn, args, format: 'json' })),
+      redirect: 'error',
       signal: AbortSignal.timeout(POST_TIMEOUT_MS),
-    });
-    const body = (await res.json().catch(() => undefined)) as { status?: string; value?: unknown; errorMessage?: string; errorData?: unknown } | undefined;
+    }).catch((e: unknown) => { throw withNetworkCause(e); });
+    const body = (await res.json().catch((e: unknown) => {
+      // A write may already have committed. Keep the read failure useful
+      // without copying JSON parser snippets from the private response.
+      throw withNetworkCause(new Error(`Couldn't read the Convex reply (HTTP ${res.status})`, { cause: e }));
+    })) as { status?: string; value?: unknown; errorMessage?: string; errorData?: unknown } | undefined;
     if (!res.ok || !body || body.status !== 'success') {
       // A ConvexError's data (`{ kind, message }`), as the Convex client
       // keeps it, so forbiddenText can tell a runner key's refusal.
@@ -597,10 +780,14 @@ export function forbiddenText(e: unknown): string | undefined {
 }
 
 // File storage's upload URL takes a plain POST of the bytes and answers
-// `{ storageId }`.
+// `{ storageId }`. The URL is the backend's, a one-use ticket with no key
+// in it, but the bytes are a thread's pictures: the same rule as the
+// poster's, https or this Mac, and no redirects.
 export function convexUploader(fetchFn: typeof fetch = fetch): Upload {
   return async (url, bytes, mediaType) => {
-    const res = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': mediaType }, body: bytes, signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
+    const problem = credentialUrlProblem(url);
+    if (problem) throw new Error(`The upload URL ${problem}.`);
+    const res = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': mediaType }, body: bytes, redirect: 'error', signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
     const body = (await res.json().catch(() => undefined)) as { storageId?: unknown } | undefined;
     // The upload route refusing (403: a used or dead ticket, or over the
     // allowance; 413: too big) won't change on a retry: said as a refusal
@@ -623,6 +810,19 @@ export function convexDownloader(fetchFn: typeof fetch = fetch): Download {
     if (bytes.byteLength > MAX_PHONE_IMAGE_BYTES) throw new Error('too big');
     return bytes;
   };
+}
+
+// A moving thread's chunk, from file storage: at most a runner key's
+// upload, as a chunk is one (src/move-pack.ts).
+const MOVE_CHUNK_MAX = 10 * 1024 * 1024;
+async function moveDownload(url: string, fetchFn: typeof fetch = fetch): Promise<Buffer> {
+  const problem = credentialUrlProblem(url);
+  if (problem) throw new Error(`The chunk's URL ${problem}.`);
+  const res = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(5 * 60_000) });
+  if (!res.ok) throw new Error(`Couldn't download the moved thread: HTTP ${res.status}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (bytes.length > MOVE_CHUNK_MAX) throw new Error("A chunk of the moved thread is bigger than one can be.");
+  return bytes;
 }
 
 // The Convex client's WebSocket subscription, for the phone's commands:
@@ -676,7 +876,19 @@ function threadView(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil' | 'star
   return t.snoozedUntil && Date.parse(t.snoozedUntil) > now ? 'hibernating' : 'inbox';
 }
 
-export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pending?: PendingApproval, earliestSeq?: number, next?: string[]): ThreadDoc {
+// `scrub`: the sync's scrubber, for what's made here from longer text and cut
+// (the wake note), which is scrubbed whole before it's cut.
+// A thread row whose approval card offers Allow off the Mac, with that
+// option taken away when scrubbing would change the card's line: what the
+// phone shows then isn't all of what Allow allows.
+export function holdAllowIfScrubbed(doc: ThreadDoc, scrub: (text: string) => string): ThreadDoc {
+  const p = doc.pendingApproval;
+  if (!p || p.kind !== 'approval' || p.inputSummary === undefined || !p.options.some((o) => o === 'allow' || o === 'allowAlways')) return doc;
+  if (scrub(p.inputSummary) === p.inputSummary) return doc;
+  return { ...doc, pendingApproval: { ...p, title: `${p.title}. ${REMOTE_ALLOW_REFUSED}`, options: p.options.filter((o) => o !== 'allow' && o !== 'allowAlways') } };
+}
+
+export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pending?: PendingApproval, earliestSeq?: number, next?: string[], scrub?: (text: string) => string, review?: LabReviewLedger, cardTurn?: string): ThreadDoc {
   const doc: ThreadDoc = {
     threadId: t.id,
     runnerId,
@@ -697,12 +909,13 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   if (t.snoozedUntil) doc.snoozedUntil = t.snoozedUntil;
   if (t.snoozedUntilRestart) doc.snoozedUntilRestart = true;
   // What it waits for, when it's more than a time (wake-note.ts): the row says it.
-  const note = wakeNote(t);
+  const note = wakeNote(t, scrub);
   if (note) doc.wakeNote = note;
   if (t.woke) doc.woke = { ...t.woke };
   // Not the thread it came from: the phone's row has no tooltip to name it.
   if (t.startedBy) doc.startedBy = { kind: t.startedBy.kind, label: t.startedBy.label, ...(t.startedBy.icon ? { icon: t.startedBy.icon } : {}), ...(t.startedBy.why ? { why: t.startedBy.why } : {}) };
   if (t.asked) doc.asked = t.asked;
+  if (t.keywords) doc.keywords = t.keywords;
   if (t.archivedAt) doc.archivedAt = t.archivedAt;
   if (t.starredAt) doc.starredAt = t.starredAt;
   // To the cent: a running thread's cost moves every turn and the phone
@@ -720,6 +933,44 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
     doc.asksSeq = t.asksSeq;
   }
   if (next?.length) doc.next = next;
+  // The done card's loose ends (docs/protocol.md, "Loose ends"), for the
+  // phone's done card. The runner only has them for the card standing now
+  // (runner/loose-ends.ts); the same test as lastEnd keeps an older
+  // check off a thread that's moved on.
+  if (t.looseEnds && t.status === 'idle' && t.needs === 'nothing' && !t.archivedAt) {
+    doc.looseEnds = t.looseEnds.ends.map((e) => ({ kind: e.kind, text: e.text, ...(e.threadId ? { threadId: e.threadId } : {}), ...(e.at ? { at: e.at } : {}) }));
+  }
+  // Another lab's review of the last turn, for another Mac (the relay draws
+  // it on that turn's end, as this runner's own Mac does), scrubbed as a
+  // reply is: a finding can quote the code it's about.
+  // Which turn those are from, for another Mac's relay to put them on that
+  // turn's end and no other (its rows can lag the row).
+  if (cardTurn && (doc.looseEnds || review)) doc.cardTurn = cardTurn;
+  // Field by field, as the backend's validator lists them: a field the
+  // ledger gains later would otherwise have every backend turn the whole
+  // row down.
+  if (review) {
+    const s = scrub ?? ((x: string) => x);
+    doc.review = {
+      reviewer: s(review.reviewer),
+      independent: review.independent,
+      rounds: review.rounds,
+      threadId: review.threadId,
+      passed: review.passed,
+      ...(review.unstructured ? { unstructured: true as const } : {}),
+      ...(review.unchecked ? { unchecked: true as const } : {}),
+      findings: review.findings.map((f) => ({
+        id: f.id,
+        round: f.round,
+        severity: f.severity,
+        claim: s(f.claim),
+        ...(f.where !== undefined ? { where: s(f.where) } : {}),
+        ...(f.case !== undefined ? { case: s(f.case) } : {}),
+        ...(f.outcome !== undefined ? { outcome: f.outcome } : {}),
+        ...(f.note !== undefined ? { note: s(f.note) } : {}),
+      })),
+    };
+  }
   // The phone files a thread whose turn said "you" in the inbox whatever's
   // running, and its working line can't tell a sub-agent from a shell job. So
   // it isn't told until the agents are done, which goes for phones already
@@ -748,6 +999,8 @@ export function toPhoneAsk(a: OpenAsk): PhoneAsk {
   if (a.reply) out.reply = a.reply;
   if (a.options?.length) {
     out.options = a.options;
+    // One per option, or none: the app drops a list that doesn't line up.
+    if (a.optionNotes?.length === a.options.length && a.optionNotes.some(Boolean)) out.optionNotes = a.optionNotes;
     if (a.suggested !== undefined) out.suggested = a.suggested;
   }
   const links = a.links?.filter((l) => /^https?:\/\//i.test(l.url));
@@ -775,7 +1028,7 @@ function phoneAnswers(raw: unknown): AskAnswer[] | undefined {
 export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   const asks = d.asks !== undefined || d.asksSeq !== undefined || d.next !== undefined;
   const sections = d.needs !== undefined || d.pendingReviews !== undefined || d.waitingForRoom !== undefined;
-  if ((v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined)) return d;
+  if ((v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined)) return d;
   const out = { ...d };
   if (v < SECTIONS_API_VERSION) {
     delete out.needs;
@@ -789,15 +1042,28 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
     const { seq: _seq, ...rest } = out.pendingApproval;
     out.pendingApproval = rest as PendingApproval;
   }
+  if (v < PLAN_API_VERSION && out.pendingApproval?.kind === 'approval' && out.pendingApproval.planSeq !== undefined) {
+    const { planSeq: _planSeq, ...rest } = out.pendingApproval;
+    out.pendingApproval = rest as PendingApproval;
+  }
   if (v < WOKE_API_VERSION) delete out.woke;
   if (v < STARTED_BY_API_VERSION) delete out.startedBy;
   if (v < LINKS_API_VERSION) delete out.links;
   if (v < ASKED_API_VERSION) delete out.asked;
+  if (v < KEYWORDS_API_VERSION) delete out.keywords;
   if (v < WAKE_NOTE_API_VERSION) delete out.wakeNote;
   if (v < STARS_API_VERSION && out.starredAt) {
     // That backend's phones have no Starred section to show it in.
     delete out.starredAt;
     out.view = threadView(out, now);
+  }
+  if (v < LOOSE_ENDS_API_VERSION) delete out.looseEnds;
+  if (v < RELAY_CARDS_API_VERSION) {
+    delete out.review;
+    delete out.cardTurn;
+  }
+  if (v < OPTION_NOTES_API_VERSION && out.asks?.some((a) => a.optionNotes)) {
+    out.asks = out.asks.map(({ optionNotes: _notes, ...a }) => a);
   }
   if (v < ASKS_API_VERSION) {
     delete out.asks;
@@ -821,6 +1087,22 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
   // message.
   const turn = e.turnId ? { turn: e.turnId.slice(0, 8) } : {};
   if (e.type === 'tool.call') return { threadId, seq: e.seq, role: 'tool', text: toolLine(e, scrub), toolKind: e.kind, ...turn, at: e.ts };
+  // A login's note (the thread moved to another login, or waits for room),
+  // or an early Stop saving a message: without it a thread on the Pixel that changed login
+  // showed the limit's words on the Mac and then just carried on (13 Nov).
+  // The runner's own words, a line or two: a move to another provider
+  // also says which model takes over.
+  if (e.type === 'system.note') {
+    const text = e.login || e.savedMessage ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
+    return text ? { threadId, seq: e.seq, role: 'note', text, ...turn, at: e.ts } : undefined;
+  }
+  if (e.type === 'plan.proposed') {
+    // The plan in full (up to PLAN_CHARS), scrubbed as a reply is, so the
+    // phone can read what its Go ahead approves.
+    const clean = scrub(e.text);
+    const text = clean.length > PLAN_CHARS ? clean.slice(0, PLAN_CHARS) + '\n\n[cut: the rest is on the Mac]' : clean;
+    return text.trim() ? { threadId, seq: e.seq, role: 'assistant', text, plan: true, ...turn, at: e.ts } : undefined;
+  }
   if (e.type !== 'user.message' && e.type !== 'assistant.text') return undefined;
   const clean = scrub(e.text);
   const cut = clean.length > MESSAGE_CHARS ? clean.slice(0, MESSAGE_CHARS) + '\n\n[cut: the rest is on the Mac]' : clean;
@@ -869,12 +1151,8 @@ export function toolLine(e: { name: string; kind: string; title: string; input: 
 // One line of a tool's input for the approval card: the command, the
 // path, or the first short string in it. Never the whole input.
 export function inputSummary(input: Record<string, unknown>, scrub: (text: string) => string = (t) => t): string | undefined {
-  for (const k of ['command', 'file_path', 'path', 'url', 'pattern', 'query']) {
-    const v = input[k];
-    if (typeof v === 'string' && v.trim()) return shortLine(scrub(v));
-  }
-  for (const v of Object.values(input)) if (typeof v === 'string' && v.trim()) return shortLine(scrub(v));
-  return undefined;
+  const v = summaryField(input);
+  return v === undefined ? undefined : shortLine(scrub(v));
 }
 
 function shortLine(s: string): string {
@@ -947,6 +1225,7 @@ export function toOwnedScheduleDoc(s: StoredSchedule, apiVersion = BACKEND_API_V
   // An older backend's validator would turn the whole schedule down.
   if (s.poolId !== undefined && apiVersion >= SCHEDULE_POOLS_API_VERSION) out.poolId = s.poolId;
   if (s.check !== undefined && apiVersion >= SCHEDULE_CHECK_API_VERSION) out.check = s.check;
+  if (s.checkTimeoutSecs !== undefined && apiVersion >= SCHEDULE_CHECK_TIMEOUT_API_VERSION) out.checkTimeoutSecs = s.checkTimeoutSecs;
   if (s.lastRun) {
     out.lastRun = { at: s.lastRun.at, outcome: s.lastRun.outcome, ...(s.lastRun.threadId ? { threadId: s.lastRun.threadId } : {}), ...(s.lastRun.note ? { note: s.lastRun.note } : {}) };
   }
@@ -980,6 +1259,20 @@ type ListName = 'projects' | 'schedules' | 'accounts';
 export type PocketCardInput = { title: string; text: string; place?: string; icon?: string; threadId?: string; source?: string };
 // filedBy: another Mac filed it through its runner key (its name); its text
 // is that Mac's, to read, never to follow.
+// A request for a thread on another runner (convex/relay.ts fileRequest).
+export type RunnerRequestInput = { text: string; title?: string; cwd?: string; model?: string; effort?: string; permissionMode?: string; why?: string };
+export type RunnerRequestRow = RunnerRequestInput & {
+  docId: string;
+  requestId: string;
+  runnerId: string;
+  runnerName: string;
+  threadId: string;
+  target: string;
+  createdAt: number;
+  state: 'pending' | 'claimed' | 'allowed' | 'denied' | 'closed';
+  result?: { runnerId: string; runnerName: string; threadId: string };
+  decidedAt?: number;
+};
 export type PocketCardSummary = { title: string; text: string; place?: string; icon?: string; threadId?: string; source?: string; updatedAt: string; filedBy?: string };
 
 export class ConvexSync {
@@ -1003,6 +1296,13 @@ export class ConvexSync {
   // The newest message seq written per thread, so a start needn't ask.
   private heads = new Map<string, number>();
   private catchUpDue = false;
+  // Threads the release before kept to finish (a handover), with the head
+  // the file says the mirror had. That release's sync stopped when the
+  // handover began, and this one hears the thread only from when it
+  // connects, so what came in between went up nowhere; and the thread's
+  // live messages move its head past that gap. Once it's here, everything
+  // after this head goes up (catchUpArrived); twice is harmless.
+  private arrivedFrom = new Map<string, number>();
   // Removals on their way (flush took them from `removed`), for saving, and
   // ones from the file, which a thread turning up here after all cancels.
   private removing = new Set<string>();
@@ -1011,18 +1311,54 @@ export class ConvexSync {
   private cacheTimer?: TimerHandle;
   private cacheChanged = false;
   private backendHeard = false;
+  private startupHeartbeatRetryMs = 1000;
   private settling = false;
   private settleTimer?: TimerHandle;
   // Rows on their way, by digest: a row marked meanwhile is compared with what
   // it's about to be, not what it was. Otherwise X, then back to what `sent`
   // has while X is on its way, looks like nothing to do and leaves X there.
-  private writing = new Map<string, string>();
+  // Each says which write it's for, and a write takes out only its own: a
+  // flush that failed after letting go of the row writer (rowTurn) used to
+  // clear them all, a share link writeRowNow had on its way among them, and
+  // Stop sharing straight after looked like nothing new, so the link stayed
+  // public (Daybreak, 6 Nov).
+  private writing = new Map<string, { digest: string; by: symbol }>();
   private seeded = false;
+  // The mirror's shared rows are checked against this runner's threads
+  // (reconcileShares) on every start, cached or not, and every
+  // SHARE_RECONCILE_MS: a stop or a delete it never got (written while sync
+  // was off, or lost to a crash between the write landing and it being
+  // remembered) leaves a link anyone with the slug can still read.
+  private sharesDue = true;
+  private sharesCheckedAt = -Infinity;
+  // Rows whose thread isn't here, since when (dropRow), until MISSING_GRACE_MS says it's gone.
+  private missing = new Map<string, number>();
+  private missingTimer?: TimerHandle;
   private messages: MessageDoc[] = [];
+  // Login notes a backend from before API 78 (or one not heard from yet)
+  // couldn't take, newest HELD_NOTES, sent once it can. In memory only: the
+  // backend is deployed before the runner, so this is the moment before a
+  // start's first heartbeat, and a note lost to a restart in a longer gap
+  // than that is one line saying a login changed.
+  private heldNotes: MessageDoc[] = [];
   private woke = new WokeRows();
+  // "<threadId> <buttonId>" -> the row that links it, as last sent, so a press
+  // sends that row again with the new state (onButton). Newest kept.
+  private buttonRows = new Map<string, MessageDoc>();
   private pending = new Map<string, PendingApproval>(); // threadId -> what it waits on
+  // The row has room for one card, the newest. Subagents' can be open
+  // together and for a long time, so the rest wait here for it to close.
+  private cardsBehind = new Map<string, PendingApproval[]>();
+  // Cards answered since this runner started (closeCard), newest last.
+  private closedCards = new Set<string>();
+  // Threads whose card changed since their row was last marked: the next
+  // mark goes through even while settling, as a card is what Mike acts on
+  // and a draining thread isn't looked at again when the settle ends.
+  private cardChanged = new Set<string>();
+  // start({ hold }) till release(): see release.
+  private holding = false;
   private earliest = new Map<string, number | null>(); // threadId -> seq of its first text message (null: none yet)
-  private nexts = new Map<string, { lastSeq: number; next?: string[] }>(); // threadId -> its done card's next steps, as of lastSeq
+  private nexts = new Map<string, { lastSeq: number; next?: string[]; review?: LabReviewLedger; turn?: string }>(); // threadId -> its last turn's next steps, review and turn, as of lastSeq
   private lists: { projects?: Project[]; schedules?: Schedule[]; accounts?: Account[] } = {};
   private dirtyLists = new Set<ListName>();
   // Each project as the backend has it, id -> digest of its doc without
@@ -1049,6 +1385,21 @@ export class ConvexSync {
   // ones no longer shared, whose pictures the mirror drops; pictures waiting
   // to go up; and what's up already, per thread, as "seq path".
   private sharedNow = new Map<string, boolean>();
+  // The link each thread's row had in the mirror as last written there, by
+  // slug ('?' when a write that may have landed left it unknown; none when
+  // the row isn't shared). A thread whose row is behind (shared there by a
+  // link it isn't shared by here any more) has its messages held back until
+  // the row catches up: share:view reads the mirror's row, and a message
+  // going first was readable through a link Mike had already stopped
+  // (Daybreak, 8 Nov: a Stop sharing in the 20 s settle after a start).
+  private linkSent = new Map<string, string>();
+  // Ones whose messages were held back like that: their whole history goes
+  // again once the row is up (histories()).
+  private heldForRow = new Set<string>();
+  private historiesDue = false;
+  // Their rows tried again every ROW_RETRY_MS while held: one the backend
+  // left out isn't written again till the thread next changes.
+  private rowRetryTimer?: TimerHandle;
   private imagesDue = new Set<string>();
   private imagesDrop = new Set<string>();
   private pendingImages: (ShareImage & { threadId: string })[] = [];
@@ -1085,6 +1436,20 @@ export class ConvexSync {
   // Commands.
   private unsubCommands?: () => void;
   private inFlight = new Set<string>();
+  // A command whose take failed before the backend answered (an outage, or
+  // .env files still being read), tried again with the next heartbeat: the
+  // pending list doesn't change by itself, so nothing else brings it round.
+  private untaken = new Map<string, Command>();
+  // Each thread's command being applied, so the next one for that thread
+  // waits for it: every update of the pending list starts its own run of
+  // takeCommands, and a text sent after a photo reached the agent first
+  // while the photo downloaded (13 Nov 2026, the implicit state machines
+  // scan). Other threads' commands don't wait.
+  private applying = new Map<string, Promise<unknown>>();
+  // A command applied here whose finishCommand failed, tried again with
+  // each heartbeat: otherwise it stays "taken", which nothing reaps for 14
+  // days, and the phone shows "Sending…" with no Cancel all that time.
+  private unfinished = new Map<string, { args: Record<string, unknown>; tries: number }>();
   private applied = 0;
   private failed = 0;
   private commandError?: string;
@@ -1095,11 +1460,15 @@ export class ConvexSync {
   private restartAsked = false;
   private picturesPausedUntil?: number;
   private ownerKeyRotating = false;
+  private pushOff = false;
   private pushFailing: PushFailing | undefined;
   private schedulesRefused = false;
   private scrubber: Scrubber;
   // Tool calls on a file of secrets that haven't finished.
   private secretCalls = new Map<string, string>();
+  // A plan's seq by "<threadId> <itemId>", for the ExitPlanMode card that
+  // waits on it (its planSeq): the card goes up before the plan's row.
+  private planSeqs = new Map<string, number>();
   // Full sync: following events into bodies, and those waiting to go up.
   private bodyCollector = new BodyCollector();
   private bodies: RawBody[] = [];
@@ -1112,14 +1481,22 @@ export class ConvexSync {
     this.name = deps.config.name ?? defaultRunnerName();
     const { enabled, url } = deps.config;
     if (!enabled) this.off = 'sync.enabled is false';
-    else if (!url) this.off = 'no sync.url in runner.json';
+    else if (!url) this.off = deps.config.urlRefused ?? 'no sync.url in runner.json';
     else if (!deps.key) this.off = 'no secrets/convex-key';
     this.scrubber = deps.scrubber ?? new Scrubber({ env: {}, folders: false });
     // The one way up: every mutation, the sidebar table's and the scheduler's
     // included, goes through here, so no field can be forgotten. Digests of what
     // was sent are of the row before this, so a rule or a value changing never
     // makes a row look new, and a start doesn't write everything again.
-    const send = deps.post ?? (url ? convexPoster(url) : async () => undefined);
+    const post = deps.post ?? (url ? convexPoster(url) : async () => undefined);
+    // Every mutation's size, for tb status's estimate of Convex use against
+    // the Free plan (convex-use.ts): a runner can't read its team's usage.
+    // Counted once it's taken: a failed try and its retry aren't twice the use.
+    const send: typeof post = async (kind, fn, args) => {
+      const out = await post(kind, fn, args);
+      if (kind === 'mutation' && deps.use) deps.use.record(Buffer.byteLength(JSON.stringify(args)), fn === 'sync:appendBodies');
+      return out;
+    };
     this.post = async (kind, fn, args) => {
       if (kind !== 'mutation') return send(kind, fn, args);
       // A command for another runner, like one from the phone: that runner has
@@ -1148,6 +1525,22 @@ export class ConvexSync {
         }
         return send(kind, fn, { ...this.scrubber.doc(rest), ...(safe !== undefined ? { result: safe } : {}) });
       }
+      // A card whose line was whole when it was made can lose words to a
+      // value found since (a .env read late): then it can't be allowed
+      // from there any more (Codex review, 9 Nov 2026).
+      if (fn === 'sync:upsertThreads' && Array.isArray(args.threads)) {
+        args = {
+          ...args,
+          threads: (args.threads as ThreadDoc[]).map((t) => {
+            const held = holdAllowIfScrubbed(t, this.scrubber.safeText);
+            // And the card an answer from there is checked against, so an
+            // allow sent anyway is refused (the respond command, below).
+            const card = held.pendingApproval;
+            if (held !== t && card) this.replaceCard(t.threadId, card);
+            return held;
+          }),
+        };
+      }
       return send(kind, fn, this.scrubber.doc(args));
     };
     this.upload = deps.upload ?? convexUploader();
@@ -1167,7 +1560,9 @@ export class ConvexSync {
         takesStartedBy: () => (this.backendApiVersion ?? 0) >= INDEX_STARTED_BY_API_VERSION,
         takesStars: () => (this.backendApiVersion ?? 0) >= STARS_API_VERSION,
         takesAsked: () => (this.backendApiVersion ?? 0) >= INDEX_ASKED_API_VERSION,
+        takesKeywords: () => (this.backendApiVersion ?? 0) >= KEYWORDS_API_VERSION,
         takesSince: () => (this.backendApiVersion ?? 0) >= INDEX_SINCE_API_VERSION,
+        takesOrder: () => (this.backendApiVersion ?? 0) >= RUNNER_ORDER_API_VERSION,
         seed: () => {
           const file = deps.cachePath;
           const url = deps.config.url;
@@ -1177,23 +1572,39 @@ export class ConvexSync {
           return at && deps.clock.now() - at.at < SYNC_CACHE_MAX_AGE_MS ? at : undefined;
         },
         onSent: () => this.noteSent(),
+        ...(deps.elsewhere ? { elsewhere: deps.elsewhere } : {}),
         ...(deps.appConnected ? { appConnected: deps.appConnected } : {}),
       });
     }
   }
 
-  start(): void {
+  start(opts: { hold?: boolean } = {}): void {
     if (this.off || !this.deps.config.full) this.forgetBodiesNote();
     if (this.off || this.running) return;
     this.running = true;
+    this.holding = opts.hold === true;
     this.projectsSent = undefined;
     this.accountsSent = undefined;
     this.full = true;
+    this.sharesDue = true;
     this.seedFromCache();
     this.unsub = this.deps.runner.onNotification((n) => this.onNotification(n));
+    // A thread ever shared has its row written now, settling or not, and its
+    // messages wait for it: what the mirror has of its link isn't known
+    // until then (a crash between a write landing and the file saying so, a
+    // stop while sync was off), and the file only holds a digest.
+    this.linkSent.clear();
+    this.heldForRow.clear();
+    for (const t of this.deps.runner.list(ALL)) {
+      if (!t.share) continue;
+      this.linkSent.set(t.id, LINK_UNKNOWN);
+      this.sent.delete(t.id);
+      this.lastWrite.delete(t.id);
+    }
     if (this.seeded) {
       this.settling = true;
       this.settleTimer = this.deps.clock.setTimeout(() => this.settled(), SETTLE_MS);
+      for (const t of this.deps.runner.list(ALL)) if (t.share) this.mark(t, true);
     } else for (const t of this.deps.runner.list(ALL)) this.mark(t);
     this.lists = {
       projects: this.deps.runner.listProjects?.(),
@@ -1214,6 +1625,7 @@ export class ConvexSync {
   async stop(opts: { bye?: boolean } = {}): Promise<void> {
     if (!this.running) return;
     this.running = false;
+    this.deps.use?.save();
     this.unsub?.();
     this.unsubCommands?.();
     this.unsubCommands = undefined;
@@ -1226,6 +1638,10 @@ export class ConvexSync {
     this.presenceTimer?.cancel();
     this.settleTimer?.cancel();
     this.settling = false;
+    this.rowRetryTimer?.cancel();
+    this.rowRetryTimer = undefined;
+    this.missingTimer?.cancel();
+    this.missingTimer = undefined;
     this.heldTimer?.cancel();
     this.projectsTimer?.cancel();
     this.accountsTimer?.cancel();
@@ -1257,15 +1673,25 @@ export class ConvexSync {
       this.deps.log.warn('the convex backend is older than this runner', { backend: v, expected: BACKEND_API_VERSION, url: this.deps.config.url });
     }
     if (v >= INDEX_STARTED_BY_API_VERSION) this.index?.refresh();
+    if (v >= LOGIN_NOTES_API_VERSION && this.heldNotes.length) {
+      // Not one whose thread has gone since, or whose place in it an edit
+      // cut away: the owner's key would put a row back for it.
+      const live = new Set(this.deps.runner.list(ALL).map((t) => t.id));
+      const kept = this.heldNotes.splice(0).filter((m) => live.has(m.threadId) && !(this.deps.runner.cuts?.(m.threadId) ?? []).some((c) => m.seq >= c.from && m.seq <= c.to));
+      this.messages.push(...kept);
+      if (kept.length && this.running) this.scheduleFlush();
+    }
+    // Only a runner key's were dropped; the owner's always stayed.
+    if (v >= ARCHIVED_INDEX_API_VERSION && this.deps.key?.startsWith('tbr_')) this.index?.resendArchived();
     // Shared threads held back their share from an older backend (or
     // before the first heartbeat said which): they go again now.
     if (v >= SHARE_API_VERSION && this.running) {
-      // A done thread may have next steps (nextSteps), which a row written
+      // A done thread may have next steps (lastEnd), which a row written
       // before the heartbeat left out too.
       const card = (t: ThreadSummary) => Boolean(t.asks?.length) || (t.needs === 'nothing' && t.status === 'idle' && !t.archivedAt);
       // Likewise needs, reviews and waiting for room, for the phone's sections.
       const sections = (t: ThreadSummary) => Boolean(t.needs || t.pendingReviews || t.waitingForRoom);
-      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t))) this.mark(t);
+      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t))) this.mark(t);
       this.scheduleFlush();
     }
     // The pictures wait for the first heartbeat to say the backend takes them.
@@ -1282,6 +1708,7 @@ export class ConvexSync {
     const s: SyncStatus = {
       state: this.lastError && this.retryAt !== undefined ? 'error' : 'ok',
       url: this.deps.config.url,
+      ...(this.site() ? { site: this.site() } : {}),
       runnerId: this.runnerId,
       name: this.name,
       threads: this.written,
@@ -1294,6 +1721,7 @@ export class ConvexSync {
     if (this.retryAt !== undefined) s.retryAt = new Date(this.retryAt).toISOString();
     if (this.backendApiVersion !== undefined) s.backend = { apiVersion: this.backendApiVersion, expected: BACKEND_API_VERSION };
     if (this.ownerKeyRotating) s.ownerKeyRotating = true;
+    if (this.pushOff) s.pushOff = true;
     if (this.pushFailing) s.pushFailing = this.pushFailing;
     if (this.keyRejected) {
       s.state = 'error';
@@ -1304,6 +1732,12 @@ export class ConvexSync {
     if (held) s.schedulesHeld = held;
     if (this.deps.config.full) {
       s.full = { ...this.bodyStats, pending: this.bodies.length, ...((this.backendApiVersion ?? 0) < BODIES_API_VERSION && this.backendApiVersion !== undefined ? { backendTooOld: true } : {}) };
+    }
+    if (this.deps.use) {
+      const use = this.deps.use.use();
+      // Free's limits are Convex cloud's; a self-hosted backend has none.
+      if (this.deps.config.usageWarning === false || !isConvexCloud(this.deps.config.url)) delete use.warning;
+      s.use = use;
     }
     s.scrub = { ...this.scrubber.status(), ...(this.backendApiVersion !== undefined ? { backendChecks: this.backendApiVersion >= SCRUB_API_VERSION } : {}) };
     return s;
@@ -1342,11 +1776,36 @@ export class ConvexSync {
     return this.off ? undefined : this.deps.config.url;
   }
 
+  /** The website's address, while sync is on (src/convex-admin.ts, siteOf). */
+  site(): string | undefined {
+    return this.off ? undefined : siteOf(this.deps.config.url, this.deps.config.site);
+  }
+
   async issueToken(args: { kind: DeviceKind; name: string; days?: number }): Promise<{ id: string; token: string; expiresAt: string }> {
     this.mustBeOn();
     const r = (await this.backend('mutation', 'sync:issueToken', { key: this.deps.key, ...args })) as { id?: unknown; token?: unknown; expiresAt?: unknown } | null;
     if (!r || typeof r.id !== 'string' || typeof r.token !== 'string' || typeof r.expiresAt !== 'string') throw new Error('The backend gave no token back.');
     return { id: r.id, token: r.token, expiresAt: r.expiresAt };
+  }
+
+  /**
+   * A one-use pairing code for the phone's QR code (API 80, convex/tokens.ts):
+   * the phone trades it for its token. A backend without it fails here,
+   * said as "older than this runner", and no token is ever put in a QR code
+   * instead (Daybreak 127).
+   */
+  async issuePairingCode(args: { name: string; days?: number }): Promise<{ id: string; code: string; expiresAt: string }> {
+    this.mustBeOn();
+    const r = (await this.backend('mutation', 'sync:issuePairingCode', { key: this.deps.key, ...args })) as { id?: unknown; code?: unknown; expiresAt?: unknown } | null;
+    if (!r || typeof r.id !== 'string' || typeof r.code !== 'string' || typeof r.expiresAt !== 'string') throw new Error('The backend gave no pairing code back.');
+    return { id: r.id, code: r.code, expiresAt: r.expiresAt };
+  }
+
+  /** runners.setOrder: Mike's runner order, the one the phone sets too (API 58). */
+  async setRunnerOrder(runnerIds: string[]): Promise<void> {
+    this.mustBeOn();
+    if ((this.backendApiVersion ?? 0) < RUNNER_ORDER_API_VERSION) throw new Error('The backend is too old for a runner order: it needs deploying.');
+    await this.backend('mutation', 'sync:setRunnerOrder', { key: this.deps.key, runnerIds });
   }
 
   async listTokens(): Promise<Device[]> {
@@ -1377,6 +1836,56 @@ export class ConvexSync {
     this.mustBeOn();
     const r = await this.backend('query', 'sync:pocketCards', { key: this.deps.key });
     return Array.isArray(r) ? (r as PocketCardSummary[]) : [];
+  }
+
+  // Asking another runner (docs/protocol.md, "Asking another runner";
+  // elsewhere.ts). The owner key reads any request and answers it; a runner
+  // key files and reads back its own.
+  ownerKey(): boolean {
+    return Boolean(this.deps.key) && !this.deps.key!.startsWith('tbr_');
+  }
+
+  // The backend's side of moving threads (src/moves.ts), once it has it.
+  movesBackend(): MovesBackend | undefined {
+    if (!this.running || !this.subscriber || (this.backendApiVersion ?? 0) < MOVES_API_VERSION) return undefined;
+    const key = this.deps.key;
+    const subscriber = this.subscriber;
+    return {
+      watch: (onMoves, onError) => subscriber.subscribe('moves:moves', { key, runnerId: this.runnerId }, (value) => onMoves(Array.isArray(value) ? (value as MoveRow[]) : []), onError),
+      call: (fn, args) => this.post(fn === 'moveChunks' ? 'query' : 'mutation', `moves:${fn}`, { key, ...args }),
+      upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream'),
+      download: (url) => moveDownload(url),
+    };
+  }
+
+  // Starting and cancelling a move: the main Mac's runner only.
+  async startMove(p: { threadId: string; to: string; cwd?: string; accountId?: string }): Promise<string> {
+    const r = (await this.backend('mutation', 'moves:startMove', { key: this.deps.key, ...p })) as { moveId: string };
+    return r.moveId;
+  }
+
+  async cancelMove(moveId: string): Promise<void> {
+    await this.backend('mutation', 'moves:cancelMove', { key: this.deps.key, moveId });
+  }
+
+  async fileRequest(p: { requestId: string; threadId: string; target: string; request: RunnerRequestInput }): Promise<void> {
+    this.mustBeOn();
+    await this.backend('mutation', 'relay:fileRequest', { key: this.deps.key, ...p });
+  }
+
+  async runnerRequest(requestId: string): Promise<RunnerRequestRow | null> {
+    this.mustBeOn();
+    return ((await this.backend('query', 'relay:runnerRequest', { key: this.deps.key, requestId })) as RunnerRequestRow | null) ?? null;
+  }
+
+  async decideRequest(p: { requestId: string; docId: string; state: 'claimed' | 'allowed' | 'pending' | 'denied'; result?: { runnerId: string; runnerName: string; threadId: string } }): Promise<void> {
+    this.mustBeOn();
+    await this.backend('mutation', 'relay:decideRequest', { key: this.deps.key, ...p });
+  }
+
+  async closeRequest(requestId: string): Promise<void> {
+    this.mustBeOn();
+    await this.backend('mutation', 'relay:closeRequest', { key: this.deps.key, requestId });
   }
 
   private mustBeOn(): void {
@@ -1458,7 +1967,9 @@ export class ConvexSync {
       this.bodies = this.bodies.filter((b) => !sent.has(b));
       this.bodyQueueChars = this.bodies.reduce((n, b) => n + rawChars(b), 0);
       for (const b of batch) {
-        if (left.has(`${b.threadId}:${b.seq}`)) this.bodyStats.unsent++;
+        // Left out as its thread id is closed: goes again with the retry.
+        if (left.has(`${b.threadId}:${b.seq}`) && this.closedIds.has(b.threadId)) this.closedBodies.push(b);
+        else if (left.has(`${b.threadId}:${b.seq}`)) this.bodyStats.unsent++;
         else if (b.withheld) this.bodyStats.withheld++;
         else this.bodyStats.bodies++;
       }
@@ -1476,7 +1987,7 @@ export class ConvexSync {
       const h = this.bodyCollector.head(id);
       if (h !== undefined) heads[id] = h;
     }
-    for (const b of this.bodies) {
+    for (const b of [...this.bodies, ...this.closedBodies]) {
       const from = (b.from ?? b.seq) - 1;
       if (heads[b.threadId] !== undefined && heads[b.threadId]! > from) heads[b.threadId] = from;
     }
@@ -1566,7 +2077,8 @@ export class ConvexSync {
     const url = (await this.post('mutation', 'sync:iconUploadUrl', { key: this.deps.key })) as string;
     const storageId = await this.upload(url, read.bytes, read.mediaType);
     const { mediaType, width, height } = read;
-    await this.post('mutation', 'sync:addHeldPicture', { key: this.deps.key, threadId, seq, index, storageId, mediaType, ...(width ? { width } : {}), ...(height ? { height } : {}) });
+    const r = await this.post('mutation', 'sync:addHeldPicture', { key: this.deps.key, threadId, seq, index, storageId, mediaType, ...(width ? { width } : {}), ...(height ? { height } : {}) });
+    if ((r as { later?: unknown } | null)?.later === true) throw new Error('That thread is being moved: try again in a moment.');
   }
 
   private async writeRows<T>(fn: string, field: string, rows: T[], idOf: (row: T) => string, extra: Record<string, unknown>): Promise<Set<string>> {
@@ -1602,6 +2114,12 @@ export class ConvexSync {
   // not attach), it's left out with a log line and the rest go on: false.
   // For now ("later": an allowance), it stays queued and pictures pause
   // until PICTURES_PAUSE_MS has passed; the rest of the flush goes on.
+  // An added picture's answer, for picture() above: later means it wasn't
+  // kept, as its thread id's old rows are still going, so it stays queued.
+  private pictureKept(r: unknown): void {
+    if ((r as { later?: unknown } | null)?.later === true) throw Object.assign(new Error('its thread is still being cleared'), { data: { kind: 'retryLater' } });
+  }
+
   private async picture(fn: string, what: string, send: () => Promise<void>): Promise<'sent' | 'dropped' | 'later'> {
     try {
       await send();
@@ -1625,7 +2143,57 @@ export class ConvexSync {
     return false;
   }
 
+  // Thread ids the backend said are closed this flush: a removed or moving
+  // thread's old rows are still going (convex/sync.ts clearThread), so what
+  // it left out of them goes again shortly, whatever went after it.
+  // What waits for the retry, held out of the ordinary flushes, which come
+  // every couple of seconds while anything's waiting: rows by id (as the
+  // thread is then, if it's still here), tool output (still holding back
+  // bodyHeads), and threads whose history goes again.
+  private closedIds = new Set<string>();
+  private closedRows = new Set<string>();
+  private closedBodies: RawBody[] = [];
+  private closedHistories = new Set<string>();
+  private closedTimerSet = false;
+  private closedRetryDue = false;
+
+  private retryClosedLater(): void {
+    if (this.closedTimerSet) return;
+    this.closedTimerSet = true;
+    this.deps.clock.setTimeout(() => {
+      this.closedTimerSet = false;
+      if (!this.running) return;
+      for (const id of this.closedRows) {
+        try {
+          this.mark(this.deps.runner.get(id), true);
+        } catch {
+          // Deleted meanwhile: nothing to write, and its removal is on its way.
+        }
+      }
+      this.closedRows.clear();
+      // Only a thread that's still here: writing one that's gone would bring its tool output back.
+      const here = (b: RawBody) => {
+        try {
+          return Boolean(this.deps.runner.get(b.threadId));
+        } catch {
+          return false;
+        }
+      };
+      this.bodies.push(...this.closedBodies.filter(here));
+      this.closedBodies = [];
+      this.bodyQueueChars = this.bodies.reduce((n, b) => n + rawChars(b), 0);
+      this.closedHistories.clear();
+      this.closedRetryDue = true;
+      this.scheduleFlush();
+    }, CLOSED_RETRY_MS);
+  }
+
   private noteSkipped(fn: string, r: unknown): string[] {
+    const closed = (r as { closed?: unknown } | null)?.closed;
+    if (Array.isArray(closed)) {
+      for (const id of closed) if (typeof id === 'string') this.closedIds.add(id);
+      if (closed.length) this.retryClosedLater();
+    }
     const skipped = (r as { skipped?: unknown } | null)?.skipped;
     if (!Array.isArray(skipped) || !skipped.length) return [];
     this.deps.log.warn('the backend left rows out, over what this runner\'s key may write', { fn, rows: skipped.slice(0, 20), count: skipped.length });
@@ -1663,15 +2231,18 @@ export class ConvexSync {
         this.held.delete(id);
         this.lastWrite.delete(id);
         this.heads.delete(id);
+        this.arrivedFrom.delete(id);
         this.noteSent();
-        this.pending.delete(id);
+        this.forgetCards(id);
         this.earliest.delete(id);
         this.nexts.delete(id);
+        for (const k of [...this.buttonRows.keys()]) if (k.startsWith(`${id} `)) this.buttonRows.delete(k);
         this.replyDue.delete(id);
         this.replyUp.delete(id);
         this.pendingReplyImages = this.pendingReplyImages.filter((i) => i.threadId !== id);
         this.bodyCollector.forget(id);
         this.bodies = this.bodies.filter((b) => b.threadId !== id);
+        this.closedBodies = this.closedBodies.filter((b) => b.threadId !== id);
         this.bodyQueueChars = this.bodies.reduce((n, b) => n + rawChars(b), 0);
         this.removed.add(id);
         this.scheduleFlush();
@@ -1747,41 +2318,183 @@ export class ConvexSync {
         this.scrubber.known.lookSoon(dir);
       }
     }
+    if (e.type === 'button.updated') {
+      this.onButton(threadId, e.button);
+      return;
+    }
+    if (e.type === 'plan.proposed') {
+      this.planSeqs.set(`${threadId} ${e.itemId}`, e.seq);
+      // Only the newest few are ever waited on.
+      if (this.planSeqs.size > 100) this.planSeqs.delete(this.planSeqs.keys().next().value!);
+    }
+    // What became of a plan, on its row (sent again, which the backend takes
+    // as a change to that row), so another Mac's relay draws its card as
+    // resolved rather than guessing from what came after (Codex's review,
+    // 12 Nov: a guess read a denied plan as gone ahead).
+    if (e.type === 'plan.resolved') {
+      const plan = this.planEvent(threadId, e.itemId, e.seq);
+      const row = plan && toMessageDoc(threadId, plan, this.scrubber.safeText);
+      if (row) {
+        this.messages.push({ ...row, planDecision: e.decision });
+        this.scheduleFlush();
+      }
+      return;
+    }
     const m = toMessageDoc(threadId, e, this.scrubber.safeText);
     if (m) {
       this.messages.push(this.woke.take(m, e));
       this.scheduleFlush();
       return;
     }
-    if (e.type === 'approval.requested') {
-      this.pending.set(threadId, { approvalId: e.approvalId, kind: 'approval', seq: e.seq, name: e.name, title: e.title, options: e.options, ...(inputSummary(e.input, this.scrubber.safeText) ? { inputSummary: inputSummary(e.input, this.scrubber.safeText) } : {}) });
+    if (!this.noteCard(threadId, e)) return;
+    try {
+      this.mark(this.deps.runner.get(threadId));
+      this.scheduleFlush();
+    } catch {
+      // Still on the release that handed over: its thread.updated comes
+      // after this event and marks the row then (cardChanged), as what it
+      // last said may be from before (idle, which would forget the card).
+      // Or gone between the event and now, when its row goes with it.
+    }
+  }
+
+  // A card the thread now waits on, or one that's been answered, onto what
+  // its row shows. False for an event that's neither.
+  private noteCard(threadId: string, e: PersistedEvent): boolean {
+    if (e.type === 'approval.requested' && e.name === START_CARD) {
+      // A request for a thread on another runner (cross-runner.ts) is
+      // answered only on the main Mac, whose runner starts it: the phone's
+      // card has no buttons and says so, as one too big for the row does.
+      this.addCard(threadId, { approvalId: e.approvalId, kind: 'approval', seq: e.seq, name: e.name, title: `${e.title} Answer it on the Mac.`, options: [] });
+    } else if (e.type === 'approval.requested') {
+      // One whose line can't show all it allows offers only Deny there,
+      // and says why; the runner refuses an allow from there anyway
+      // (Runner.respondApproval). An older phone draws the options it's given.
+      const summary = inputSummary(e.input, this.scrubber.safeText);
+      // Scrubbing can take out what a call does (`token="touch x"; eval
+      // "$token"`), so what the line is made from must go up as it is (Codex review).
+      const raw = summaryField(e.input);
+      const shownAsIs = raw === undefined || this.scrubber.safeText(raw) === raw;
+      const whole = shownAsIs && remoteCardShowsAll(e.name, e.input, this.threadCwd(threadId), e.title);
+      const planSeq = e.name === 'ExitPlanMode' && e.itemId ? this.planSeqs.get(`${threadId} ${e.itemId}`) : undefined;
+      this.addCard(threadId, {
+        approvalId: e.approvalId, kind: 'approval', seq: e.seq, name: e.name,
+        title: whole ? e.title : `${e.title}. ${REMOTE_ALLOW_REFUSED}`,
+        options: whole ? e.options : e.options.filter((o) => o !== 'allow' && o !== 'allowAlways'),
+        ...(summary ? { inputSummary: summary } : {}),
+        ...(planSeq !== undefined ? { planSeq } : {}),
+      });
     } else if (e.type === 'question.requested') {
-      this.pending.set(threadId, { approvalId: e.approvalId, kind: 'question', seq: e.seq, questions: e.questions });
+      this.addCard(threadId, { approvalId: e.approvalId, kind: 'question', seq: e.seq, questions: e.questions });
     } else if (e.type === 'secret.requested') {
       // forBackend drops it for a backend older than SECRETS_API_VERSION.
       const box = this.deps.secretBox;
-      if (!box) return;
+      if (!box) return false;
       let key: string;
       try {
         key = box.publicKey();
       } catch (err) {
         this.deps.log.warn('no key for secrets from the phone', { error: String(err) });
-        return;
+        return false;
       }
-      this.pending.set(threadId, { approvalId: e.approvalId, kind: 'secret', seq: e.seq, label: e.label, reason: e.reason, ...(e.placeholder ? { placeholder: e.placeholder } : {}), key });
+      this.addCard(threadId, { approvalId: e.approvalId, kind: 'secret', seq: e.seq, label: e.label, reason: e.reason, ...(e.placeholder ? { placeholder: e.placeholder } : {}), key });
     } else if (e.type === 'approval.resolved') {
-      if (this.pending.get(threadId)?.approvalId === e.approvalId) this.pending.delete(threadId);
-    } else return;
-    try {
-      this.mark(this.deps.runner.get(threadId));
-      this.scheduleFlush();
-    } catch {
-      // The thread went between the event and now; its row goes with it.
+      this.closeCard(threadId, e.approvalId);
+    } else return false;
+    this.cardChanged.add(threadId);
+    return true;
+  }
+
+  // The cards still open on a draining runner's threads after a handover
+  // (handover.ts, Peers.openCards), read while this sync listened but held
+  // its writes (start's hold). Their requests came before this runner was
+  // listening, so without this its first write of each row leaves the card
+  // off: the thread sits in the inbox needing Mike, and the phone and the
+  // main Mac have nothing to answer (13 Nov, a cloud runner's request to
+  // start a thread on the main Mac). A card already here from the live
+  // events, or answered since, is left as it is. Every thread read is
+  // marked, with what the draining runner says of it now, so a row still
+  // showing a card answered before the handover loses it.
+  seedCards(found: { thread: ThreadSummary; events: PersistedEvent[] }[]): void {
+    for (const { thread, events } of found) {
+      // One a draining runner answered in a shape not known here is skipped,
+      // not the rest with it (Daybreak 122).
+      if (!Array.isArray(events)) continue;
+      let added = false;
+      for (const e of [...events].sort((a, b) => a.seq - b.seq)) {
+        if (e.type === 'approval.resolved' || !('approvalId' in e)) continue;
+        const shown = [this.pending.get(thread.id), ...(this.cardsBehind.get(thread.id) ?? [])].some((c) => c?.approvalId === e.approvalId);
+        if (!shown && !this.closedCards.has(e.approvalId)) added = this.noteCard(thread.id, e) || added;
+      }
+      // Older than one that came live meanwhile: behind it, as if they'd
+      // all come live (the newest on the row, the rest in order behind).
+      if (added) {
+        const all = [...(this.cardsBehind.get(thread.id) ?? []), this.pending.get(thread.id)].filter((c): c is PendingApproval => c !== undefined).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+        this.pending.set(thread.id, all.pop()!);
+        if (all.length) this.cardsBehind.set(thread.id, all);
+        else this.cardsBehind.delete(thread.id);
+      }
+      this.cardChanged.add(thread.id);
+      this.mark(thread);
     }
+    this.scheduleFlush();
+  }
+
+  // While a handover's cards are read (main.ts): listening, but nothing
+  // written, so no row goes up without its card first.
+  release(): void {
+    if (!this.holding) return;
+    this.holding = false;
+    this.scheduleFlush();
+  }
+
+  private addCard(threadId: string, card: PendingApproval): void {
+    const shown = this.pending.get(threadId);
+    if (shown) this.cardsBehind.set(threadId, [...(this.cardsBehind.get(threadId) ?? []), shown]);
+    this.pending.set(threadId, card);
+  }
+
+  // The thread's card with this one's approvalId, shown or waiting behind
+  // another, now as `card` says.
+  private replaceCard(threadId: string, card: PendingApproval): void {
+    if (this.pending.get(threadId)?.approvalId === card.approvalId) this.pending.set(threadId, card);
+    const behind = this.cardsBehind.get(threadId);
+    if (behind?.some((c) => c.approvalId === card.approvalId)) this.cardsBehind.set(threadId, behind.map((c) => (c.approvalId === card.approvalId ? card : c)));
+  }
+
+  private closeCard(threadId: string, approvalId: string): void {
+    // For seedCards: one answered while a handover read the draining
+    // runner's log mustn't come back open. A few hundred at most.
+    this.closedCards.add(approvalId);
+    if (this.closedCards.size > 500) this.closedCards.delete(this.closedCards.values().next().value!);
+    const behind = (this.cardsBehind.get(threadId) ?? []).filter((c) => c.approvalId !== approvalId);
+    if (this.pending.get(threadId)?.approvalId === approvalId) {
+      const next = behind.pop();
+      if (next) this.pending.set(threadId, next);
+      else this.pending.delete(threadId);
+    }
+    if (behind.length) this.cardsBehind.set(threadId, behind);
+    else this.cardsBehind.delete(threadId);
+  }
+
+  private forgetCards(threadId: string): void {
+    this.pending.delete(threadId);
+    this.cardsBehind.delete(threadId);
   }
 
   // Only a change the phone would see makes a write.
+  // The thread's folder, for whether a card's line shows all of it.
+  private threadCwd(threadId: string): string | undefined {
+    try {
+      return this.deps.runner.get(threadId).cwd;
+    } catch {
+      return undefined;
+    }
+  }
+
   private mark(t: ThreadSummary, now_ = false): void {
+    if (this.cardChanged.delete(t.id)) now_ = true;
+    this.missing.delete(t.id);
     if (this.removedFromFile.delete(t.id)) {
       this.removed.delete(t.id);
       this.removing.delete(t.id);
@@ -1789,20 +2502,23 @@ export class ConvexSync {
     // settled() looks at every thread, as they are by then. Not a new one: its
     // row has to go up before it needs Mike, or no push ever fires for it (a
     // push is needsYou going from false to true on a row that's there).
-    if (this.settling && !now_ && this.sent.has(t.id)) return;
+    // Nor one ever shared: a stop or a new link mustn't wait behind the
+    // settle while the thread's new messages go up (linkSent).
+    if (this.settling && !now_ && this.sent.has(t.id) && !t.share && !this.linkSent.has(t.id)) return;
     // Its folder's .env files are what a thread's words are likely to quote.
     if (!t.archivedAt) this.scrubber.known.noteFolder(t.cwd);
     // A thread that isn't waiting any more lost its approval some other
     // way (the turn ended, the runner restarted); the row mustn't keep it.
-    if (t.status === 'idle' || t.status === 'error' || t.status === 'stopped') this.pending.delete(t.id);
+    if (t.status === 'idle' || t.status === 'error' || t.status === 'stopped') this.forgetCards(t.id);
     this.noteShared(t);
-    const doc = toThreadDoc(t, this.runnerId, this.deps.clock.now(), this.pending.get(t.id), this.earliestSeq(t), this.nextSteps(t));
+    const end = this.lastEnd(t);
+    const doc = toThreadDoc(t, this.runnerId, this.deps.clock.now(), this.pending.get(t.id), this.earliestSeq(t), t.needs === 'nothing' ? end?.next : undefined, this.scrubber.safeText, end?.review, end?.turn);
     const now = this.deps.clock.now();
     // Against the row as this backend took it: `sent` holds that, without
     // the fields an older one doesn't know, which would otherwise make every
     // summary of a thread with one look new.
     const row = forBackend(doc, this.backendApiVersion ?? 0, now);
-    if ((this.writing.get(t.id) ?? this.sent.get(t.id)) === digest(JSON.stringify(row))) {
+    if ((this.writing.get(t.id)?.digest ?? this.sent.get(t.id)) === digest(JSON.stringify(row))) {
       this.dirty.delete(t.id);
       this.held.delete(t.id);
       return;
@@ -1824,11 +2540,128 @@ export class ConvexSync {
     this.settleTimer?.cancel();
     this.settleTimer = undefined;
     this.settling = false;
+    // A row the file says the mirror has, for a thread that isn't here (or
+    // finishing on the release before): deleted while this runner wasn't
+    // listening, as with sync turned off. A start from the file skips the
+    // prune a full write does, so it goes now (Daybreak, 6 Nov: a shared
+    // thread deleted with sync off stayed public).
+    const here = new Set(this.deps.runner.list(ALL).map((t) => t.id));
+    for (const id of [...this.sent.keys()]) if (!here.has(id) && !this.deps.elsewhere?.(id)) this.dropRow(id);
     for (const t of this.deps.runner.list(ALL)) this.mark(t);
     this.scheduleFlush();
   }
 
+  // Takes a row out of the mirror that no thread here has, once it has been
+  // missing for MISSING_GRACE_MS and still is: then removed with the next
+  // flush (and kept in the file till it is), unless the thread turns up after
+  // all (mark), when it's written again in full, history and all.
+  private dropRow(threadId: string): void {
+    if (!this.missing.has(threadId)) this.missing.set(threadId, this.deps.clock.now());
+    this.armMissing();
+  }
+
+  private armMissing(): void {
+    if (this.missingTimer || !this.missing.size || !this.running) return;
+    const due = Math.min(...this.missing.values()) + MISSING_GRACE_MS;
+    this.missingTimer = this.deps.clock.setTimeout(() => {
+      this.missingTimer = undefined;
+      this.confirmMissing();
+      this.armMissing();
+    }, Math.max(0, due - this.deps.clock.now()));
+  }
+
+  private confirmMissing(): void {
+    const now = this.deps.clock.now();
+    const here = new Set(this.deps.runner.list(ALL).map((t) => t.id));
+    for (const [id, since] of [...this.missing]) {
+      if (here.has(id) || this.deps.elsewhere?.(id)) {
+        this.missing.delete(id);
+        continue;
+      }
+      if (now - since < MISSING_GRACE_MS) continue;
+      this.missing.delete(id);
+      this.removed.add(id);
+      this.removedFromFile.add(id);
+      this.sent.delete(id);
+      this.heads.delete(id);
+      this.lastWrite.delete(id);
+      this.noteSent();
+    }
+    this.scheduleFlush();
+  }
+
+  // The mirror's rows shared by link, against this runner's threads: one that
+  // isn't here goes, and one here that isn't shared is written again, so
+  // anyone with its slug stops being able to read it whatever went wrong
+  // with the write that stopped it.
+  private async reconcileShares(key: string | undefined): Promise<void> {
+    const ids = await this.post('query', 'sync:sharedThreads', { key, runnerId: this.runnerId });
+    this.sharesDue = false;
+    this.sharesCheckedAt = this.deps.clock.now();
+    for (const id of Array.isArray(ids) ? ids : []) {
+      if (typeof id !== 'string' || this.deps.elsewhere?.(id)) continue;
+      let t: ThreadSummary | undefined;
+      try {
+        t = this.deps.runner.get(id);
+      } catch {
+        t = undefined;
+      }
+      if (!t) {
+        this.dropRow(id);
+        continue;
+      }
+      if (t.share?.access === 'link') continue;
+      this.sent.delete(id);
+      this.lastWrite.delete(id);
+      this.mark(t, true);
+    }
+  }
+
+  // A row carrying a link is on its way: from now the mirror may have that
+  // link (or the one it had), whatever the answer says later, so a stop
+  // straight after holds the thread's messages back even before it's
+  // answered (Codex's review, 8 Nov: a page asked for meanwhile went).
+  private linkOnItsWay(row: ThreadDoc): void {
+    if (row.share?.access !== 'link') return;
+    const was = this.linkSent.get(row.threadId);
+    if (was === undefined) this.linkSent.set(row.threadId, row.share.slug);
+    else if (was !== row.share.slug) this.linkSent.set(row.threadId, LINK_UNKNOWN);
+  }
+
+  // A write of this row may have landed: if it carried a link, or the row
+  // had one, which link the mirror has isn't known till the next write.
+  private linkUnsure(threadId: string, row?: { share?: { access: string } }): void {
+    if (row?.share?.access === 'link' || this.linkSent.has(threadId)) this.linkSent.set(threadId, LINK_UNKNOWN);
+  }
+
+  // The mirror's row shared by a link this thread isn't shared by here (or
+  // may be): its messages wait. One that isn't here any more waits too, for
+  // its row's removal.
+  private rowBehind(threadId: string): boolean {
+    const was = this.linkSent.get(threadId);
+    if (was === undefined) return false;
+    let t: ThreadSummary;
+    try {
+      t = this.deps.runner.get(threadId);
+    } catch {
+      return true;
+    }
+    return !(t.share?.access === 'link' && t.share.slug === was);
+  }
+
+  private sharesCheckDue(): boolean {
+    return this.sharesDue && !this.settling && (this.backendApiVersion ?? 0) >= SHARED_THREADS_API_VERSION;
+  }
+
   private recordSent(row: ThreadDoc): void {
+    // Written, so the mirror's row has this link (or none): replace() takes
+    // out a share the row leaves out.
+    if (row.share?.access === 'link') this.linkSent.set(row.threadId, row.share.slug);
+    else this.linkSent.delete(row.threadId);
+    if (this.heldForRow.has(row.threadId) && !this.rowBehind(row.threadId)) {
+      this.heldForRow.delete(row.threadId);
+      this.historiesDue = true;
+    }
     this.sent.set(row.threadId, digest(JSON.stringify(row)));
     this.lastWrite.set(row.threadId, { at: this.deps.clock.now(), steady: steadyDigest(row) });
     this.noteSent();
@@ -1867,6 +2700,10 @@ export class ConvexSync {
     this.heads = new Map(Object.entries(c.heads));
     // One that's here after all (handed back) isn't gone.
     const here = new Set(this.deps.runner.list(ALL).map((t) => t.id));
+    // Peers connect before the sync starts (main.ts), so the kept ones are
+    // known by now.
+    this.arrivedFrom.clear();
+    for (const [id, seq] of this.heads) if (!here.has(id) && this.deps.elsewhere?.(id)) this.arrivedFrom.set(id, seq);
     for (const id of c.removed ?? []) {
       if (here.has(id)) continue;
       this.removed.add(id);
@@ -1900,6 +2737,7 @@ export class ConvexSync {
     this.cacheChanged = false;
     this.sent.clear();
     this.heads.clear();
+    this.arrivedFrom.clear();
     this.lastWrite.clear();
     this.projectsSent = undefined;
     this.accountsSent = undefined;
@@ -1937,7 +2775,10 @@ export class ConvexSync {
         ...(this.backendApiVersion !== undefined ? { apiVersion: this.backendApiVersion } : {}),
         at: this.fullAt,
         threads: Object.fromEntries(this.sent),
-        heads: Object.fromEntries(this.heads),
+        // A thread still to come across keeps the head from before the
+        // handover's gap, or a restart before it came would lose the gap
+        // (Codex's review): its live messages since go again with it.
+        heads: Object.fromEntries([...this.heads].map(([id, seq]) => [id, Math.min(seq, this.arrivedFrom.get(id) ?? seq)])),
         ...(this.removed.size || this.removing.size ? { removed: [...new Set([...this.removed, ...this.removing])] } : {}),
         ...(this.projectsSent ? { projects: Object.fromEntries(this.projectsSent) } : {}),
         ...(this.accountsSent ? { accounts: Object.fromEntries(this.accountsSent) } : {}),
@@ -1954,26 +2795,64 @@ export class ConvexSync {
   // row still waiting for the next flush (SYNC_COALESCE_MS) reads to it as
   // a deleted thread. If this write fails, the next flush tries again.
   private async writeRowNow(threadId: string): Promise<void> {
+    const me = Symbol('writeRowNow');
+    let failed = false;
+    let row: ThreadDoc | undefined;
     const done = await this.rowTurn();
     try {
       this.mark(this.deps.runner.get(threadId), true);
       const doc = this.dirty.get(threadId);
       if (!doc) return;
-      const row = forBackend(doc, this.backendApiVersion ?? 0, this.deps.clock.now());
+      row = forBackend(doc, this.backendApiVersion ?? 0, this.deps.clock.now());
       // As a flush's batch is: a change while it's on its way is weighed
       // against this row, not the one before, or one back to that (a share
       // stopped again at once) was dropped as nothing new.
-      this.writing.set(threadId, digest(JSON.stringify(row)));
-      await this.post('mutation', 'sync:upsertThreads', { key: this.deps.key, threads: [row] });
+      this.writing.set(threadId, { digest: digest(JSON.stringify(row)), by: me });
+      this.linkOnItsWay(row);
+      const left = this.noteSkipped('sync:upsertThreads', await this.post('mutation', 'sync:upsertThreads', { key: this.deps.key, threads: [row] }));
+      // Left out (over what a runner key may write, its id's rows still
+      // going): not written, so not what the mirror has (linkSent stays as
+      // it was, and the thread's messages keep waiting if it's behind).
+      // Codex's review, 8 Nov: a Stop sharing left out let messages through.
+      if (left.includes(threadId)) {
+        this.sent.delete(threadId);
+        this.lastWrite.delete(threadId);
+        this.noteSent();
+        return;
+      }
       this.recordSent(row);
       if (this.dirty.get(threadId) === doc) this.dirty.delete(threadId);
       this.written++;
+      if (this.historiesDue) this.scheduleFlush();
     } catch (e) {
+      // It may have landed all the same (an answer lost on the way back), so
+      // what the mirror has is no longer known: the next mark writes, even a
+      // change back to what was sent before (Stop sharing after a link).
+      this.sent.delete(threadId);
+      this.lastWrite.delete(threadId);
+      this.linkUnsure(threadId, row);
+      failed = true;
       this.deps.log.debug('new thread row not written yet', { threadId, error: String(e) });
     } finally {
-      this.writing.delete(threadId);
+      this.doneWriting(threadId, me);
       done();
     }
+    // A change marked while it was on its way was weighed against it and may
+    // have been dropped as the same: the thread as it is now goes with the
+    // next flush (Codex's review, 7 Nov: Stop sharing from the phone failing
+    // while a progress update came in left the link up).
+    if (failed) {
+      try {
+        this.mark(this.deps.runner.get(threadId), true);
+      } catch {
+        // Gone meanwhile: its removal is queued.
+      }
+      this.scheduleFlush();
+    }
+  }
+
+  private doneWriting(threadId: string, by: symbol): void {
+    if (this.writing.get(threadId)?.by === by) this.writing.delete(threadId);
   }
 
   /** Waits for the threads-row writer before this one; call what it returns when done (twice is fine). */
@@ -2004,20 +2883,53 @@ export class ConvexSync {
     }
   }
 
-  // A finished turn's suggested follow-ups (end_turn's `next`), for the
-  // phone's done card: only while the thread is idle on a turn that said
-  // it needs nothing, read from the end of its log once per lastSeq.
-  private nextSteps(t: ThreadSummary): string[] | undefined {
-    if (t.status !== 'idle' || t.needs !== 'nothing' || t.archivedAt) return undefined;
+  // A plan's plan.proposed, by its itemId: from planSeqs, or looked for in
+  // the events before its resolution (planSeqs keeps only the newest, and
+  // not across a restart), a page at a time, up to PLAN_LOOKBACK events.
+  private planEvent(threadId: string, itemId: string, before: number): PersistedEvent | undefined {
+    try {
+      const seq = this.planSeqs.get(`${threadId} ${itemId}`);
+      if (seq !== undefined) {
+        const found = this.deps.runner.events(threadId, { afterSeq: seq - 1, limit: 1 }).events[0];
+        if (found?.type === 'plan.proposed' && found.itemId === itemId) return found;
+      }
+      let until = before;
+      for (let read = 0; read < PLAN_LOOKBACK && until > 1; ) {
+        const { events } = this.deps.runner.events(threadId, { beforeSeq: until, limit: 500 });
+        if (!events.length) break;
+        const found = events.findLast((p) => p.type === 'plan.proposed' && p.itemId === itemId);
+        if (found) return found;
+        read += events.length;
+        if (events[0]!.seq >= until) break;
+        until = events[0]!.seq;
+      }
+    } catch {
+      // Not found: the row stays as it was.
+    }
+    return undefined;
+  }
+
+  // What the last turn ended with, while it's the last word (the thread is
+  // idle, not archived, nothing sent since): its suggested follow-ups
+  // (end_turn's `next`, for the phone's done card, sent only on a turn that
+  // needs nothing) and another lab's review ledger (for another Mac's relay).
+  // Read from the end of its log once per lastSeq.
+  private lastEnd(t: ThreadSummary): { next?: string[]; review?: LabReviewLedger; turn?: string } | undefined {
+    if (t.status !== 'idle' || t.archivedAt) return undefined;
     const known = this.nexts.get(t.id);
-    if (known && known.lastSeq === t.lastSeq) return known.next;
+    if (known && known.lastSeq === t.lastSeq) return known;
     let next: string[] | undefined;
+    let review: LabReviewLedger | undefined;
+    let turn: string | undefined;
     try {
       const { events } = this.deps.runner.events(t.id, { beforeSeq: t.lastSeq + 1, limit: 20 });
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i]!;
         if (e.type === 'turn.completed') {
           if (e.next?.length) next = e.next;
+          if (e.review) review = e.review;
+          // As message rows name it (toMessageDoc).
+          if (e.turnId) turn = e.turnId.slice(0, 8);
           break;
         }
         // A message after the turn means it's no longer the last word.
@@ -2026,8 +2938,9 @@ export class ConvexSync {
     } catch {
       return undefined;
     }
-    this.nexts.set(t.id, { lastSeq: t.lastSeq, next });
-    return next;
+    const end = { lastSeq: t.lastSeq, next, review, turn };
+    this.nexts.set(t.id, end);
+    return end;
   }
 
   // The seq of the thread's first text message, read once from the start
@@ -2165,11 +3078,11 @@ export class ConvexSync {
   }
 
   private scheduleFlush(): void {
-    if (!this.running || this.flushTimer) return;
+    if (!this.running || this.flushTimer || this.holding) return;
     // Project pictures waiting (picturesDue) count too: one an upload
     // allowance held back goes once its pause is over, idle or not.
     const picturesWaiting = this.picturesDue && (this.backendApiVersion ?? 0) >= ICONS_API_VERSION && !this.picturesPaused();
-    if (!picturesWaiting && !this.bodies.length && !this.dirty.size && !this.removed.size && !this.messages.length && !this.dirtyLists.size && !this.full && !this.catchUpDue && !this.imagesDue.size && !this.imagesDrop.size && !this.pendingImages.length && !this.replyDue.size && !this.pendingReplyImages.length) return;
+    if (!picturesWaiting && !this.closedRetryDue && !this.bodies.length && !this.dirty.size && !this.removed.size && !this.messages.length && !this.dirtyLists.size && !this.full && !this.catchUpDue && !this.imagesDue.size && !this.imagesDrop.size && !this.pendingImages.length && !this.replyDue.size && !this.pendingReplyImages.length && !this.historiesDue && !this.sharesCheckDue()) return;
     const now = this.deps.clock.now();
     let delay = Math.max(0, this.lastFlushAt + SYNC_COALESCE_MS - now);
     if (this.retryAt !== undefined) delay = Math.max(delay, this.retryAt - now);
@@ -2182,9 +3095,14 @@ export class ConvexSync {
   private async flush(): Promise<void> {
     if (this.flushing || !this.running) return;
     this.flushing = true;
+    const me = Symbol('flush');
+    // The rows of a batch on its way when it failed: they may have landed.
+    let unsure: string[] = [];
     // Before taking the rows, so none is older than one writeRowNow wrote.
     const rowsDone = await this.rowTurn();
     this.lastFlushAt = this.deps.clock.now();
+    this.closedRetryDue = false;
+    this.closedIds.clear();
     const docs = [...this.dirty.values()];
     // Not while settling: a thread the file says went may yet come across.
     this.removing = new Set(this.settling ? [] : this.removed);
@@ -2194,6 +3112,7 @@ export class ConvexSync {
     if (!this.settling) this.removed.clear();
     this.dirtyLists.clear();
     const key = this.deps.key;
+    const removedNow = new Set<string>();
     try {
       // What was written is what's remembered as sent, so a row whose
       // share or woke was held back from an older backend goes again once
@@ -2201,16 +3120,23 @@ export class ConvexSync {
       const v = this.backendApiVersion ?? 0;
       for (let i = 0; i < docs.length; i += SYNC_BATCH) {
         const batch = docs.slice(i, i + SYNC_BATCH).map((d) => forBackend(d, v, this.deps.clock.now()));
-        for (const d of batch) this.writing.set(d.threadId, digest(JSON.stringify(d)));
+        for (const d of batch) {
+          this.writing.set(d.threadId, { digest: digest(JSON.stringify(d)), by: me });
+          this.linkOnItsWay(d);
+        }
+        unsure = batch.map((d) => d.threadId);
         const left = await this.writeRows('sync:upsertThreads', 'threads', batch, (d) => d.threadId, { key });
+        unsure = [];
         // A row left out isn't remembered as sent (nor in the cache kept
         // across starts), so its next change, or the next start, tries it again.
         for (const d of batch) {
-          this.writing.delete(d.threadId);
+          this.doneWriting(d.threadId, me);
           if (!left.has(d.threadId)) this.recordSent(d);
           else {
             this.sent.delete(d.threadId);
             this.lastWrite.delete(d.threadId);
+            // Its id's old rows still going: tried again shortly, not only on its next change.
+            if (this.closedIds.has(d.threadId)) this.closedRows.add(d.threadId);
             this.noteSent();
           }
         }
@@ -2221,8 +3147,13 @@ export class ConvexSync {
         const removed = [...this.removing];
         await this.post('mutation', 'sync:removeThreads', { key, threadIds: removed });
         for (const id of removed) {
+          removedNow.add(id);
           this.removing.delete(id);
           this.removedFromFile.delete(id);
+          // Its messages went with it: one that turns up again gets its whole history.
+          this.filledThreads().delete(id);
+          this.linkSent.delete(id);
+          this.heldForRow.delete(id);
         }
         this.noteSent();
       }
@@ -2254,7 +3185,8 @@ export class ConvexSync {
       }
       if (this.picturesDue && (this.backendApiVersion ?? 0) >= ICONS_API_VERSION) await this.sendPictures();
       if (this.full) {
-        const keep = this.deps.runner.list(ALL).map((t) => t.id);
+        // And those finishing on the release before: their rows aren't stale.
+        const keep = [...new Set([...this.deps.runner.list(ALL).map((t) => t.id), ...(this.deps.elsewhereIds?.() ?? [])])];
         await this.post('mutation', 'sync:prune', { key, runnerId: this.runnerId, keep });
         messages.unshift(...(await this.catchUp()));
         this.full = false;
@@ -2264,17 +3196,36 @@ export class ConvexSync {
         messages.unshift(...this.catchUpFromHeads());
         this.catchUpDue = false;
       }
+      const arrived = this.arrivedFrom.size ? this.catchUpArrived() : { docs: [], ids: [] };
+      messages.unshift(...arrived.docs);
+      // What it finds is written with the next flush (scheduleFlush, below).
+      if (this.sharesCheckDue()) await this.reconcileShares(key);
+      this.historiesDue = false;
       const { docs: history, threadIds: filling } = this.histories();
-      // A new thread's first messages are both live and its history: once each.
-      const seen = new Set<string>();
+      // A new thread's first messages are both live and its history: once
+      // each. A plan's row sent again with its decision in the same flush as
+      // the row itself gives the one kept its decision (Codex's review, 12
+      // Nov: kept first, the decision was lost and the plan waited for ever).
+      const seen = new Map<string, MessageDoc>();
       messages = [...history, ...messages].filter((m) => {
         const k = `${m.threadId}:${m.seq}`;
-        if (seen.has(k)) return false;
-        seen.add(k);
+        const kept = seen.get(k);
+        if (kept) {
+          if (m.planDecision) kept.planDecision = m.planDecision;
+          return false;
+        }
+        seen.set(k, m);
         return true;
       });
       const notFilled = await this.appendMessages(messages);
+      // Their gap is up: until now a failed write (and a restart before the
+      // retry) still needed the head from before it (Codex's review).
+      for (const id of arrived.ids) if (!notFilled.has(id)) this.arrivedFrom.delete(id);
       this.markFilled(filling.filter((id) => !notFilled.has(id)));
+      // A message left out of a closed id: its whole history goes again once
+      // it opens (histories()), as messages after it may have gone up, and
+      // catching up from the newest would never fill the gap.
+      this.markUnfilled([...notFilled].filter((id) => this.closedIds.has(id)));
       if (v >= SHARE_API_VERSION) await this.sendShareImages();
       if (v >= REPLY_IMAGES_API_VERSION) await this.sendReplyImages();
       await this.sendBodies(v);
@@ -2292,12 +3243,22 @@ export class ConvexSync {
       // Not written after all: what's due is the thread as it is now, which may
       // have moved on from what failed, or back to what the mirror has. A thread
       // not here any more keeps its row as it was, for the retry.
-      this.writing.clear();
+      // Only this flush's: another writer's may be on its way (above).
+      for (const d of docs) this.doneWriting(d.threadId, me);
+      // A batch whose write failed may have landed all the same, so what the
+      // mirror has of those is no longer known: each is written again as it
+      // is now, even if that's back to what was sent before.
+      for (const id of unsure) {
+        this.sent.delete(id);
+        this.lastWrite.delete(id);
+        this.linkUnsure(id, docs.find((d) => d.threadId === id));
+      }
       for (const d of docs) {
         try {
           this.mark(this.deps.runner.get(d.threadId), true);
         } catch {
-          if (!this.dirty.has(d.threadId) && this.sent.get(d.threadId) !== digest(JSON.stringify(forBackend(d, this.backendApiVersion ?? 0, this.deps.clock.now())))) this.dirty.set(d.threadId, d);
+          // Not one this flush took off the backend, or the retry would put it back.
+          if (!removedNow.has(d.threadId) && !this.dirty.has(d.threadId) && this.sent.get(d.threadId) !== digest(JSON.stringify(forBackend(d, this.backendApiVersion ?? 0, this.deps.clock.now())))) this.dirty.set(d.threadId, d);
         }
       }
       for (const id of this.removing) this.removed.add(id);
@@ -2412,7 +3373,7 @@ export class ConvexSync {
             const { threadId, seq, path: file_, src } = img;
             const width = file.width ?? img.width;
             const height = file.height ?? img.height;
-            await this.post('mutation', 'sync:addShareImage', { key, threadId, seq, path: file_, ...(src ? { src } : {}), storageId, mediaType, ...(width ? { width } : {}), ...(height ? { height } : {}) });
+            this.pictureKept(await this.post('mutation', 'sync:addShareImage', { key, threadId, seq, path: file_, ...(src ? { src } : {}), storageId, mediaType, ...(width ? { width } : {}), ...(height ? { height } : {}) }));
           });
           // Still queued (this one stays first), for after the pause.
           if (sent === 'later') return;
@@ -2483,7 +3444,7 @@ export class ConvexSync {
             const url = (await this.post('mutation', 'sync:iconUploadUrl', { key })) as string;
             const storageId = await this.upload(url, read.bytes, read.mediaType);
             const { mediaType, width, height } = read;
-            await this.post('mutation', 'sync:addReplyImage', { key, threadId, seq, path: file, ...(src ? { src } : {}), ...(pinned ? { pinned } : {}), storageId, mediaType, ...(width ? { width } : {}), ...(height ? { height } : {}) });
+            this.pictureKept(await this.post('mutation', 'sync:addReplyImage', { key, threadId, seq, path: file, ...(src ? { src } : {}), ...(pinned ? { pinned } : {}), storageId, mediaType, ...(width ? { width } : {}), ...(height ? { height } : {}) }));
           });
           if (sent === 'later') return;
         }
@@ -2525,17 +3486,123 @@ export class ConvexSync {
     return out;
   }
 
+  // An assistant row with the buttons its text links, in the order it links
+  // them. An id the thread has no button for is left off: the apps draw that
+  // link as its title.
+  private withButtons(m: MessageDoc): MessageDoc {
+    if (m.role !== 'assistant' || !this.deps.runner.buttons || !m.text.includes('](button:')) return m;
+    const ids = linkedButtonIds(m.text);
+    if (!ids.length) return m;
+    let all: ReplyButton[];
+    try {
+      all = this.deps.runner.buttons(m.threadId);
+    } catch {
+      return m;
+    }
+    // Only ones that start or send: a Run from a card's command (taken out
+    // 14 Nov 2026) can still be in an older thread's list, and does nothing.
+    const buttons = ids.map((id) => all.find((b) => b.id === id)).filter((b): b is ReplyButton => Boolean(b?.start || b?.send)).map(messageButton);
+    const { buttons: _old, wokeBy: _w, pagedAt: _p, ...plain } = m;
+    for (const b of buttons) this.rememberButtonRow(`${m.threadId} ${b.id}`, plain);
+    return buttons.length ? { ...m, buttons } : m;
+  }
+
+  private rememberButtonRow(k: string, m: MessageDoc): void {
+    this.buttonRows.delete(k);
+    this.buttonRows.set(k, m);
+    while (this.buttonRows.size > BUTTON_ROWS) this.buttonRows.delete(this.buttonRows.keys().next().value!);
+  }
+
+  // A button pressed (or failed): the row that links it goes up again with
+  // its new state. Made, it has nothing to change, as the reply that links it
+  // comes after. A row from before this start is looked for in the thread's
+  // recent events, as a daily brief's buttons are pressed hours later.
+  private onButton(threadId: string, b: ReplyButton): void {
+    if (!b.pressed && !b.failed) return;
+    if ((this.backendApiVersion ?? 0) < BUTTONS_API_VERSION) return;
+    const k = `${threadId} ${b.id}`;
+    let row = this.buttonRows.get(k);
+    if (!row) {
+      row = this.findButtonRow(threadId, b.id);
+      if (!row) return;
+    }
+    this.messages.push(row);
+    this.scheduleFlush();
+  }
+
+  private findButtonRow(threadId: string, buttonId: string): MessageDoc | undefined {
+    const link = `](button:${buttonId})`;
+    let before: number | undefined;
+    let read = 0;
+    const cuts = this.deps.runner.cuts?.(threadId) ?? [];
+    while (read < BUTTON_SCAN_EVENTS) {
+      let events: PersistedEvent[];
+      try {
+        events = this.deps.runner.events(threadId, { ...(before !== undefined ? { beforeSeq: before } : {}), limit: 500 }).events;
+      } catch {
+        return undefined;
+      }
+      if (!events.length) return undefined;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i]!;
+        if (e.type !== 'assistant.text' || !e.text.includes(link) || cuts.some((c) => e.seq >= c.from && e.seq <= c.to)) continue;
+        return toMessageDoc(threadId, e, this.scrubber.safeText);
+      }
+      read += events.length;
+      const first = events[0]!.seq;
+      if (before !== undefined && first >= before) return undefined;
+      before = first;
+      if (first <= 1) return undefined;
+    }
+    return undefined;
+  }
+
   // The threads with a message left out, so their history isn't counted as up.
   private async appendMessages(all: MessageDoc[]): Promise<Set<string>> {
     const notFilled = new Set<string>();
+    // None for a thread whose row is still shared by a link it isn't any
+    // more (rowBehind), whichever way they came (a flush, a phone's page of
+    // earlier ones): its whole history goes once the row is up.
+    const behind = new Set<string>();
+    all = all.filter((m) => {
+      if (behind.has(m.threadId) || this.rowBehind(m.threadId)) {
+        behind.add(m.threadId);
+        return false;
+      }
+      return true;
+    });
+    if (behind.size) {
+      this.holdForRow([...behind]);
+      for (const id of behind) notFilled.add(id);
+    }
     // A backend from before API 2 can't take tool rows; it's deployed before
     // the runner, so this only matters when that deploy was skipped.
     const v = this.backendApiVersion;
     let messages = v !== undefined && v < 2 ? all.filter((m) => m.role !== 'tool') : all;
+    // Nor a login's note before API 78: the validator refuses the role, and
+    // the whole batch with it.
+    // Kept for when it does (sawBackend): the rows after it go up meanwhile
+    // and take the thread's head past it, so nothing else would send it
+    // again (Codex's review, 13 Nov).
+    if (v === undefined || v < LOGIN_NOTES_API_VERSION) {
+      const notes = messages.filter((m) => m.role === 'note');
+      if (notes.length) {
+        this.heldNotes.push(...notes);
+        if (this.heldNotes.length > HELD_NOTES) this.heldNotes.splice(0, this.heldNotes.length - HELD_NOTES);
+        messages = messages.filter((m) => m.role !== 'note');
+      }
+    }
     // Before API 14 the validator has no `summary`; the bullets go as text.
     if (v === undefined || v < ASKS_API_VERSION) messages = messages.map((m) => (m.summary ? (({ summary, ...rest }) => rest)(m) : m));
     if (v === undefined || v < TURNS_API_VERSION) messages = messages.map((m) => (m.turn ? (({ turn, ...rest }) => rest)(m) : m));
     if (v === undefined || v < WOKE_BY_API_VERSION) messages = messages.map((m) => (m.wokeBy ? (({ wokeBy, ...rest }) => rest)(m) : m));
+    // Before API 72 a plan goes as an ordinary reply, still readable whole.
+    if (v === undefined || v < PLAN_API_VERSION) messages = messages.map((m) => (m.plan ? (({ plan, ...rest }) => rest)(m) : m));
+    // Before API 76 a plan's row says nothing of what became of it.
+    if (v === undefined || v < RELAY_CARDS_API_VERSION) messages = messages.map((m) => (m.planDecision ? (({ planDecision, ...rest }) => rest)(m) : m));
+    // The buttons' state as it is now, not when the row was made: a press
+    // while the row waited would otherwise go up stale.
+    if (v !== undefined && v >= BUTTONS_API_VERSION) messages = messages.map((m) => this.withButtons(m));
     for (let i = 0; i < messages.length; i += MESSAGE_BATCH) {
       const batch = messages.slice(i, i + MESSAGE_BATCH);
       const left = await this.writeRows('sync:appendMessages', 'messages', batch, (m) => `${m.threadId}:${m.seq}`, { key: this.deps.key });
@@ -2582,6 +3649,39 @@ export class ConvexSync {
     return out;
   }
 
+  // The kept threads (arrivedFrom) that have come across since: what's
+  // after the head the release before left, and which threads that's for
+  // (forgotten by flush once it's written). One still on that release
+  // waits; one gone from both (deleted there) is forgotten.
+  private catchUpArrived(): { docs: MessageDoc[]; ids: string[] } {
+    const filled = this.filledThreads();
+    const docs: MessageDoc[] = [];
+    const ids: string[] = [];
+    for (const [id, from] of [...this.arrivedFrom]) {
+      if (this.deps.elsewhere?.(id)) continue;
+      let t: ThreadSummary;
+      try {
+        t = this.deps.runner.get(id);
+      } catch {
+        this.arrivedFrom.delete(id);
+        continue;
+      }
+      // One whose whole history isn't up yet is histories()' job.
+      if (!filled.has(id)) {
+        this.arrivedFrom.delete(id);
+        continue;
+      }
+      // A log that can't be read whole now is tried again with the next
+      // flush: what part of it came back mustn't retire the head (Codex's
+      // review).
+      const got = this.messagesAfter(t, from, true);
+      if (!got) continue;
+      docs.push(...got);
+      ids.push(id);
+    }
+    return { docs, ids };
+  }
+
   // Each thread's whole history goes up once per deployment (text and tool
   // rows; until backend API 2 only the newest 20 text messages did), and
   // statePath records which threads are done. Checked on every flush rather
@@ -2593,7 +3693,7 @@ export class ConvexSync {
     const docs: MessageDoc[] = [];
     const threadIds: string[] = [];
     for (const t of this.deps.runner.list(ALL)) {
-      if (filled.has(t.id)) continue;
+      if (filled.has(t.id) || this.closedHistories.has(t.id) || this.heldForRow.has(t.id)) continue;
       const got = this.messagesAfter(t, 0, true);
       if (!got) continue;
       docs.push(...got);
@@ -2612,6 +3712,8 @@ export class ConvexSync {
     if (t.lastSeq > after) this.scrubber.known.noteFolder(t.cwd, true);
     const out: MessageDoc[] = [];
     const woke = new WokeRows();
+    // Where each plan's row is in out, by itemId, for its plan.resolved.
+    const plans = new Map<string, number>();
     while (t.lastSeq > after) {
       let events: PersistedEvent[];
       try {
@@ -2627,7 +3729,20 @@ export class ConvexSync {
       for (const e of events) {
         if (e.seq <= after || cuts.some((c) => e.seq >= c.from && e.seq <= c.to)) continue;
         woke.see(e);
+        // What became of a plan goes on its row (onEvent says why): the row
+        // here if it's in this read, else that row sent again.
+        if (e.type === 'plan.resolved') {
+          const at = plans.get(e.itemId);
+          if (at !== undefined) out[at] = { ...out[at]!, planDecision: e.decision };
+          else {
+            const plan = this.planEvent(t.id, e.itemId, e.seq);
+            const row = plan && toMessageDoc(t.id, plan, this.scrubber.safeText);
+            if (row) out.push({ ...row, planDecision: e.decision });
+          }
+          continue;
+        }
         const m = toMessageDoc(t.id, e, this.scrubber.safeText);
+        if (m && e.type === 'plan.proposed') plans.set(e.itemId, out.length);
         if (m) out.push(woke.take(m, e));
       }
       after = next;
@@ -2659,6 +3774,55 @@ export class ConvexSync {
     if (!threadIds.length) return;
     const filled = this.filledThreads();
     for (const id of threadIds) filled.add(id);
+    this.saveFilled();
+  }
+
+  // Messages held back for a row still on its way (rowBehind): the thread's
+  // whole history goes again once it's up, rather than keeping them here.
+  private holdForRow(threadIds: string[]): void {
+    if (!threadIds.length) return;
+    const filled = this.filledThreads();
+    let had = false;
+    for (const id of threadIds) {
+      this.heldForRow.add(id);
+      if (filled.delete(id)) had = true;
+    }
+    if (had) this.saveFilled();
+    this.deps.log.info('convex sync: messages wait for their thread\'s share link to be written', { threads: threadIds.length });
+    this.armRowRetry();
+  }
+
+  private armRowRetry(): void {
+    if (this.rowRetryTimer || !this.heldForRow.size || !this.running) return;
+    this.rowRetryTimer = this.deps.clock.setTimeout(() => {
+      this.rowRetryTimer = undefined;
+      for (const id of this.heldForRow) {
+        let t: ThreadSummary;
+        try {
+          t = this.deps.runner.get(id);
+        } catch {
+          continue; // its removal is queued
+        }
+        this.sent.delete(id);
+        this.lastWrite.delete(id);
+        this.mark(t, true);
+      }
+      this.scheduleFlush();
+      this.armRowRetry();
+    }, ROW_RETRY_MS);
+  }
+
+  private markUnfilled(threadIds: string[]): void {
+    const filled = this.filledThreads();
+    const had = threadIds.filter((id) => filled.delete(id));
+    for (const id of threadIds) this.closedHistories.add(id);
+    // The timer the closed answer set may have fired already, in a long flush.
+    if (threadIds.length) this.retryClosedLater();
+    if (had.length) this.saveFilled();
+  }
+
+  private saveFilled(): void {
+    const filled = this.filledThreads();
     if (!this.deps.statePath) return;
     try {
       let state: { histories?: Record<string, string[]> } = {};
@@ -2702,6 +3866,9 @@ export class ConvexSync {
   private heartbeat(): void {
     if (!this.running) return;
     this.scrubber.known.refreshIfDue();
+    // Git's errors and commit subjects, so through the scrubber like the rest.
+    const problem = (this.backendApiVersion ?? 0) >= FOLLOW_PROBLEM_API_VERSION ? this.deps.followProblem?.() : undefined;
+    const followProblem = problem ? { followProblem: this.scrubber.safeText(problem) } : {};
     const runner = {
       runnerId: this.runnerId,
       name: this.name,
@@ -2711,16 +3878,22 @@ export class ConvexSync {
       draining: false,
       threadCount: this.deps.runner.list(ALL).length,
       ...(this.deps.config.icon && (this.backendApiVersion ?? 0) >= RUNNER_ICON_API_VERSION ? { icon: this.deps.config.icon } : {}),
-      ...(this.deps.config.rpcUrl && (this.backendApiVersion ?? 0) >= THREAD_INDEX_API_VERSION ? { rpcUrl: this.deps.config.rpcUrl } : {}),
       ...(this.stats?.pressure && (this.backendApiVersion ?? 0) >= RUNNER_STATS_API_VERSION ? { pressure: this.stats.pressure } : {}),
+      ...followProblem,
     };
     void this.post('mutation', 'sync:heartbeat', { key: this.deps.key, runner }).then(
       (r) => {
+        if (!this.backendHeard && this.startupHeartbeatRetryMs > 1000) this.deps.log.info('convex startup heartbeat recovered');
         this.sawBackend(r);
+        // A start whose first flush went before a heartbeat said the
+        // backend can list the shared rows checks them now.
+        if (this.sharesCheckDue()) this.scheduleFlush();
         this.keyRejected = false;
         this.ownerKeyRotating = (r as { ownerKeyRotating?: unknown } | null)?.ownerKeyRotating === true;
+        this.pushOff = (r as { pushOff?: unknown } | null)?.pushOff === true;
         this.notePushFailing(asPushFailing((r as { pushFailing?: unknown } | null)?.pushFailing));
         this.lookForReplyImages();
+        this.retryCommands();
         if ((this.backendApiVersion ?? 0) >= SCHEDULES_API_VERSION && this.running) void this.deps.schedules?.attach(this.scheduleBackend());
         if ((this.backendApiVersion ?? 0) >= SHARED_POOLS_API_VERSION && this.running) this.deps.pools?.attach(this.poolBackend());
         if ((this.backendApiVersion ?? 0) >= SHARED_USAGE_API_VERSION && this.running) this.followSharedUsage();
@@ -2745,8 +3918,21 @@ export class ConvexSync {
         // Only that: while a network blip lasted, this would leave `turn` and
         // the like off message rows, and they're never written again.
         if (!this.backendHeard && /validat/i.test(String(e))) this.backendApiVersion = undefined;
+        // Schedules and the other runners' index wait for this handshake.
+        // A single failed request at startup used to leave them unavailable
+        // for a whole minute, even after the connection had recovered.
+        if (this.running && !this.backendHeard && !this.keyRejected && !refused && !refusedForGood(e) && !retryLater(e)) {
+          if (this.startupHeartbeatRetryMs === 1000) this.deps.log.info('convex startup heartbeat failed; retrying', { error: String(e) });
+          this.heartbeatTimer?.cancel();
+          this.heartbeatTimer = this.deps.clock.setTimeout(() => this.heartbeat(), this.startupHeartbeatRetryMs);
+          this.startupHeartbeatRetryMs = Math.min(this.startupHeartbeatRetryMs * 2, HEARTBEAT_MS);
+        }
       },
     );
+    if (this.deps.clock.now() - this.sharesCheckedAt >= SHARE_RECONCILE_MS && !this.sharesDue) {
+      this.sharesDue = true;
+      this.scheduleFlush();
+    }
     this.heartbeatTimer = this.deps.clock.setTimeout(() => this.heartbeat(), HEARTBEAT_MS);
   }
 
@@ -2800,13 +3986,15 @@ export class ConvexSync {
    * with the owner key only (a runner key can't read other runners' threads).
    * Undefined with sync off or before the backend is at RELAY_API_VERSION.
    */
-  relaySource(): { post: Post; subscribe?: Subscribe; key: string } | undefined {
+  relaySource(): { post: Post; subscribe?: Subscribe; key: string; apiVersion: number; upload: Upload } | undefined {
     if (this.off || !this.deps.key || (this.backendApiVersion ?? 0) < RELAY_API_VERSION) return undefined;
     const subscriber = this.subscriber;
     return {
       post: (kind, fn, args) => this.post(kind, fn, args),
       ...(subscriber ? { subscribe: (fn: string, args: Record<string, unknown>, onUpdate: (v: unknown) => void, onError: (e: Error) => void) => subscriber.subscribe(fn, args, onUpdate, onError) } : {}),
       key: this.deps.key,
+      apiVersion: this.backendApiVersion ?? 0,
+      upload: (url: string, bytes: Uint8Array, mediaType: string) => this.upload(url, bytes, mediaType),
     };
   }
 
@@ -2864,9 +4052,23 @@ export class ConvexSync {
     }
   }
 
+  /** Whether remoteThreads has heard from the backend (ThreadIndex.heard); true with sync off, as there's nothing to wait for. */
+  remoteHeard(): boolean {
+    if (!this.running) return true;
+    if (!this.backendHeard) return false;
+    if ((this.backendApiVersion ?? 0) < THREAD_INDEX_API_VERSION) return true;
+    return this.index?.heard() ?? false;
+  }
+
+  /** Runners online now that say they aren't following GitHub's main properly. */
+  behindRunners(): { name: string; problem: string }[] {
+    return (this.index?.current().runners ?? []).flatMap((r) => (r.online && r.followProblem ? [{ name: r.name, problem: r.followProblem }] : []));
+  }
+
   /** remoteThreads.list: other runners' threads, empty with sync off. */
   remoteThreads(): RemoteThreads {
-    return this.index?.list() ?? { runners: [], threads: [] };
+    const list = this.index?.list() ?? { runners: [], threads: [] };
+    return { ...list, ready: this.remoteHeard() };
   }
 
   // ------------------------------------------------------------ schedules
@@ -2910,6 +4112,10 @@ export class ConvexSync {
       },
       requestRun: async (scheduleId, at) => (await call('mutation', 'sync:requestScheduleRun', { scheduleId, at })) === true,
       runners: async () => {
+        // Only the main key may list runners (docs/protocol.md, "Runner keys"), so
+        // a runner key's asking only ever failed, 11 times in 25 minutes of prod
+        // logs, and the callers treat this the same as being refused.
+        if (this.deps.key?.startsWith('tbr_')) return [];
         const rows = await call('query', 'sync:runnersList', {});
         return Array.isArray(rows)
           ? (rows as { runnerId: string; name: string; lastSeenAt: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean }[]).map((r) => ({
@@ -2973,7 +4179,11 @@ export class ConvexSync {
     if (this.poolsTable) return this.poolsTable;
     const key = this.deps.key;
     const runnerId = this.runnerId;
+    const sync = this;
     this.poolsTable = {
+      get pins() {
+        return (sync.backendApiVersion ?? 0) >= POOL_PINS_API_VERSION;
+      },
       subscribe: (onRows, onError) => {
         if (!this.subscriber) {
           onError(new Error('sync is off'));
@@ -3027,38 +4237,108 @@ export class ConvexSync {
   // Each pending command once: takeCommand says no if another runner (or
   // an earlier update of the same list) already has it.
   private async takeCommands(commands: Command[]): Promise<void> {
+    const runs: Promise<void>[] = [];
     for (const c of commands) {
       if (!this.running || this.inFlight.has(c.commandId)) continue;
       this.inFlight.add(c.commandId);
-      try {
-        const taken = await this.post('mutation', 'sync:takeCommand', { key: this.deps.key, commandId: c.commandId });
-        if (taken !== true) continue;
-        let resultThreadId: string | undefined;
-        let result: unknown;
-        let note: string | undefined;
-        let ok = true;
-        try {
-          ({ threadId: resultThreadId, result } = (await this.apply(c)) ?? {});
-          this.applied++;
-        } catch (e) {
-          ok = false;
-          note = String((e as Error)?.message ?? e);
-          this.failed++;
-          this.commandError = note;
-          // The phone can still show a thread for a moment after it's
-          // deleted: its command failing then is a race, not a problem.
-          if ((e as { code?: unknown })?.code === ErrorCode.threadNotFound) this.deps.log.info('phone command for a thread that has gone', { kind: c.kind, threadId: c.threadId });
-          else this.deps.log.warn('phone command failed', { kind: c.kind, threadId: c.threadId, error: note });
-        }
-        if (resultThreadId) await this.writeRowNow(resultThreadId);
-        await this.post('mutation', 'sync:finishCommand', { key: this.deps.key, commandId: c.commandId, ok, ...(note ? { note } : {}), ...(resultThreadId ? { resultThreadId } : {}), ...(result !== undefined ? { result: JSON.stringify(result) } : {}) });
-      } catch (e) {
-        // Couldn't take or finish it: the next update of the list brings
-        // it round again if it's still pending.
-        this.deps.log.debug('phone command not taken', { commandId: c.commandId, error: String(e) });
-      } finally {
-        this.inFlight.delete(c.commandId);
+      // Its place in its thread's line is kept from here, before the take:
+      // a slow answer to an earlier command's take let a later one for the
+      // same thread go first (Codex's review). Other threads' don't wait.
+      runs.push(this.inOrder(c.threadId ?? '', () => this.takeAndRun(c)).finally(() => this.inFlight.delete(c.commandId)));
+    }
+    await Promise.all(runs);
+  }
+
+  private async takeAndRun(c: Command): Promise<void> {
+    if (!this.running) return;
+    // An earlier command for this thread whose take failed goes again with
+    // the next heartbeat: this one waits to go after it (Codex's review).
+    if (c.threadId && [...this.untaken.values()].some((u) => u.threadId === c.threadId && u.commandId !== c.commandId && u.createdAt < c.createdAt)) {
+      this.untaken.set(c.commandId, c);
+      return;
+    }
+    let taken: unknown;
+    try {
+      taken = await this.post('mutation', 'sync:takeCommand', { key: this.deps.key, commandId: c.commandId });
+      this.untaken.delete(c.commandId);
+    } catch (e) {
+      // Still pending: the next heartbeat tries it again.
+      if (!refusedForGood(e)) this.untaken.set(c.commandId, c);
+      this.deps.log.debug('phone command not taken', { commandId: c.commandId, error: String(e) });
+      return;
+    }
+    if (taken === true) await this.runTaken(c);
+  }
+
+  private async runTaken(c: Command): Promise<void> {
+    let resultThreadId: string | undefined;
+    let result: unknown;
+    let note: string | undefined;
+    let ok = true;
+    try {
+      ({ threadId: resultThreadId, result } = (await this.apply(c)) ?? {});
+      this.applied++;
+    } catch (e) {
+      ok = false;
+      note = String((e as Error)?.message ?? e);
+      this.failed++;
+      this.commandError = note;
+      // The phone can still show a thread for a moment after it's
+      // deleted: its command failing then is a race, not a problem.
+      if ((e as { code?: unknown })?.code === ErrorCode.threadNotFound) this.deps.log.info('phone command for a thread that has gone', { kind: c.kind, threadId: c.threadId });
+      else this.deps.log.warn('phone command failed', { kind: c.kind, threadId: c.threadId, error: note });
+    }
+    // The row first, so the phone opens a thread it already has; one
+    // that can't be written now goes with the next flush, and the
+    // command is finished either way.
+    if (resultThreadId) await this.writeRowNow(resultThreadId).catch((e) => this.deps.log.debug('could not write the row of a command thread yet', { threadId: resultThreadId, error: String(e) }));
+    await this.finishCommand(c.commandId, { key: this.deps.key, commandId: c.commandId, ok, ...(note ? { note } : {}), ...(resultThreadId ? { resultThreadId } : {}), ...(result !== undefined ? { result: JSON.stringify(result) } : {}) });
+  }
+
+  // A thread's commands run one after another, in the order they were
+  // taken; ones for no thread (a new thread, a schedule) likewise among
+  // themselves.
+  private inOrder(id: string, work: () => Promise<void>): Promise<void> {
+    const before = this.applying.get(id);
+    const run = (before ? before.catch(() => undefined) : Promise.resolve()).then(work);
+    this.applying.set(id, run);
+    void run
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.applying.get(id) === run) this.applying.delete(id);
+      });
+    return run;
+  }
+
+  private async finishCommand(commandId: string, args: Record<string, unknown>): Promise<void> {
+    try {
+      await this.post('mutation', 'sync:finishCommand', args);
+      this.unfinished.delete(commandId);
+    } catch (e) {
+      const tries = (this.unfinished.get(commandId)?.tries ?? 0) + 1;
+      // A refusal won't change, and after an hour of heartbeats the backend
+      // is long past caring (the phone has given up on it too).
+      if (refusedForGood(e) || tries > FINISH_TRIES) {
+        this.unfinished.delete(commandId);
+        this.deps.log.warn('could not say how a phone command went', { commandId, tries, error: String(e) });
+      } else {
+        this.unfinished.set(commandId, { args, tries });
+        this.deps.log.debug('could not say how a phone command went yet', { commandId, tries, error: String(e) });
       }
+    }
+  }
+
+  // With each heartbeat that got through: the backend is answering again.
+  private retryCommands(): void {
+    for (const [commandId, { args }] of [...this.unfinished]) {
+      if (this.inFlight.has(commandId)) continue;
+      this.inFlight.add(commandId);
+      void this.finishCommand(commandId, args).finally(() => this.inFlight.delete(commandId));
+    }
+    if (this.untaken.size && this.deps.commands) {
+      const again = [...this.untaken.values()].sort((a, b) => a.createdAt - b.createdAt);
+      this.untaken.clear();
+      void this.takeCommands(again);
     }
   }
 
@@ -3090,8 +4370,9 @@ export class ConvexSync {
 
   // The phone saw a question as it was scrubbed, so its answer may name the
   // question, or pick an option, in scrubbed words. The CLI wants the real ones.
-  private realAnswers(threadId: string, answers: Record<string, string>): Record<string, string> {
-    const pending = this.pending.get(threadId);
+  private realAnswers(threadId: string, approvalId: unknown, answers: Record<string, string>): Record<string, string> {
+    // The card it answers, which a newer one may have pushed off the row.
+    const pending = [this.pending.get(threadId), ...(this.cardsBehind.get(threadId) ?? [])].find((c) => c?.approvalId === approvalId);
     if (pending?.kind !== 'question') return answers;
     const out = { ...answers };
     for (const q of pending.questions) {
@@ -3148,35 +4429,73 @@ export class ConvexSync {
         }
         const decision = a.decision as ApprovalDecision;
         if (!['allow', 'allowAlways', 'deny', 'answered'].includes(decision)) throw new Error(`bad decision ${String(a.decision)}`);
+        // Only what the card that went up offered, whoever sends it. A
+        // request for a thread elsewhere (START_CARD) goes up with no options
+        // and is answered by the main Mac's runner, which checks it itself.
+        // The card it names, shown or waiting behind another (Codex review,
+        // 9 Nov 2026: one behind was never checked).
+        const card = [this.pending.get(needThread()), ...(this.cardsBehind.get(needThread()) ?? [])].find((c) => c?.approvalId === String(a.approvalId));
+        if (card?.kind === 'approval' && card.name !== START_CARD && !card.options.includes(decision as ApprovalOption)) {
+          throw new Error(REMOTE_ALLOW_REFUSED);
+        }
         await host.respondApproval({
           threadId: needThread(),
           approvalId: String(a.approvalId),
           decision,
+          remote: true,
           ...(typeof a.message === 'string' ? { message: a.message } : {}),
-          ...(a.answers && typeof a.answers === 'object' ? { answers: this.realAnswers(needThread(), a.answers as Record<string, string>) } : {}),
+          ...(a.answers && typeof a.answers === 'object' ? { answers: this.realAnswers(needThread(), a.approvalId, a.answers as Record<string, string>) } : {}),
         });
         return undefined;
       }
       case 'update': {
         const id = needThread();
         if (a.snooze && typeof a.snooze === 'object') {
-          const s = a.snooze as { until?: string; untilRestart?: boolean };
-          await host.update({ threadId: id, snoozedUntil: s.untilRestart ? 'restart' : s.until ?? null });
+          const s = a.snooze as { until?: string; untilRestart?: boolean; said?: string };
+          if (typeof s.said === 'string') {
+            if (!host.hibernateWhen) throw new Error("This runner can't hibernate a thread in words from another Mac.");
+            await host.hibernateWhen({ threadId: id, said: s.said });
+          } else await host.update({ threadId: id, snoozedUntil: s.untilRestart ? 'restart' : s.until ?? null });
         } else if (a.wake) await host.update({ threadId: id, snoozedUntil: null });
         else if (a.archive) {
           // A verdict still rides along if sent (backend API 42), though no app sends one now.
           const verdict = ARCHIVE_VERDICTS.includes(a.verdict as ArchiveVerdict) ? { verdict: a.verdict as ArchiveVerdict } : {};
-          await host.update({ threadId: id, archived: true, ...verdict });
+          // `by: "agent"`: an agent on the main Mac archived it (relay.ts).
+          await host.update({ threadId: id, archived: true, ...verdict, ...(a.by === 'agent' ? { archivedBy: 'agent' as const } : {}) });
         }
         else if (a.unarchive) await host.update({ threadId: id, archived: false });
         else if (a.markSeen) await host.markSeen(id);
         else if (typeof a.star === 'boolean') await host.update({ threadId: id, starred: a.star });
         else if (typeof a.title === 'string') await host.update({ threadId: id, title: a.title });
-        else throw new Error('nothing to change');
+        else if (typeof a.accountId === 'string' || a.model !== undefined) {
+          // The main Mac's login or model pickers, or its limit box's
+          // Continue now on (API 77), only ever from the main Mac:
+          // convex/relay.ts queues it, the phone has no way to. Mike's own
+          // pick may take a sandboxed thread out of its sandbox, as the
+          // app's does here; an agent's (by: "agent") may not, and starts
+          // no turn by itself.
+          if (a.from !== 'mac') throw new Error('Only the main Mac changes a login from another device.');
+          const byAgent = a.by === 'agent';
+          const done = (await host.update({
+            threadId: id,
+            ...(typeof a.accountId === 'string' ? { accountId: a.accountId } : {}),
+            ...(a.model === null || typeof a.model === 'string' ? { model: a.model } : {}),
+            ...(a.carryOn === true && typeof a.accountId === 'string' ? { carryOn: true } : {}),
+            unconfine: !byAgent,
+            ...(byAgent ? { byAgent: true } : {}),
+          })) as { thread?: { accountId?: unknown; model?: unknown } } | undefined;
+          // What it became, which the Mac shows: this runner may have put
+          // its own default in place of a model its login can't run.
+          const t = done?.thread;
+          return { result: { ...(typeof t?.accountId === 'string' ? { accountId: t.accountId } : {}), model: typeof t?.model === 'string' ? t.model : null } };
+        } else throw new Error('nothing to change');
         return undefined;
       }
       case 'create': {
         const text = commandText(a);
+        // Before anything is made: a mode it can't read refuses the
+        // command rather than starting on full access.
+        const mode = remoteCreateModeOf(a);
         const { thread } = await this.withPhoneImages(a.images, (images) => host.create({
           text,
           ...(images.length ? { images } : {}),
@@ -3184,7 +4503,7 @@ export class ConvexSync {
           ...(typeof a.accountId === 'string' ? { accountId: a.accountId } : {}),
           ...(typeof a.model === 'string' ? { model: a.model } : {}),
           ...(isEffortLevel(a.effort) ? { effort: a.effort } : {}),
-          ...(a.permissionMode === 'ask' || a.permissionMode === 'full' || a.permissionMode === 'auto' ? { permissionMode: a.permissionMode } : {}),
+          ...(mode ? { permissionMode: mode } : {}),
           ...origin,
         }));
         return { threadId: thread.id };
@@ -3215,8 +4534,20 @@ export class ConvexSync {
         // Only what relay.ts CALLS allows, checked again here: the backend
         // isn't trusted to have checked, and nothing here may answer with
         // file contents or tool output (step 4 brings those, scrubbed).
-        if (a.method !== 'files.list') throw new Error(`${String(a.method)} can't be asked of this runner`);
         const params = a.params && typeof a.params === 'object' ? (a.params as Record<string, unknown>) : {};
+        // The Mac's Move sheet (threads.movePreview): this runner's thread
+        // described, or, as the target, where it would go. Both only plan.
+        if (a.method === 'moves.describe') {
+          if (!host.moveDescribe) throw new Error("This runner can't move threads.");
+          return { result: await host.moveDescribe(needThread()) };
+        }
+        if (a.method === 'moves.preview') {
+          if (!host.movePreview) throw new Error("This runner can't move threads.");
+          const info = moveInfoFrom(params.info);
+          if (!info) throw new Error("The move preview didn't say what thread it's for.");
+          return { result: await host.movePreview({ info, ...(typeof params.cwd === 'string' && params.cwd ? { cwd: params.cwd } : {}), ...(typeof params.accountId === 'string' && params.accountId ? { accountId: params.accountId } : {}) }) };
+        }
+        if (a.method !== 'files.list') throw new Error(`${String(a.method)} can't be asked of this runner`);
         const list = listFolderFor({ path: params.path });
         return { result: { ...list, entries: list.entries.slice(0, CALL_ENTRIES), truncated: list.truncated || list.entries.length > CALL_ENTRIES } };
       }
@@ -3246,11 +4577,29 @@ export class ConvexSync {
         const page = events
           .filter((e) => !cuts.some((c) => e.seq >= c.from && e.seq <= c.to))
           .map((e) => toMessageDoc(id, e, this.scrubber.safeText))
-          .filter((m): m is MessageDoc => Boolean(m) && m!.role !== 'tool')
+          .filter((m): m is MessageDoc => Boolean(m) && m!.role !== 'tool' && m!.role !== 'note')
           .slice(-PAGE_SIZE)
           .map((m) => ({ ...m, pagedAt: now }));
         await this.appendMessages(page);
         return undefined;
+      }
+      case 'press': {
+        // A reply button (API 59). Pressing twice is harmless: a pressed
+        // button comes back as it is (buttons.ts pressButton).
+        if (!host.pressButton) throw new Error("This runner can't press a button from the phone.");
+        if (typeof a.buttonId !== 'string' || !/^[a-z0-9]{8}$/.test(a.buttonId)) throw new Error('no button');
+        const r = (await host.pressButton(needThread(), a.buttonId)) as { button?: ReplyButton } | undefined;
+        // The thread it started or messaged, so the phone can open it once
+        // the press is done (its row goes up first, as a create's does).
+        const pressed = r?.button?.pressed?.threadId;
+        return pressed ? { threadId: pressed } : undefined;
+      }
+      case 'slashCommands': {
+        // The phone's palette (API 62): the thread's list, as the Mac
+        // app's threads.commands has it, sent back as the command's result.
+        if (!host.threadCommands) throw new Error("This runner can't list a thread's commands for the phone.");
+        const r = (await host.threadCommands(needThread())) as { commands?: unknown[] } | undefined;
+        return { result: r?.commands ?? [] };
       }
       case 'schedule': {
         if (!host.schedule) throw new Error('this runner can\'t change schedules');
@@ -3262,5 +4611,14 @@ export class ConvexSync {
       default:
         throw new Error(`unknown command ${c.kind}`);
     }
+  }
+}
+
+// A deployment on Convex cloud, whose plans have the Free limits convex-use.ts warns about.
+export function isConvexCloud(url: string | undefined): boolean {
+  try {
+    return url !== undefined && /\.convex\.cloud$/.test(new URL(url).hostname);
+  } catch {
+    return false;
   }
 }

@@ -226,11 +226,153 @@
 //    only to a backend of 50 or later; an older runner always sends them, as
 //    before. phone:project still returns them whole.
 // 51: an owned schedule can carry `check`, a shell command its runner runs
-//    before each run (experiment scheduleChecks). An older runner sends none.
+//    before each run. An older runner sends none.
 // 52: full sync (docs/full-convex.md step 4). eventBodies, sync:appendBodies,
 //    sync:remoteBody and phone:eventBody: a tool's output, input and diffs under
 //    the seq of its row, only from a runner with sync.full on. heldPictures,
 //    phone:requestPicture, phone:heldPicture and a `picture` command: one tool
 //    picture uploaded for a day when it's tapped. An older runner fails a picture
 //    command as unknown, and an older phone never asks for any of it.
-export const API_VERSION = 52;
+// 53: sync:sharedUsage goes by who wrote each reading. A runner key gets only
+//    the owner key's readings, of the logins the owner has listed for its
+//    runner (runnerLogins, sync:setRunnerLogins and sync:runnerLogins, owner
+//    key only), with no runnerId, marked `byOwnerKey`; nobody gets a runner
+//    key's readings, the owner included. A runner key's account readings are
+//    stored read no later than now. sync:pools gives a runner key no member
+//    named by another runner's id. An older runner takes the rows it's given
+//    as before.
+// 54: a runner key's archived threads stay in threadIndex (within its cap,
+//    archived rows giving way first), so the main Mac's Archived list has
+//    other machines' archived threads and can open and unarchive them
+//    (docs/protocol.md, "Other runners' threads"). A runner sends the
+//    archived rows an older backend dropped once, on first hearing 54.
+// 55: an owned schedule can carry `checkTimeoutSecs`, how long its check may
+//    take (60 s without). An older runner sends none.
+// 56: runners have an order Mike sets on the phone (runnerOrder,
+//    phone:setRunnerOrder). phone:runners lists them in it, and a new thread
+//    or quick ask that names no runner goes to the first one online in it
+//    before falling back to the main Mac as before. An older phone gets the
+//    list in that order and still sends no runner.
+// 57: phone:waiting, a thread's sends its runner hasn't applied yet, and
+//    phone:cancel, which takes back one still pending. An older phone
+//    never asks for either.
+// 58: sync:runnerOrder and sync:setRunnerOrder, the main Mac's key only:
+//    the same runner order the phone sets (API 56), for the Mac's Settings >
+//    Runners. An older runner sends the Mac no order, and its Settings list
+//    the runners as before.
+// 59: reply buttons (docs/protocol.md, "Reply buttons"). A message row can
+//    carry `buttons`, the state of the buttons its text links ([title](button:<id>)),
+//    which the runner sends again when one is pressed (appendMessages patches
+//    just them); phone:messages returns them, and phone:press queues a `press`
+//    command with { buttonId }. An older runner sends none and fails a press
+//    as unknown; an older phone shows the link as text.
+// 60: sync:sharedThreads, the ids of a runner's rows shared by link, which a
+//    runner checks against its own threads on every start and every hour,
+//    removing ones it deleted and rewriting ones it stopped sharing. And a
+//    runner key can't save a schedule under an id gone from another runner
+//    within the day (scheduleGone). An older runner never asks, and does
+//    as before.
+// 61: an open card's asks can carry `optionNotes`, what each answer does,
+//    so a Mac reading another runner's thread through the relay draws the
+//    card as its own runner's (rows with a line under each answer), not
+//    plain buttons (Mike, 8 Nov, on a Hetzner thread). An older runner sends
+//    none, and an older backend gets the asks without them.
+// 62: phone:slashCommands, which asks a thread's runner for the slash
+//    commands it can run (a `slashCommands` command, answered with its
+//    threads.commands list), and phone:command returns that list as
+//    `result`. An older runner fails it as unknown, and the phone shows no
+//    palette; an older phone never asks.
+// 63: relay:queueCommand takes `images` (storage ids the main Mac's runner
+//    uploaded through relay:pictureUploadUrl and /relay/upload, recorded in
+//    relayUploads) on a send or a create, and gives the command a URL for
+//    each, as a phone's photos have; relay:discardPictures deletes ones that
+//    weren't queued, and sync:pruneFiles any left after a day. A runner
+//    sends pictures to another runner only from 63: an older backend would
+//    drop them and send the words alone.
+// 64: moving a thread to another runner (docs/protocol.md, "Moving a thread
+//    to another runner"; convex/moves.ts). The threadMoves table, startMove
+//    and cancelMove for the main Mac, moves and each step for the move's
+//    own runners, and move chunks through /runner/upload outside a runner
+//    key's picture allowances. An older runner never starts one or watches
+//    its moves, so a move to or from it fails when nobody answers.
+// 65: relay:queueCommand's `call` takes moves.describe (to the runner that
+//    has the thread) and moves.preview (to a move's target, with the
+//    thread's description), for the Mac's Move sheet (threads.movePreview).
+//    Both only plan. An older backend refuses them, and the sheet says so.
+// 66: phone:registerDevice takes `platform: "android"`, for a phone whose
+//    token is a Firebase one (apnsToken keeps its name), and devices:targets
+//    carries it. A push for such a phone goes through the push relay to
+//    Firebase, whatever Apple key the backend has (docs/push-relay.md). An
+//    older backend refuses the argument, so an Android phone registers only
+//    with a backend of 66 or later.
+// 67: sync:heartbeat takes `followProblem`, a runner's own word that it can't
+//    follow GitHub's main (runner/src/follow-origin.ts), and otherRunnersList
+//    and otherRunnersThreads (main key only) give it back. An older
+//    backend's validator refuses the field, so a runner sends it only from 67.
+// 68: relay:queueCommand takes `press` ({ buttonId }) and `slashCommands`
+//    for another runner's thread, as the phone sends them, and
+//    relay:remoteTail and remoteMessages rows carry their `buttons`, so the
+//    main Mac presses reply buttons and lists slash commands on another
+//    runner's thread (docs/parity.md). A runner asks only from 68.
+// 69: phone:interrupt, Stop on the phone and the website: queues an
+//    `interrupt` command for the thread's runner, which runners have applied
+//    since 44. An older phone has no Stop.
+// 70: threads and threadIndex rows carry `recap`, the librarian's recap for
+//    the recap box. A runner sends it only from 70.
+// 71: an open card's asks can carry `run`, a command and the id of the Run
+//    button that runs it (phone:press). A runner sends it only from 71; an
+//    older phone just doesn't show it.
+// 72: a message row can be `plan` (a Plan first plan in full, up to 24,000
+//    characters), and phone:messages returns it, so the phone draws a plan
+//    card and reads the whole plan before Go ahead. An older backend's
+//    validator refuses the field, so a runner sends it only from 72 and as
+//    an ordinary reply before; an older phone shows it as one too.
+// 73: threads rows carry `looseEnds`, the done card's loose ends (what the
+//    runner found still open: a branch, files, a thread it started, a
+//    check-in, or the agent's own word), so the phone's done card lists
+//    them as the Mac's does. A runner sends it only from 73.
+// 74: threads and threadIndex rows carry `keywords`, the librarian's search
+//    words (runner/src/keywords.ts), which a runner sends only from 74.
+//    phone:search matches them too, and with `everywhere` every view's
+//    threads and every message's text, so a newer phone finds a thread by a
+//    word said anywhere in it. An older phone's search is as before.
+// 75: a shared pool member can carry an email and a runner id and login id
+//    together, when two logins of one provider on its runner share that
+//    email (issue 18): that runner takes it by id, the rest by email.
+//    sync:pools gives such a member to every runner key, without the ids
+//    for another runner's. A runner sends the ids only from 75, as an
+//    older backend hides the member from the other runners' keys.
+// 76: threads rows carry `review`, another lab's review ledger from the
+//    last turn's turn.completed (docs/protocol.md, "Review by another
+//    lab"), and `cardTurn`, the turn it and `looseEnds` are from, so
+//    another Mac draws them as this runner's own Mac does. A plan's message
+//    row can carry `planDecision` (go or revise), sent again once it's
+//    resolved, and relay:remoteMessages says which rows are a Plan first
+//    plan and what became of it, so another Mac draws its plan card rather
+//    than folding the plan into the turn's work. A runner sends `review`,
+//    `cardTurn` and `planDecision` only from 76.
+// 77: an `update` command from the main Mac can change a thread's login
+//    or model (with carryOn, the limit box's Continue now on), and its
+//    finished command keeps the login and model that runner applied;
+//    relay:remoteAccounts includes each login's usage, so the Mac switches
+//    another runner's thread to one of that runner's logins with room. The
+//    Mac's runner sends one only from 77; an older backend refuses it.
+// 78: a message row can be a login's note (role "note"): a runner's
+//    system.note that the thread's login ran out and it moved to another,
+//    is waiting for room, or was told not to wait. relay:remoteTail and
+//    relay:remoteMessages give them to a runner that asks (`notes: true`,
+//    which a runner sends only from 78), so a thread on another machine
+//    says on the Mac that it changed login; phone:thread, phone:messages,
+//    phone:search and share's page leave them out. A runner sends one only
+//    from 78, and keeps any it couldn't send till then.
+// 79: phone:messages takes `notes: true` and then includes those rows
+//    (role "note"), so the iPhone app and the website say when a thread
+//    changed login, as the Mac does. Without it the page is as before, for
+//    apps built earlier. phone:thread, phone:search and share's page still
+//    leave them out.
+// 80: phone pairing codes (Daybreak 127). sync:issuePairingCode makes a
+//    one-use code, good for ten minutes, that the Mac's QR code carries in
+//    place of a phone token, and tokens:claim trades it for the token from
+//    the phone's own scanner. A runner pairs phones only from 80, so no
+//    token goes into a QR code again.
+export const API_VERSION = 80;

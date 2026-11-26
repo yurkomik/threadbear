@@ -4,8 +4,9 @@ import XCTest
 /// docs/protocol.md, "Needs you": a finished turn's asks as a card, the
 /// thread's summary fields, and how its sidebar row looks.
 final class NeedsYouTests: XCTestCase {
-    private func done(_ seq: Int, turn: String, needs: String? = nil, asks: [[String: Any]] = [], next: [Any] = [], outcome: String = "completed") -> Event {
+    private func done(_ seq: Int, turn: String, needs: String? = nil, asks: [[String: Any]] = [], next: [Any] = [], outcome: String = "completed", review: [String: Any]? = nil) -> Event {
         var fields: [String: Any] = ["turnId": turn, "outcome": outcome, "durationMs": 1000]
+        if let review { fields["review"] = review }
         if let needs { fields["needs"] = needs }
         if !asks.isEmpty { fields["asks"] = asks }
         if !next.isEmpty { fields["next"] = next }
@@ -44,6 +45,34 @@ final class NeedsYouTests: XCTestCase {
         _ = model.apply([E.event(5, "user.message", ["text": "Log in\nDone", "images": []], turn: "t2"), E.event(6, "turn.started", ["turnId": "t2"], turn: "t2"), done(7, turn: "t2")])
         XCTAssertNil(model.row(id: "ak:3"))
         XCTAssertEqual(TranscriptModel(events: model.events).row(id: "ak:3"), nil, "nor after a reload")
+    }
+
+    /// A background job the agent left (a script waiting for his phone to
+    /// unlock) wakes it with a runner message, which leaves the card open,
+    /// and the summary keeps its asks while that turn runs. Every click on
+    /// the card did nothing then, as a running thread counted as having
+    /// nothing to answer (Mike, 7 Nov). Running, it takes the transcript's
+    /// word: once his own reply (the phone's too) closed the card, a pick
+    /// left unsent on this Mac mustn't go with his next message.
+    func testACardLeftOpenByABackgroundWakeCanBeAnsweredWhileItRuns() {
+        let asks: [[String: Any]] = [["action": "Unlock your iPhone", "options": ["Unlocked", "Later"]]]
+        var model = TranscriptModel(events: [done(3, turn: "t1", needs: "you", asks: asks)])
+        let ask = Ask(action: "Unlock your iPhone", options: ["Unlocked", "Later"])
+        let idle = ThreadSummary(id: "t1", title: "Walkies pushes", status: .idle, needs: "you", asks: [ask], asksSeq: 3)
+        var running = idle
+        running.status = .running
+        XCTAssertTrue(Decisions.isOpen(idle), "idle needs no transcript")
+        XCTAssertFalse(Decisions.isOpen(running), "running with no transcript to say the card's open")
+
+        _ = model.apply([E.event(4, "user.message", ["text": "The phone unlocked", "images": [], "origin": "runner"], turn: "t2"), E.event(5, "turn.started", ["turnId": "t2"], turn: "t2")])
+        XCTAssertTrue(Decisions.isOpen(running, card: model.openCard), "the woken turn left the card open")
+        var older = running
+        older.asksSeq = 2
+        XCTAssertFalse(Decisions.isOpen(older, card: model.openCard), "another card's seq")
+
+        _ = model.apply([E.event(6, "user.message", ["text": "No, cancel that", "images": []], turn: "t2")])
+        XCTAssertFalse(Decisions.isOpen(running, card: model.openCard), "his reply closed it, though the summary still has the asks")
+        XCTAssertFalse(Decisions.isOpen(ThreadSummary(id: "t1", title: "Done", status: .idle, needs: "nothing", asks: [ask], asksSeq: 3)))
     }
 
     /// Picks the app had before the transcript loaded are on the card it builds.
@@ -109,6 +138,53 @@ final class NeedsYouTests: XCTestCase {
         XCTAssertEqual(Decisions.followUpMessage(["Check the nightly", "Refresh the cache"], extra: " and be quick \n"),
                        "- Check the nightly\n- Refresh the cache\n\nand be quick")
         XCTAssertEqual(Decisions.explainMessage("Check the nightly"), "What do you mean by \"Check the nightly\"? Please explain.")
+    }
+
+    /// The runner's loose-ends check (protocol "Loose ends") rides on the
+    /// done card it's for, follows the summary, survives a reload, and a
+    /// summary decodes it, dropping an end it can't read.
+    func testLooseEndsGoOnTheirOwnDoneCard() throws {
+        var model = TranscriptModel(events: [done(1, turn: "t1", needs: "nothing")])
+        XCTAssertNil(card(model, "ak:1")?.looseEnds, "not checked")
+        let open = LooseEnds(seq: 1, ends: [LooseEnd(kind: "unlanded", text: "1 commit on thread/x isn't on main")])
+        XCTAssertFalse(model.setLooseEnds(open).isEmpty)
+        XCTAssertEqual(card(model, "ak:1")?.looseEnds?.map(\.kind), ["unlanded"])
+        XCTAssertTrue(open.anyOpen)
+        _ = model.setLooseEnds(LooseEnds(seq: 1, ends: []))
+        XCTAssertEqual(card(model, "ak:1")?.looseEnds, [], "checked, nothing left")
+        // For another card: this one shows none.
+        _ = model.setLooseEnds(LooseEnds(seq: 9, ends: []))
+        XCTAssertNil(card(model, "ak:1")?.looseEnds)
+        var later = TranscriptModel()
+        _ = later.setLooseEnds(open)
+        later.load(events: [done(1, turn: "t1", needs: "nothing")])
+        XCTAssertEqual(card(later, "ak:1")?.looseEnds?.count, 1)
+        XCTAssertFalse(LooseEnds(seq: 1, ends: [LooseEnd(kind: "scheduled", text: "Review the week", at: "2026-11-13T01:30:00Z")]).anyOpen)
+        let json = #"{"id":"a","title":"t","cwd":"/","accountId":"c","provider":"claude","permissionMode":"full","status":"idle","live":false,"needsYou":false,"createdAt":"2026-11-07T00:00:00Z","updatedAt":"2026-11-07T00:00:00Z","lastActivityAt":"2026-11-07T00:00:00Z","preview":"","lastSeq":1,"lastSeenSeq":1,"looseEnds":{"seq":1,"at":"2026-11-07T00:00:00Z","ends":[{"kind":"thread","text":"x","threadId":"b"},{"bad":1},{"kind":"later","text":"y"}]}}"#
+        let summary = try JSONDecoder().decode(ThreadSummary.self, from: Data(json.utf8))
+        XCTAssertEqual(summary.looseEnds?.ends.map(\.kind), ["thread", "later"])
+        XCTAssertEqual(summary.looseEnds?.ends.first?.threadId, "b")
+    }
+
+    /// Review by another lab's ledger rides on the turn that answered it,
+    /// to its done card or asks card, dropping a finding it can't read.
+    func testTheReviewLedgerGoesOnTheTurnsCard() {
+        let review: [String: Any] = [
+            "reviewer": "Codex (codex-1)", "independent": true, "rounds": 2, "threadId": "r2", "passed": true,
+            "findings": [
+                ["id": 1, "round": 1, "severity": "high", "claim": "Drops the session on refresh.", "where": "src/app.ts:3", "outcome": "fixed"],
+                ["id": 2, "round": 1, "severity": "low", "claim": "Logs the token.", "outcome": "disputed", "note": "It logs a hash."],
+                ["bad": true],
+            ],
+        ]
+        let model = TranscriptModel(events: [done(1, turn: "t1", needs: "nothing", review: review)])
+        let ledger = card(model, "ak:1")?.review
+        XCTAssertEqual(ledger?.findings.map(\.outcome), ["fixed", "disputed"])
+        XCTAssertEqual(ledger?.heading, "Reviewed by Codex (codex-1), 2 rounds: passed")
+        XCTAssertNil(card(TranscriptModel(events: [done(1, turn: "t1", needs: "nothing")]), "ak:1")?.review)
+        let left: [String: Any] = ["reviewer": "Claude (claude-2)", "independent": false, "rounds": 1, "passed": false, "findings": [["id": 1, "claim": "x", "outcome": "left"]]]
+        let asked = TranscriptModel(events: [done(1, turn: "t1", needs: "you", asks: [["action": "Keep sessions?"]], review: left)])
+        XCTAssertEqual(card(asked, "ak:1")?.review?.heading, "Reviewed by a fresh Claude (claude-2) session: 1 open")
     }
 
     /// A follow-up's "?" toggles like its tick and goes with the ticks:

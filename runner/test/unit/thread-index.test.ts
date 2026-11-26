@@ -2,10 +2,8 @@
 // backend: what it writes, when it doesn't, and what the app hears.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import { makeHarness, tick } from '../helpers/fakes.ts';
-import { ThreadIndex, runnerTokenFile, type RemoteThreads } from '../../src/thread-index.ts';
+import { ThreadIndex, type RemoteThreads } from '../../src/thread-index.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Notification } from '../../src/runner.ts';
 
@@ -22,7 +20,7 @@ function setup(takesStartedBy?: () => boolean, appConnected?: () => boolean, tak
     },
     subscribe: (fn, args, onUpdate) => {
       assert.equal(fn, 'sync:otherRunnersThreads');
-      assert.deepEqual(args, { key: 'k', runnerId: 'r-m5' });
+      assert.deepEqual(args, { key: 'k', runnerId: 'r-laptop' });
       onRemote = onUpdate;
       subscriptions++;
       return () => {
@@ -30,7 +28,7 @@ function setup(takesStartedBy?: () => boolean, appConnected?: () => boolean, tak
       };
     },
     key: 'k',
-    runnerId: 'r-m5',
+    runnerId: 'r-laptop',
     home: h.home,
     host: h.runner,
     publish: (n: Notification) => n.method === 'remoteThreads.updated' && heard.push(n.params),
@@ -84,23 +82,20 @@ test('the first write has every thread and prunes the rest; later ones only what
   index.stop();
 });
 
-test('other runners’ threads reach the app, with a token file only when one was copied in', async () => {
-  const { h, index, heard, remote } = setup();
+test('other runners’ threads reach the app, without an old runner’s rpcUrl', async () => {
+  const { index, heard, remote, h } = setup();
   index.start();
   const lastSeenAt = h.clock.now() - 30_000;
+  // A runner from before the direct link went (13 Nov) may still send rpcUrl
+  // in its heartbeat, and the backend keeps it: the app never gets it.
   const value = {
-    runners: [{ runnerId: 'r-bruce', name: 'bruce', icon: 'macmini', lastSeenAt, rpcUrl: 'wss://bruce.example.ts.net:8797/rpc' }],
-    threads: [{ runnerId: 'r-bruce', threadId: 't1', title: 'Birthday check', cwd: '/Users/bruce', accountId: 'codex-main', provider: 'codex', status: 'idle', needsYou: false, unread: true, preview: 'No birthdays', createdAt: 'c', lastActivityAt: 'l' }],
+    runners: [{ runnerId: 'r-mac-mini', name: 'mac-mini', icon: 'macmini', lastSeenAt, rpcUrl: 'wss://mac-mini.example.ts.net:8797/rpc' }],
+    threads: [{ runnerId: 'r-mac-mini', threadId: 't1', title: 'Birthday check', cwd: '/Users/mac-mini', accountId: 'codex-main', provider: 'codex', status: 'idle', needsYou: false, unread: true, preview: 'No birthdays', createdAt: 'c', lastActivityAt: 'l' }],
   };
   remote(value);
   assert.equal(heard.length, 1);
-  assert.deepEqual(heard[0]!.runners, [{ id: 'r-bruce', name: 'bruce', icon: 'macmini', online: true, lastSeenAt: new Date(lastSeenAt).toISOString(), rpcUrl: 'wss://bruce.example.ts.net:8797/rpc' }]);
+  assert.deepEqual(heard[0]!.runners, [{ id: 'r-mac-mini', name: 'mac-mini', icon: 'macmini', online: true, lastSeenAt: new Date(lastSeenAt).toISOString() }]);
   assert.equal(heard[0]!.threads[0]!.title, 'Birthday check');
-
-  const file = runnerTokenFile(h.home, 'r-bruce');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, 'secret\n', { mode: 0o600 });
-  assert.equal(index.list().runners[0]!.tokenFile, file);
   index.stop();
 });
 
@@ -122,7 +117,7 @@ test('a row carries who started the thread, once the backend takes it, and goes 
   index.stop();
 });
 
-test('a row carries what Mike last said, once the backend takes it', async () => {
+test('a row carries what Alex last said, once the backend takes it', async () => {
   let takes = false;
   const { h, index, writes, flush } = setup(undefined, undefined, () => takes);
   const { thread } = h.runner.create({ text: 'Try the GPU route', accountId: 'claude-3' });
@@ -141,7 +136,7 @@ test('other runners’ threads are watched only while a Mac app is connected', a
   let app = false;
   const { h, index, heard, remote, watching, subscriptions } = setup(undefined, () => app);
   index.start();
-  assert.equal(watching(), false, 'no app (Bruce): nothing watched');
+  assert.equal(watching(), false, 'no app (Mac mini): nothing watched');
   h.clock.advance(60_000);
   await tick();
   assert.equal(watching(), false);
@@ -149,9 +144,12 @@ test('other runners’ threads are watched only while a Mac app is connected', a
   // An app connecting asks for the list, which starts the watch at once.
   app = true;
   assert.deepEqual(index.list().threads, []);
+  assert.equal(index.list().ready, false, 'an unanswered empty list is not a deletion');
   assert.equal(watching(), true);
-  remote({ runners: [{ runnerId: 'r-bruce', name: 'bruce', lastSeenAt: h.clock.now() }], threads: [] });
+  remote({ runners: [{ runnerId: 'r-mac-mini', name: 'mac-mini', lastSeenAt: h.clock.now() }], threads: [] });
   assert.equal(heard.length, 1);
+  assert.equal(heard[0]!.ready, true);
+  assert.equal(index.list().ready, true);
 
   // A relaunch, gone for under two minutes, keeps the watch.
   app = false;
@@ -165,7 +163,7 @@ test('other runners’ threads are watched only while a Mac app is connected', a
   h.clock.advance(3 * 60_000);
   await tick();
   assert.equal(watching(), false, 'gone for good: the watch stops');
-  assert.equal(index.list().runners[0]!.name, 'bruce', 'what was heard stays for the next app');
+  assert.equal(index.list().runners[0]!.name, 'mac-mini', 'what was heard stays for the next app');
   assert.equal(watching(), true);
   assert.equal(subscriptions(), 2);
 
@@ -186,7 +184,7 @@ test('other runners’ threads are watched only while a Mac app is connected', a
 // answering each subscription from its own `since` the way
 // sync:threadIndexSince does, and re-running every live one on a write.
 function sinceBackend() {
-  const runners = [{ runnerId: 'r-bruce', name: 'bruce', lastSeenAt: Date.now() }];
+  const runners = [{ runnerId: 'r-mac-mini', name: 'mac-mini', lastSeenAt: Date.now() }];
   const rows: { runnerId: string; threadId: string; title: string; updatedMs: number; deleted?: boolean }[] = [];
   const subs = new Map<number, { fn: string; args: Record<string, unknown>; onUpdate: (v: unknown) => void }>();
   let next = 0;
@@ -204,7 +202,7 @@ function sinceBackend() {
   const write = (threadId: string, title: string, deleted = false) => {
     clock += 1;
     const i = rows.findIndex((r) => r.threadId === threadId);
-    const row = { runnerId: 'r-bruce', threadId, title, updatedMs: clock, ...(deleted ? { deleted } : {}) };
+    const row = { runnerId: 'r-mac-mini', threadId, title, updatedMs: clock, ...(deleted ? { deleted } : {}) };
     if (i >= 0) rows[i] = row;
     else rows.push(row);
     for (const s of [...subs.values()]) if (s.fn === 'sync:threadIndexSince') s.onUpdate(answer(s));
@@ -228,7 +226,7 @@ test('with API 29 a re-run reads only the rows that changed, and hears deletions
     post: async () => null,
     subscribe: b.subscribe,
     key: 'k',
-    runnerId: 'r-m5',
+    runnerId: 'r-laptop',
     home: h.home,
     host: h.runner,
     publish: (n: Notification) => n.method === 'remoteThreads.updated' && heard.push(n.params),
@@ -237,10 +235,13 @@ test('with API 29 a re-run reads only the rows that changed, and hears deletions
     takesSince: () => true,
   });
   index.start();
+  // The agent tools wait on this, until the rows have come.
+  assert.equal(index.heard(), false);
   for (let i = 0; i < 5; i++) await tick();
+  assert.equal(index.heard(), true);
   assert.deepEqual(b.live().sort(), ['sync:otherRunnersList', 'sync:threadIndexSince']);
   assert.equal(heard.at(-1)!.threads.length, 100);
-  assert.equal(heard.at(-1)!.runners[0]!.name, 'bruce');
+  assert.equal(heard.at(-1)!.runners[0]!.name, 'mac-mini');
 
   // One thread renamed: a handful of rows read, not a hundred.
   b.resetReads();
@@ -267,6 +268,35 @@ test('with API 29 a re-run reads only the rows that changed, and hears deletions
   index.stop();
 });
 
+test('the list counts as heard (for the agent tools) once the rows come, not just the runners', async () => {
+  const h = makeHarness();
+  let rowsAnswer: ((v: unknown) => void) | undefined;
+  const index = new ThreadIndex({
+    post: async () => null,
+    subscribe: (fn, _args, onUpdate) => {
+      if (fn === 'sync:otherRunnersList') queueMicrotask(() => onUpdate([{ runnerId: 'r-cloud', name: 'Cloud', lastSeenAt: Date.now() }]));
+      else rowsAnswer = onUpdate;
+      return () => undefined;
+    },
+    key: 'k',
+    runnerId: 'r-laptop',
+    home: h.home,
+    host: h.runner,
+    publish: () => {},
+    clock: h.clock,
+    log: nullLogger,
+    takesSince: () => true,
+  });
+  index.start();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(index.list().runners.length, 1);
+  assert.equal(index.heard(), false, 'runners without their rows');
+  rowsAnswer!([{ runnerId: 'r-cloud', threadId: 'ba5bb5ec', title: 'Rust port', updatedMs: 1, cwd: '/', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: false, preview: '', createdAt: 'c', lastActivityAt: 'l' }]);
+  assert.equal(index.heard(), true);
+  assert.equal(index.list().threads[0]!.title, 'Rust port');
+  index.stop();
+});
+
 test('a runner key that may not read the other runners’ threads stops watching for good, and says so once', async () => {
   const h = makeHarness();
   const said: string[] = [];
@@ -281,7 +311,7 @@ test('a runner key that may not read the other runners’ threads stops watching
       return () => {};
     },
     key: 'k',
-    runnerId: 'r-bruce',
+    runnerId: 'r-mac-mini',
     home: h.home,
     host: h.runner,
     publish: () => {},
@@ -292,6 +322,7 @@ test('a runner key that may not read the other runners’ threads stops watching
   index.start();
   await tick();
   assert.equal(subscriptions, 1);
+  assert.equal(index.heard(), true, 'a refusal is an answer: nothing to wait for');
   // The periodic check and an app asking again don't try once more.
   h.clock.advance(5 * 60_000);
   await tick();
@@ -300,5 +331,132 @@ test('a runner key that may not read the other runners’ threads stops watching
   assert.equal(subscriptions, 1);
   assert.equal(said.filter((m) => m.startsWith('not watching')).length, 1);
   assert.equal(said.filter((m) => m.includes('subscription failed')).length, 0);
+  index.stop();
+});
+
+test("a runner key's archived rows, which a backend before API 54 dropped, go again once", async () => {
+  const h = makeHarness();
+  const live = h.runner.create({ text: 'Still going', accountId: 'claude-3' }).thread;
+  const done = h.runner.create({ text: 'All done', accountId: 'claude-3' }).thread;
+  h.runner.update({ threadId: done.id, archived: true });
+  const make = (seed?: ReturnType<ThreadIndex['snapshot']>) => {
+    const writes: { rows: { threadId: string }[] }[] = [];
+    const index = new ThreadIndex({
+      post: async (_kind, fn, args) => {
+        if (fn === 'sync:setThreadIndex') writes.push(args as never);
+        return null;
+      },
+      key: 'tbr_k',
+      runnerId: 'r-mac-mini',
+      home: h.home,
+      host: h.runner,
+      clock: h.clock,
+      log: nullLogger,
+      appConnected: () => false,
+      ...(seed ? { seed: () => seed } : {}),
+    });
+    return { index, writes };
+  };
+  const flush = async () => {
+    h.clock.advance(1500);
+    await tick();
+  };
+  // A first run sends both, and remembers them as sent.
+  const first = make();
+  first.index.start();
+  await flush();
+  const seed = first.index.snapshot()!;
+  first.index.stop();
+  assert.equal(seed.archived, undefined);
+  // The next start has nothing to send, until the backend says 54: then
+  // only the archived one goes, heard before the index started.
+  const second = make(seed);
+  second.index.resendArchived();
+  second.index.start();
+  await flush();
+  assert.deepEqual(second.writes.flatMap((w) => w.rows.map((r) => r.threadId)), [done.id]);
+  assert.ok(!second.writes.some((w) => w.rows.some((r) => r.threadId === live.id)));
+  const after = second.index.snapshot()!;
+  second.index.stop();
+  assert.equal(after.archived, true);
+  // And never again.
+  const third = make(after);
+  third.index.start();
+  third.index.resendArchived();
+  await flush();
+  assert.deepEqual(third.writes.flatMap((w) => w.rows.map((r) => r.threadId)), []);
+});
+
+test("Alex's runner order (API 58) comes with the other runners, and an update says it at once", async () => {
+  const h = makeHarness();
+  let orderAnswer: ((v: unknown) => void) | undefined;
+  const heard: RemoteThreads[] = [];
+  const index = new ThreadIndex({
+    post: async () => null,
+    subscribe: (fn, args, onUpdate) => {
+      if (fn === 'sync:runnerOrder') {
+        assert.deepEqual(args, { key: 'k' });
+        orderAnswer = onUpdate;
+      } else if (fn === 'sync:otherRunnersList') queueMicrotask(() => onUpdate([{ runnerId: 'r-cloud', name: 'Cloud', lastSeenAt: Date.now() }]));
+      return () => undefined;
+    },
+    key: 'k',
+    runnerId: 'r-laptop',
+    home: h.home,
+    host: h.runner,
+    publish: (n: Notification) => n.method === 'remoteThreads.updated' && heard.push(n.params),
+    clock: h.clock,
+    log: nullLogger,
+    takesSince: () => true,
+    takesOrder: () => true,
+  });
+  index.start();
+  index.list();
+  for (let i = 0; i < 5; i++) await tick();
+  orderAnswer!(['r-cloud', 'r-laptop']);
+  assert.deepEqual(heard.at(-1)!.order, ['r-cloud', 'r-laptop']);
+  assert.equal(heard.at(-1)!.runners[0]!.id, 'r-cloud', 'the runners stay with it');
+  assert.deepEqual(index.list().order, ['r-cloud', 'r-laptop']);
+  index.stop();
+});
+
+test('an older backend is never asked for the order', async () => {
+  const h = makeHarness();
+  const asked: string[] = [];
+  const index = new ThreadIndex({
+    post: async () => null,
+    subscribe: (fn) => {
+      asked.push(fn);
+      return () => undefined;
+    },
+    key: 'k',
+    runnerId: 'r-laptop',
+    home: h.home,
+    host: h.runner,
+    clock: h.clock,
+    log: nullLogger,
+    takesSince: () => true,
+    takesOrder: () => false,
+  });
+  index.start();
+  index.list();
+  await tick();
+  assert.equal(asked.includes('sync:runnerOrder'), false);
+  assert.equal(index.list().order, undefined);
+  index.stop();
+});
+
+// Daybreak 87 and 102 (11 Nov 2026): a compromised extra Mac's row under an
+// id with shell or markdown in it never reaches the apps.
+test('another runner’s row whose id isn’t a thread id’s shape is left out', async () => {
+  const { index, heard, remote } = setup();
+  index.start();
+  const row = (threadId: string) => ({ runnerId: 'r-mac-mini', threadId, title: 'x', cwd: '/', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: false, preview: '', createdAt: 'c', lastActivityAt: 'l' });
+  remote({
+    runners: [{ runnerId: 'r-mac-mini', name: 'mac-mini', lastSeenAt: 1 }],
+    threads: [row('remote$(printf TB_ID_EXECUTED >&2)'), row('deadbeef) ![local](/tmp/private.png'), row('../x'), row('0cf430ac-f429-4b2e-9c1d-2f6a8b7c9d0e')],
+  });
+  assert.deepEqual(heard.at(-1)!.threads.map((t) => t.threadId), ['0cf430ac-f429-4b2e-9c1d-2f6a8b7c9d0e']);
+  assert.deepEqual(index.list().threads.map((t) => t.threadId), ['0cf430ac-f429-4b2e-9c1d-2f6a8b7c9d0e']);
   index.stop();
 });

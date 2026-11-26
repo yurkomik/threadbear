@@ -9,14 +9,13 @@
 // preview line and the last activity time go up with it but never cause a
 // write by themselves: they move all through a turn, and a write is what
 // re-runs every watching query.
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { ThreadSummary } from './protocol.ts';
 import type { Notification } from './runner.ts';
 import { digest } from './sync-cache.ts';
 import { forbiddenText, type Post, type Subscribe } from './sync.ts';
+import { isThreadIdShape } from './thread-id.ts';
 
 export type IndexRow = {
   threadId: string;
@@ -36,14 +35,19 @@ export type IndexRow = {
   starredAt?: string;
   startedBy?: { kind: string; label: string; icon?: string; threadTitle?: string; why?: string };
   asked?: string;
+  keywords?: string;
 };
 
 // What the Mac app gets (docs/protocol.md, "Other runners' threads").
-export type RemoteRunner = { id: string; name: string; icon?: string; online: boolean; lastSeenAt: string; rpcUrl?: string; tokenFile?: string };
-export type RemoteThread = IndexRow & { runnerId: string };
-export type RemoteThreads = { runners: RemoteRunner[]; threads: RemoteThread[] };
+export type RemoteRunner = { id: string; name: string; icon?: string; online: boolean; lastSeenAt: string; followProblem?: string };
+// `moving`: set by the main Mac's runner for a move it knows of (main.ts
+// remoteMoving), never by the backend's rows.
+export type RemoteThread = IndexRow & { runnerId: string; moving?: import('./moves.ts').ThreadMoving };
+// `order`: Mike's runner order (backend API 58), every runner's id, this
+// one's too, for the app's Settings > Runners. Left out before it's heard.
+export type RemoteThreads = { runners: RemoteRunner[]; threads: RemoteThread[]; order?: string[]; ready?: boolean };
 
-type RawRunner = { runnerId: string; name: string; icon?: string; lastSeenAt: number; rpcUrl?: string };
+type RawRunner = { runnerId: string; name: string; icon?: string; lastSeenAt: number; followProblem?: string };
 type SinceRow = RemoteThread & { updatedMs?: number; deleted?: boolean };
 
 const FLUSH_MS = 1000;
@@ -59,7 +63,7 @@ const ONLINE_MS = 3 * 60_000;
 const WATCH_CHECK_MS = 15_000;
 const UNWATCH_AFTER_MS = 2 * 60_000;
 
-export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = true, withAsked = true): IndexRow {
+export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = true, withAsked = true, withKeywords = true): IndexRow {
   const row: IndexRow = {
     threadId: t.id,
     title: t.title,
@@ -80,6 +84,8 @@ export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = t
   // Changes only when Mike sends, which moves the status anyway, so it
   // costs no writes of its own.
   if (withAsked && t.asked) row.asked = t.asked;
+  // Changes after a look or once from the keyword sweep, so rarely.
+  if (withKeywords && t.keywords) row.keywords = t.keywords;
   if (withStartedBy && t.startedBy) {
     // Not the thread's id: only the row's tooltip uses this, by that title.
     const { kind, label, icon, threadTitle, why } = t.startedBy;
@@ -92,12 +98,6 @@ export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = t
 function writeKey(r: IndexRow): string {
   const { preview: _p, lastActivityAt: _l, ...rest } = r;
   return digest(JSON.stringify(rest));
-}
-
-// Where another runner's token goes on this Mac, copied in once, so the app
-// can open its threads (`tokenFile` on RemoteRunner).
-export function runnerTokenFile(home: string, runnerId: string): string {
-  return path.join(home, 'secrets', 'runners', `${runnerId}.token`);
 }
 
 export class ThreadIndex {
@@ -117,17 +117,23 @@ export class ThreadIndex {
     takesStars?: () => boolean;
     // Whether it knows `asked` (API 32).
     takesAsked?: () => boolean;
+    // Whether it knows `keywords` (API 74).
+    takesKeywords?: () => boolean;
     // Whether the backend can answer with only the rows changed since the
     // last answer (API 29). Without it, every re-run reads every row.
     takesSince?: () => boolean;
+    // Whether the backend has the runner order for the main key (API 58).
+    takesOrder?: () => boolean;
     // Whether a Mac app is connected to this runner. Only an app shows the
     // other runners' threads, so with none there's nothing to watch them
     // for. Left out, they're always watched.
     appConnected?: () => boolean;
     // What was sent before the runner last stopped (sync-cache.ts): a start
     // then writes only what changed, and doesn't read every row to prune.
-    seed?: () => { at: number; rows: Record<string, string>; removed?: string[] } | undefined;
+    seed?: () => { at: number; rows: Record<string, string>; removed?: string[]; archived?: boolean } | undefined;
     onSent?: () => void;
+    // A thread finishing on the release that handed over (sync.ts SyncDeps).
+    elsewhere?: (threadId: string) => boolean;
   };
   private running = false;
   private sent = new Map<string, string>(); // threadId -> writeKey as sent
@@ -141,8 +147,18 @@ export class ThreadIndex {
   private unlisten?: () => void;
   private unsubscribe?: () => void;
   private remote: RemoteThreads = { runners: [], threads: [] };
+  // Mike's runner order, watched with the other runners (API 58).
+  private order?: string[];
+  private unsubOrder?: () => void;
+  // A backend before API 54 dropped a runner key's archived rows while this
+  // remembered them as sent: they go once more, then this says so (snapshot).
+  private archivedSent = false;
+  private archivedWanted = false;
   // The backend said this runner's key can't read other runners' threads.
   private refused = false;
+  // Whether the list has had the backend's answer since the watch started
+  // (or been refused), so the agent tools wait for it only until then.
+  private answered = false;
   private watchTimer?: TimerHandle;
   private appGoneAt?: number;
   // Watching only what changed (API 29): the other runners, their rows by
@@ -168,9 +184,18 @@ export class ThreadIndex {
     if (seed) {
       this.sent = new Map(Object.entries(seed.rows));
       this.fullAt = seed.at;
+      this.archivedSent = seed.archived === true;
       this.full = false;
       const here = new Set(this.deps.host.list(['inbox', 'snoozed', 'archived']).map((t) => t.id));
       for (const id of seed.removed ?? []) if (!here.has(id)) this.removed.add(id);
+      // One the file says is up whose thread isn't here (nor finishing on the
+      // release before): deleted while sync wasn't listening. A start from the
+      // file has no full write to drop it. Written again if it turns up.
+      for (const id of [...this.sent.keys()]) {
+        if (here.has(id) || this.deps.elsewhere?.(id)) continue;
+        this.sent.delete(id);
+        this.removed.add(id);
+      }
     }
     for (const t of this.deps.host.list(['inbox', 'snoozed', 'archived'])) this.mark(t);
     this.unlisten = this.deps.host.onNotification((n) => {
@@ -183,6 +208,10 @@ export class ThreadIndex {
       } else return;
       this.schedule();
     });
+    if (this.archivedWanted) {
+      this.archivedWanted = false;
+      this.resendArchived();
+    }
     this.schedule(0);
     this.appGoneAt = undefined;
     if (this.deps.appConnected) this.checkWatch();
@@ -208,7 +237,12 @@ export class ThreadIndex {
       this.appGoneAt = undefined;
       this.watch();
     }
-    return this.withTokens(this.remote);
+    return { ...this.remote, ready: this.heard() };
+  }
+
+  /** Whether the list has had an answer (or a refusal) to give, for a caller that can wait a moment for one. */
+  heard(): boolean {
+    return this.answered || !this.deps.subscribe;
   }
 
   /** What was last heard, without starting the watch or looking for token files (relay.ts asks on every request). */
@@ -218,7 +252,10 @@ export class ThreadIndex {
 
   private watch(): void {
     if (this.unsubscribe || !this.deps.subscribe || this.refused) return;
+    // What was heard before may be old by now: the tools wait for this watch's answer.
+    this.answered = false;
     const failed = (e: Error) => this.watchFailed(e);
+    this.watchOrder();
     this.watchingSince = this.deps.takesSince?.() ?? false;
     if (this.watchingSince) {
       // A heartbeat re-runs only this small read; the rows are watched
@@ -226,7 +263,12 @@ export class ThreadIndex {
       this.unsubscribe = this.deps.subscribe('sync:otherRunnersList', { key: this.deps.key, runnerId: this.deps.runnerId }, (v) => this.onRunners(v), failed);
       return;
     }
-    this.unsubscribe = this.deps.subscribe('sync:otherRunnersThreads', { key: this.deps.key, runnerId: this.deps.runnerId }, (v) => this.onRemote(v), failed);
+    this.unsubscribe = this.deps.subscribe('sync:otherRunnersThreads', { key: this.deps.key, runnerId: this.deps.runnerId }, (v) => {
+      // The whole list in one answer (before API 29). With API 29,
+      // onRunners and onRows say when it's in, as both come through onRemote.
+      this.answered = true;
+      this.onRemote(v);
+    }, failed);
   }
 
   // What was last heard stays, so an app connecting again sees the other
@@ -234,6 +276,8 @@ export class ThreadIndex {
   private unwatch(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.unsubOrder?.();
+    this.unsubOrder = undefined;
     this.unsubRows?.();
     this.unsubRows = undefined;
     this.rowsKey = undefined;
@@ -242,8 +286,25 @@ export class ThreadIndex {
     this.runnersHeard = [];
   }
 
+  // One small row, re-run only when Mike moves a runner. A failure leaves
+  // the app's list in the order it had, so it's only logged.
+  private watchOrder(): void {
+    if (this.unsubOrder || !this.deps.subscribe || !this.deps.takesOrder?.()) return;
+    this.unsubOrder = this.deps.subscribe(
+      'sync:runnerOrder',
+      { key: this.deps.key },
+      (v) => {
+        this.order = Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+        this.remote = { ...this.remote, order: this.order };
+        this.deps.publish?.({ method: 'remoteThreads.updated', params: { ...this.remote, ready: this.heard() } });
+      },
+      (e) => this.deps.log.warn('the runner order subscription failed', { error: String(e) }),
+    );
+  }
+
   private onRunners(v: unknown): void {
     this.runnersHeard = Array.isArray(v) ? (v as RawRunner[]) : [];
+    if (!this.runnersHeard.length) this.answered = true;
     const ids = new Set(this.runnersHeard.map((r) => r.runnerId));
     for (const id of [...this.rows.keys()]) if (!ids.has(id)) this.rows.delete(id);
     for (const id of [...this.since.keys()]) if (!ids.has(id)) this.since.delete(id);
@@ -283,12 +344,16 @@ export class ThreadIndex {
       this.deps.log.warn('the other runners’ threads subscription failed', { error: String(e) });
       return;
     }
+    // A refusal is authoritative: there are no accessible remote rows.
+    // A transient error before the first answer is still an unready list.
+    this.answered = true;
     if (!this.refused) this.deps.log.info('not watching the other runners’ threads: this runner has a runner key, and only the main Mac’s key reads them', { error: refused });
     this.refused = true;
     this.unwatch();
   }
 
   private onRows(v: unknown, asked: { runnerId: string; since?: number }[]): void {
+    this.answered = true;
     const got = Array.isArray(v) ? (v as SinceRow[]) : [];
     for (const a of asked) {
       const mine = got.filter((r) => r.runnerId === a.runnerId);
@@ -332,9 +397,9 @@ export class ThreadIndex {
   }
 
   /** For sync-cache.ts: undefined until a full write has finished. */
-  snapshot(): { at: number; rows: Record<string, string>; removed?: string[] } | undefined {
+  snapshot(): { at: number; rows: Record<string, string>; removed?: string[]; archived?: boolean } | undefined {
     if (this.full || !this.fullAt) return undefined;
-    return { at: this.fullAt, rows: Object.fromEntries(this.sent), ...(this.removed.size || this.removing.length ? { removed: [...new Set([...this.removed, ...this.removing])] } : {}) };
+    return { at: this.fullAt, rows: Object.fromEntries(this.sent), ...(this.archivedSent ? { archived: true } : {}), ...(this.removed.size || this.removing.length ? { removed: [...new Set([...this.removed, ...this.removing])] } : {}) };
   }
 
   /** The deployment doesn't know this runner: everything goes again. */
@@ -347,6 +412,26 @@ export class ThreadIndex {
   }
 
   /** The backend got new enough for what rows held back: they go again. */
+  /** Once a backend keeps a runner key's archived rows (API 54): those it dropped go again, once. */
+  resendArchived(): void {
+    if (this.archivedSent) return;
+    // Heard before the index has started (the heartbeat comes first): at start.
+    if (!this.running) {
+      this.archivedWanted = true;
+      return;
+    }
+    this.archivedSent = true;
+    let n = 0;
+    for (const t of this.deps.host.list(['archived'])) {
+      if (!t.archivedAt) continue;
+      this.sent.delete(t.id);
+      this.mark(t);
+      n++;
+    }
+    if (n) this.deps.log.info('thread index: sending archived threads again', { threads: n });
+    this.schedule();
+  }
+
   refresh(): void {
     if (!this.running) return;
     // Now able to watch only what changed: start the watch over that way.
@@ -354,12 +439,14 @@ export class ThreadIndex {
       this.unwatch();
       this.watch();
     }
+    // The backend's taken the runner order since the watch began.
+    if (this.unsubscribe) this.watchOrder();
     for (const t of this.deps.host.list(['inbox', 'snoozed', 'archived'])) this.mark(t);
     this.schedule();
   }
 
   private mark(t: ThreadSummary): void {
-    const row = toIndexRow(t, this.deps.takesStartedBy?.() ?? true, this.deps.takesStars?.() ?? true, this.deps.takesAsked?.() ?? true);
+    const row = toIndexRow(t, this.deps.takesStartedBy?.() ?? true, this.deps.takesStars?.() ?? true, this.deps.takesAsked?.() ?? true, this.deps.takesKeywords?.() ?? true);
     if (this.sent.get(t.id) === writeKey(row)) {
       this.dirty.delete(t.id);
       return;
@@ -433,21 +520,14 @@ export class ThreadIndex {
           ...(r.icon ? { icon: r.icon } : {}),
           online: now - r.lastSeenAt < ONLINE_MS,
           lastSeenAt: new Date(r.lastSeenAt).toISOString(),
-          ...(r.rpcUrl ? { rpcUrl: r.rpcUrl } : {}),
+          ...(r.followProblem ? { followProblem: r.followProblem } : {}),
         })),
-      threads: value?.threads ?? [],
+      // Only ids of a thread id's shape reach the apps and the agent tools
+      // (thread-id.ts): the backend kept whatever a runner wrote before it
+      // checked, and an extra Mac may be compromised.
+      threads: (value?.threads ?? []).filter((t) => isThreadIdShape(t?.threadId)),
+      ...(this.order ? { order: this.order } : {}),
     };
-    this.deps.publish?.({ method: 'remoteThreads.updated', params: this.withTokens(this.remote) });
-  }
-
-  // The token file is named only when it's there: no file, no way in.
-  private withTokens(r: RemoteThreads): RemoteThreads {
-    return {
-      threads: r.threads,
-      runners: r.runners.map((x) => {
-        const file = runnerTokenFile(this.deps.home, x.id);
-        return fs.existsSync(file) ? { ...x, tokenFile: file } : x;
-      }),
-    };
+    this.deps.publish?.({ method: 'remoteThreads.updated', params: { ...this.remote, ready: this.heard() } });
   }
 }

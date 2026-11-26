@@ -11,7 +11,6 @@ public enum UpdatesText {
         public var staged: String?    // short commit waiting to be swapped in
         public var building: Bool
         public var failed: Bool
-        /// askBeforeUpdating: a staged build waits for Restart to Update.
         public var asks: Bool
 
         public init(running: String? = nil, staged: String? = nil, building: Bool = false, failed: Bool = false, asks: Bool = false) {
@@ -29,12 +28,7 @@ public enum UpdatesText {
     /// the runner: the icon's grey dot. The icon itself is always there
     /// since the CLIs' versions moved into its panel (28 Oct).
     public static func shown(app: AppSide, runner: RunnerUpdates?) -> Bool {
-        app.isPending || app.failed || runner?.isPending == true || runner?.failed == true || fromMike(runner) || runnerAvailable(runner)
-    }
-
-    /// A runner update waiting for Install (askBeforeUpdating).
-    public static func runnerAvailable(_ runner: RunnerUpdates?) -> Bool {
-        runner?.state == "available"
+        app.isPending || app.failed || runner?.isPending == true || runner?.failed == true || runnerAvailable(runner) || fromMike(runner) || notFollowing(runner)
     }
 
     /// A release of Mike's this copy's main doesn't have yet (protocol
@@ -56,6 +50,7 @@ public enum UpdatesText {
         var lines: [String] = []
         if app.isPending || app.failed || runner?.isPending == true || runner?.failed == true || runnerAvailable(runner) { lines.append(tooltip(app: app, runner: runner)) }
         if let line = upstreamTooltip(runner?.upstream) { lines.append(line) }
+        if notFollowing(runner) { lines.append("A runner isn't following GitHub's main") }
         for cli in clis where cliPending(cli) {
             lines.append(CliText.bannerText(cli) ?? CliText.statusLine(cli))
         }
@@ -70,10 +65,22 @@ public enum UpdatesText {
     /// "the blue dot usually indicates there's something for me to action").
     /// New changes from Mike want him too: they only come in when he says
     /// (docs/setup-and-updates.md 2.3, "Ask by default", 29 Oct).
-    /// With askBeforeUpdating, an update waiting for Install or Restart to
-    /// Update wants him too (Yuriy, 6 Nov).
     public static func needsYou(app: AppSide, runner: RunnerUpdates?) -> Bool {
-        runner?.launcherChanged == true || fromMike(runner) || runnerAvailable(runner) || (app.asks && app.staged != nil)
+        (app.asks && app.staged != nil) || runnerAvailable(runner) || runner?.launcherChanged == true || fromMike(runner) || notFollowing(runner)
+    }
+
+    public static func runnerAvailable(_ runner: RunnerUpdates?) -> Bool { runner?.state == "available" }
+
+    /// A machine that isn't following GitHub's main: nothing fixes that by
+    /// itself, and bruce sat three days behind unnoticed (9 Nov).
+    static func notFollowing(_ u: RunnerUpdates?) -> Bool {
+        u?.followProblem != nil || u?.behindRunners.isEmpty == false
+    }
+
+    /// One line for each machine that isn't following GitHub's main.
+    public static func followLines(_ u: RunnerUpdates) -> [String] {
+        (u.followProblem.map { ["This runner isn't following GitHub's main properly: \($0)"] } ?? [])
+            + u.behindRunners.map { "\($0.name) isn't following GitHub's main properly: \($0.problem)" }
     }
 
     /// "12 new changes from Mike", for the icon's tooltip.
@@ -86,6 +93,9 @@ public enum UpdatesText {
     /// why it can't tell. Nil when there's nothing to say (no upstream).
     public static func upstreamLine(_ u: RunnerUpdates.Upstream?) -> String? {
         guard let u else { return nil }
+        // Held comes first: it's the one that wants something doing (a red
+        // build on main), and the last tag is still in tb status.
+        if let why = u.heldWhy, u.state == "off" { return "Your next release for everyone else is waiting: \(why)." }
         if let tag = u.publishedTag, u.state == "off" { return "Your last release for everyone else is \(tag)." }
         switch u.state {
         case "available":
@@ -103,6 +113,24 @@ public enum UpdatesText {
         }
     }
 
+    /// What the From Mike section lists under a release: the plain-words
+    /// notes Mike's runner wrote, a heading per release when there's more
+    /// than one, or (from older tags) the first commit subjects.
+    public static func releaseLines(_ r: RunnerUpdates.Upstream.Release) -> [(heading: String?, lines: [String])] {
+        guard !r.notes.isEmpty else { return [(nil, Array(r.subjects.prefix(5)))] }
+        if r.notes.count == 1, r.notes[0].tag == r.tag { return [(nil, r.notes[0].lines)] }
+        var groups = r.notes.map { note in
+            let date = releaseDate(note.tag)
+            return (heading: Optional(date.hasPrefix("of ") ? String(date.dropFirst(3)) : date), lines: note.lines)
+        }
+        // An older runner may supply notes only for older tags. Keep those
+        // dated, and show the subjects so the newest changes remain visible.
+        if !r.notes.contains(where: { $0.tag == r.tag }), !r.subjects.isEmpty {
+            groups.append((heading: "Every change", lines: Array(r.subjects.prefix(5))))
+        }
+        return groups
+    }
+
     /// "release/2026-10-30" as "of 30 Oct".
     public static func releaseDate(_ tag: String) -> String {
         let date = tag.hasPrefix("release/") ? String(tag.dropFirst("release/".count)) : tag
@@ -114,14 +142,21 @@ public enum UpdatesText {
 
     /// The first message of the thread Bring them in starts.
     public static func bringInPrompt(_ r: RunnerUpdates.Upstream.Release) -> String {
-        "Bring in Mike's release \(r.tag) (\(r.changes) new change\(r.changes == 1 ? "" : "s")) to this copy of Threadbear. Follow docs/bringing-in-updates.md, and ask me before it lands."
+        "Bring in Mike's release \(r.tag) (\(r.changes) new change\(r.changes == 1 ? "" : "s")) to this copy of Threadbear.\(commitLine(r)) Follow docs/bringing-in-updates.md, and ask me before it lands."
+    }
+
+    /// The commit the runner checked the release's signature for, so the
+    /// thread merges that and not a ref a later fetch could have moved.
+    static func commitLine(_ r: RunnerUpdates.Upstream.Release, merge: Bool = true) -> String {
+        guard let c = r.commit, c.range(of: "^[0-9a-f]{40}([0-9a-f]{24})?$", options: .regularExpression) != nil else { return "" }
+        return merge ? " Merge its commit \(c), the one its signature was checked for." : " Its commit is \(c), the one its signature was checked for."
     }
 
     /// Let's Discuss: the same release, talked through before anything
     /// changes (Mike, 4 Nov 2026), for someone who wants to know what it
     /// does to their own changes first.
     public static func discussPrompt(_ r: RunnerUpdates.Upstream.Release) -> String {
-        "Mike's release \(r.tag) has \(r.changes) new change\(r.changes == 1 ? "" : "s") for this copy of Threadbear. Before bringing any of it in, talk me through it: what's in it that I'd notice, anything that touches or clashes with the changes I've made in this copy, and anything risky. Section 1 of docs/bringing-in-updates.md says how to see both sides. Don't change anything yet; once we've talked it over, I'll say whether to bring it in, and then follow that doc."
+        "Mike's release \(r.tag) has \(r.changes) new change\(r.changes == 1 ? "" : "s") for this copy of Threadbear. Before bringing any of it in, talk me through it: what's in it that I'd notice, anything that touches or clashes with the changes I've made in this copy, and anything risky. Section 1 of docs/bringing-in-updates.md says how to see both sides.\(commitLine(r, merge: false)) Don't change anything yet; once we've talked it over, I'll say whether to bring it in, and then follow that doc."
     }
 
     /// The icon's tooltip. A failure is said, as it shares the grey dot
@@ -143,7 +178,7 @@ public enum UpdatesText {
     }
 
     public static func appLine(_ a: AppSide) -> String {
-        if let staged = a.staged, a.asks { return "The app's next version (\(staged)) is ready. It switches in when you restart the app." }
+        if let staged = a.staged, a.asks { return "The app's next version (\(staged)) is ready. Restart to Update when you're ready." }
         if let staged = a.staged { return "The app's next version (\(staged)) is ready. It switches in when you're not using the app, or now." }
         if a.building { return "Building the app from main." }
         if a.failed { return "The app's last build from main failed. The log says why." }
@@ -165,7 +200,7 @@ public enum UpdatesText {
         let at = u.commit.map { " at \($0)" } ?? ""
         let what = u.subject.map { ": \($0)" } ?? ""
         switch u.state {
-        case "available": return "A runner update is ready to install, from main\(at)\(what)."
+        case "available": return "An update from main\(at)\(what) is ready to install."
         case "building": return "Building the runner from main\(at)\(what)."
         case "waiting": return "The runner from main\(at) is built and starting."
         case "failed": return "The runner couldn't update to main\(at)\(u.reason.map { ": \($0)" } ?? ".")"
@@ -195,7 +230,7 @@ public enum UpdatesText {
     /// Every runner line in order, or the one that says there's nothing.
     public static func runnerLines(_ u: RunnerUpdates?) -> [String] {
         guard let u else { return ["This runner doesn't say how its updates are going."] }
-        let out = [buildLine(u), oldRunnersLine(u), launcherLine(u)].compactMap { $0 }
+        let out = [buildLine(u), oldRunnersLine(u), launcherLine(u)].compactMap { $0 } + followLines(u)
         return out.isEmpty ? ["The runner is up to date."] : out
     }
 

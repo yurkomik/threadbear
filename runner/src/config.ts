@@ -1,12 +1,17 @@
 import fs from 'node:fs';
+import { readSandbox, type SandboxConfig } from './sandbox.ts';
 import os from 'node:os';
 import path from 'node:path';
+import { extraUpdatesFrom, type ExtraUpdate } from './updates/extra.ts';
 import crypto from 'node:crypto';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { RELEASE } from './release.ts';
-import { findGateway, gatewayBase } from './connectors.ts';
+import { gatewayBase, gatewayUrlFrom } from './connectors.ts';
+import { credentialUrlProblem } from './secure-url.ts';
+import { parseLabReviewers, type LabReviewer } from './lab-reviewers.ts';
 import { findGatewayClient } from './notion-tasks.ts';
-import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type Provider } from './protocol.ts';
+import { onPath } from './adapters/acp/agents.ts';
+import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type PermissionMode, type Provider } from './protocol.ts';
 
 // <package version>+<release id>, or +source when run from a checkout.
 export const RUNNER_VERSION = RELEASE.version;
@@ -32,16 +37,26 @@ export const DEFAULT_POOL_FOLDERS: Record<string, string[]> = {};
 export type CliUpdatesConfig = {
   claude: CliPolicy;
   codex: CliPolicy;
+  // The ACP agents: absent is off, as they have no version feed to notify from.
+  cursor?: CliPolicy;
+  opencode?: CliPolicy;
+  grok?: CliPolicy;
   checkMinutes: number;
   keepCodexVersions: number; // Codex copies kept under <home>/tools/codex
+  // Other CLIs' update commands, run daily (updates/extra.ts). None by default.
+  extra?: ExtraUpdate[];
 };
-export const DEFAULT_CLI_UPDATES: CliUpdatesConfig = { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2 };
+export const DEFAULT_CLI_UPDATES: CliUpdatesConfig = { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2, extra: [] };
 
 // Everything that differs between the real install and a test lives here, so
 // tests can point THREADBEAR_HOME and THREADBEAR_PORT somewhere harmless and
 // never touch ~/Library/Application Support/Threadbear.
 export type Config = {
   home: string; // data dir
+  // Account discovery uses the environment loadConfig was given, which may
+  // differ from this process's (a test or an embedded runner).
+  userHome: string;
+  pathEnv: string;
   port: number;
   host: string;
   logFile: string;
@@ -63,6 +78,11 @@ export type Config = {
     model?: string;
     models?: Partial<Record<Provider, string>>;
     efforts?: Partial<Record<Provider, EffortLevel>>;
+    // The mode a thread that names none starts on (the phone, the website,
+    // tb new, a schedule without one) and the app's composer starts on.
+    // Unset is full, so an install from before it changes nothing; setup
+    // writes "auto" into a new install's runner.json (scripts/setup.mjs).
+    permissionMode?: DefaultMode;
   };
   // Where accounts are discovered. Tests can narrow these.
   claudeMainDir: string;
@@ -75,6 +95,11 @@ export type Config = {
   // Threadbear's own copy (<home>/tools/codex/current), or until there is
   // one the codex next to the runner's Node; never ~/.local/bin/codex.
   codexPath?: string;
+  // Used as is by the ACP agents (adapters/acp/agents.ts), else wherever
+  // each is installed.
+  cursorPath?: string;
+  opencodePath?: string;
+  grokPath?: string;
   codexArgs: string[]; // extra `codex app-server` arguments
   codexMainDir: string; // codex-main's CODEX_HOME
   tokenStatsLimitsFile: string; // Token Stats' limits.json, read only
@@ -85,6 +110,8 @@ export type Config = {
   tokenTally?: boolean;
   accountNotes: Record<string, string>;
   poolFolders?: Record<string, string[]>;
+  // Folders whose threads run their CLI in a container (sandbox.ts).
+  sandbox?: SandboxConfig;
   // runner.json's pools as written (pools.ts readPools checks each);
   // absent means the built-in ones. pools.save replaces it.
   pools?: unknown[];
@@ -99,9 +126,22 @@ export type Config = {
   // and a headline, and the agent's message straight after it is the
   // turn's reply. Off by default while Mike tries it (1 Nov 2026).
   oneReply: boolean;
+  // Review by another lab (runner/lab-review.ts): a turn that changed code
+  // and needs nothing is reviewed on the other provider before it counts as
+  // done. On unless runner.json has `labReview: false` (Settings > General);
+  // an experiment from 6 Nov until Mike made it standard on 10 Nov 2026.
+  labReview: boolean;
+  // Who reviews, in Mike's order (runner.json `labReviewers`, Settings >
+  // General > Code review): the first of another lab with a login that has room does it,
+  // on its model and effort if it names them. Unset is Codex then Claude,
+  // which is the other provider for either (lab-review.ts, reviewLogin).
+  labReviewers?: LabReviewer[];
+  // Keep the Mac out of idle sleep while threads work (keep-awake.ts). On
+  // unless runner.json says `keepAwake: false` (Settings > General).
+  keepAwake: boolean;
   // Mike's runner tags a signed release of main once a day for everyone
   // else's copy (src/upstream.ts): runner.json `releases`.
-  releases?: { publish: boolean; signingKey?: string };
+  releases?: { publish: boolean; signingKey?: string; signingProvider?: string };
   // The runner's own model calls (src/models/): the pool whose Claude
   // logins answer them (null: none, so no small jobs) and folders whose
   // threads are never sent.
@@ -109,7 +149,9 @@ export type Config = {
   // The Convex mirror (src/sync.ts): the project's URL, whether it's on,
   // the name the phone shows for this runner and its id (made once).
   // THREADBEAR_SYNC=off turns it off for tests and dev runners.
-  sync: { enabled: boolean; url?: string; name?: string; runnerId?: string; icon?: string; rpcUrl?: string; pastedPictures?: boolean; full?: boolean };
+  // urlRefused: why the configured url isn't used (plain http off this
+  // Mac, secure-url.ts), so sync is off and tb status says why.
+  sync: { enabled: boolean; url?: string; urlRefused?: string; site?: string; name?: string; runnerId?: string; icon?: string; pastedPictures?: boolean; full?: boolean; fullAsked?: string; usageWarning?: boolean };
   // The silent on-device secret check (src/secret-check.ts): off unless asked.
   secretCheck?: boolean;
   // Mike's Connectors gateway's base URL (connectors.ts), for the app's
@@ -119,6 +161,9 @@ export type Config = {
   // Authorization header, for reading projects' Notion boards
   // (notion-tasks.ts). Only with connectorsUrl.
   connectorsClient?: { mcpUrl: string; headersHelper: string };
+  // Why a configured gateway URL isn't used (plain http off this Mac,
+  // secure-url.ts): the Connectors panel's off state and the log say it.
+  connectorsRefused?: string;
 };
 
 export type RunnerJson = {
@@ -136,37 +181,68 @@ export type RunnerJson = {
     model?: string;
     models?: Partial<Record<Provider, string>>;
     efforts?: Partial<Record<Provider, EffortLevel>>;
+    permissionMode?: DefaultMode;
   };
   claudePath?: string;
   idleMinutes?: number;
   maxLiveCLIs?: number;
   codexPath?: string;
+  cursorPath?: string;
+  opencodePath?: string;
+  grokPath?: string;
   codexArgs?: string[];
   cliUpdates?: Partial<CliUpdatesConfig>;
   accountNotes?: Record<string, string>;
   poolFolders?: Record<string, string[]>;
+  sandbox?: unknown;
   pools?: unknown[];
   followMain?: boolean;
-  // Following main waits for Install (settings.ts); off unless true.
   askBeforeUpdating?: boolean;
+  // This machine's main is GitHub's (follow-origin.ts): read by that file,
+  // each time, so it needs no restart.
+  followOrigin?: boolean;
+  // The ssh host that ./check.sh sends the repo's checks to, so suites and
+  // the app's test windows stay off this Mac (scripts/check-remote.sh), or
+  // checkHosts, several tried in order, which wins (a check.sh from before
+  // the list reads only checkHost). Trusted to run tests only: never to build
+  // anything this Mac then runs (updateBuildHosts).
+  checkHost?: string;
+  checkHosts?: string[];
+  // The ssh hosts the installed GPUI app's update is built on, tried in order
+  // (desktop/scripts/stage-update.sh): what one sends back is what this Mac
+  // runs next, so a host goes here only by the owner's choice, never because
+  // it's a check host (Daybreak 108, 12 Nov 2026). With check hosts but none
+  // of these the app builds nothing; with neither it builds on this Mac.
+  updateBuildHosts?: string[];
+  // How far below normal the builds and tests Threadbear starts itself run:
+  // 'background', 'low' (the default) or 'normal' (background.ts). check.sh
+  // reads it too, for its fallback when no check host answers.
+  jobPriority?: string;
   bulletReplies?: boolean;
   oneReply?: boolean;
+  labReview?: boolean;
+  labReviewers?: unknown;
+  keepAwake?: boolean;
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
-  releases?: { publish?: boolean; signingKey?: string; bringIn?: number | 'important' | 'off' };
+  releases?: { publish?: boolean; signingKey?: string; signingProvider?: string; bringIn?: number | 'important' | 'off' };
   models?: { pool?: string | null; privateFolders?: string[] };
-  // trust.always: folders (and their worktrees) whose patches and Claude
-  // settings load without asking, like Threadbear's own checkout: your own
-  // repos, whose hooks change too often to re-trust each version.
+  // Locally managed checkouts whose patches and Claude settings load without prompting.
   trust?: { always?: string[] };
   // icon: an SF Symbol for this runner in lists (machine.ts works one out).
-  // rpcUrl: how a Mac app reaches this runner over the tailnet (step 6 part 2).
+  // An rpcUrl left from the direct link between Macs (gone 13 Nov 2026) is ignored.
   // full: true sends tool output to your Convex deployment as well, scrubbed first
-  // (docs/full-convex.md). Off unless you say so.
+  // (docs/full-convex.md). Unset to start: the main runner asks once, when a
+  // phone, the website or another machine would show it (convex-use.ts), noting
+  // when in fullAsked.
+  // usageWarning: false hides tb status's warning near Convex's Free limits.
   // pastedPictures: false keeps pictures you paste off your Convex deployment
   // (docs/on-your-mac.md).
-  sync?: { enabled?: boolean; url?: string; name?: string; runnerId?: string; icon?: string; rpcUrl?: string; pastedPictures?: boolean; full?: boolean };
+  sync?: { enabled?: boolean; url?: string; site?: string; name?: string; runnerId?: string; icon?: string; pastedPictures?: boolean; full?: boolean; fullAsked?: string; fullAskedThread?: string; fullAskedQuestion?: string; usageWarning?: boolean };
   secretCheck?: { enabled?: boolean };
+  // Days after a thread is archived that housekeeping clears its pictures
+  // (housekeeping.ts). Absent: they're kept. Mike's runners set 30.
+  archivedMediaDays?: number;
   // Features still being tried out, each off unless it says (experiments.ts).
   experiments?: Record<string, boolean>;
   // The gateway, when it isn't the `connectors` MCP server in
@@ -174,32 +250,150 @@ export type RunnerJson = {
   connectors?: { url?: string; enabled?: boolean; headersHelper?: string };
 };
 
-export function defaultHome(): string {
-  return path.join(os.homedir(), 'Library', 'Application Support', 'Threadbear');
+// What defaults.permissionMode may be. Not Plan first: that waits for Mike
+// to approve a plan, so a thread nobody's watching (a schedule, one from
+// the phone) would only sit there.
+export type DefaultMode = Exclude<PermissionMode, 'plan'>;
+function labReviewersFrom(v: unknown): { labReviewers?: LabReviewer[] } {
+  const list = parseLabReviewers(v);
+  return list ? { labReviewers: list } : {};
 }
 
-export function expandHome(p: string): string {
-  if (p === '~') return os.homedir();
-  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+export function defaultModeOf(v: unknown): DefaultMode | undefined {
+  return v === 'full' || v === 'ask' || v === 'auto' ? v : undefined;
+}
+
+export function alwaysTrusted(home: string): string[] {
+  const folders = readRunnerJson(home).trust?.always;
+  if (!Array.isArray(folders)) return [];
+  return folders.filter((folder): folder is string => typeof folder === 'string')
+    .map((folder) => expandHome(folder.trim())).filter((folder) => path.isAbsolute(folder));
+}
+
+export function defaultHome(userHome = os.homedir()): string {
+  return path.join(userHome, 'Library', 'Application Support', 'Threadbear');
+}
+
+export function expandHome(p: string, userHome = os.homedir()): string {
+  if (p === '~') return userHome;
+  if (p.startsWith('~/')) return path.join(userHome, p.slice(2));
   return p;
 }
 
-// runner.json `trust.always`, as absolute paths.
-export function alwaysTrusted(home: string): string[] {
-  const always = readRunnerJson(home).trust?.always;
-  return Array.isArray(always) ? always.filter((p): p is string => typeof p === 'string' && p.trim() !== '').map(expandHome) : [];
+// Claude Code's native install (~/.local/bin/claude) first, then a claude on
+// the runner's PATH, which is where npm and Homebrew put theirs. Kept as the
+// link they made rather than where it points, so an update that moves the
+// link is followed. With neither, the native path, which the runner's notice
+// then says is missing. Only ~/.local/bin counted until 13 Nov 2026, though
+// INSTALL.md said the PATH's would do (jayehzzz's fork).
+function findClaude(pathEnv: string, userHome: string): string {
+  const native = path.join(userHome, '.local', 'bin', 'claude');
+  if (onPath('claude', path.dirname(native))) return native;
+  return onPath('claude', pathEnv) ?? native;
 }
 
+// A runner.json that's there but doesn't read as a JSON object: a hand edit
+// with a trailing comma, a stray character, an empty file. Every write to
+// runner.json reads it first and writes back what it read plus a change, so
+// reading this as {} rewrote the file with almost nothing in it (accounts,
+// pools, experiments gone) and a new runner id, which Convex then took for a
+// new runner (9 Nov review). Now nothing writes it until it reads again,
+// and the runner won't start (main.ts).
+export class RunnerJsonError extends Error {
+  readonly file: string;
+  readonly problem: string;
+  constructor(file: string, problem: string) {
+    super(`${file} isn't valid JSON, so the runner won't start or change it until it is: ${problem}. Fix it by hand, or move it aside to start afresh.`);
+    this.name = 'RunnerJsonError';
+    this.file = file;
+    this.problem = problem;
+  }
+}
+
+// What's wrong with JSON that didn't parse, in words that never quote it:
+// V8's message can carry a stretch of the file ("Unexpected token '}',
+// "...secret..." is not valid JSON"), and this goes to the log, an RPC
+// error and, through a logged warning, Sentry. Only its generic part and a
+// line and column worked out here.
+export function jsonProblem(text: string, error: unknown): string {
+  if (!text.trim()) return 'it is empty';
+  const message = error instanceof Error ? error.message : '';
+  const at = /^(.*?) in JSON at position (\d+)/.exec(message);
+  if (at && !/["']/.test(at[1].replace(/'[,}\]:]'/g, ''))) {
+    const position = Number(at[2]);
+    const before = text.slice(0, position);
+    const line = before.split('\n').length;
+    const column = position - before.lastIndexOf('\n');
+    return `${at[1].charAt(0).toLowerCase()}${at[1].slice(1)}, at line ${line}, column ${column}`;
+  }
+  if (message.startsWith('Unexpected end of JSON input')) return 'it ends partway through';
+  return "it isn't valid JSON (a trailing comma, a missing quote or bracket?)";
+}
+
+// The text of the last runner.json each home read cleanly in this process,
+// for the read-only lookups below while the file is broken mid-run. Text,
+// parsed again for each caller, so none can change another's copy (and a
+// structuredClone of a deeply nested file overflowed the stack).
+const lastGoodRunnerJson = new Map<string, string>();
+
+// runner.json, or {} when there's none yet. Throws RunnerJsonError when it's
+// there but broken, so a caller that writes it back can't wipe it.
 export function readRunnerJson(home: string): RunnerJson {
+  const file = path.join(home, 'runner.json');
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(path.join(home, 'runner.json'), 'utf8')) as RunnerJson;
-  } catch {
-    return {};
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      // A link whose target has gone is a runner.json that's there, not a
+      // first run: reading it as {} made a new runner id and replaced the
+      // link with a plain file.
+      let link = false;
+      try {
+        link = fs.lstatSync(file).isSymbolicLink();
+      } catch {
+        // no file and no link: a first run
+      }
+      if (link) throw new RunnerJsonError(file, "it's a link to a file that isn't there");
+      return {};
+    }
+    throw new RunnerJsonError(file, `it can't be read (${code ?? 'error'})`);
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    throw new RunnerJsonError(file, jsonProblem(text, e));
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new RunnerJsonError(file, 'it holds JSON, but not an object in { }');
+  lastGoodRunnerJson.set(home, text);
+  return json as RunnerJson;
+}
+
+// For lookups that only read (an experiment's switch, a default), so a file
+// broken while the runner is up doesn't make each of them throw: the last
+// copy that read cleanly, or {} if none has. Never write back what this
+// returns; use readRunnerJson for that.
+export function peekRunnerJson(home: string): RunnerJson {
+  try {
+    return readRunnerJson(home);
+  } catch (e) {
+    if (!(e instanceof RunnerJsonError)) throw e;
+    const last = lastGoodRunnerJson.get(home);
+    return last === undefined ? {} : (JSON.parse(last) as RunnerJson);
   }
 }
 
 export function writeRunnerJson(home: string, data: RunnerJson): void {
-  atomicWriteFileSync(path.join(home, 'runner.json'), JSON.stringify(data, null, 2) + '\n');
+  // Throws on a broken file rather than writing over it, whatever the
+  // caller read (or didn't) first. An edit that lands in the moment between
+  // this read and the rename below can still be replaced; nothing short of
+  // a lock every editor honours closes that.
+  readRunnerJson(home);
+  const text = JSON.stringify(data, null, 2) + '\n';
+  atomicWriteFileSync(path.join(home, 'runner.json'), text);
+  lastGoodRunnerJson.set(home, text);
 }
 
 // The app finds the runner through runner.json, so it always names the port
@@ -226,11 +420,16 @@ export function adoptOldNames(env: NodeJS.ProcessEnv): void {
 }
 adoptOldNames(process.env);
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+// `readOnly`: a broken runner.json reads as {} instead of throwing, for a
+// tb command that only looks (tb logs, to see why the runner won't start).
+// Nothing loaded that way may write runner.json.
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnly?: boolean } = {}): Config {
   adoptOldNames(env);
+  const userHome = env.HOME || os.homedir();
+  const expand = (p: string) => expandHome(p, userHome);
   // THREADBEAR_DATA_DIR is the name the Mac app uses for the same override.
-  const home = path.resolve(expandHome(env.THREADBEAR_HOME || env.THREADBEAR_DATA_DIR || defaultHome()));
-  const json = readRunnerJson(home);
+  const home = path.resolve(expand(env.THREADBEAR_HOME || env.THREADBEAR_DATA_DIR || defaultHome(userHome)));
+  const json = opts.readOnly ? peekRunnerJson(home) : readRunnerJson(home);
   const port = Number(env.THREADBEAR_PORT || json.port || DEFAULT_PORT);
   const idleMs = env.THREADBEAR_IDLE_MS
     ? Number(env.THREADBEAR_IDLE_MS)
@@ -241,23 +440,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const efforts = providerMap(json.defaults?.efforts, (v) => (isEffortLevel(v) ? v : undefined));
   return {
     home,
+    userHome,
+    pathEnv: env.PATH ?? '',
     port,
     host: '127.0.0.1',
     maxLive: Number.isFinite(maxLive) && maxLive >= 1 ? Math.floor(maxLive) : DEFAULT_MAX_LIVE,
-    logFile: expandHome(env.THREADBEAR_LOG || path.join(os.homedir(), 'Library', 'Logs', 'threadbear-runner.log')),
-    claudePath: expandHome(env.THREADBEAR_CLAUDE_PATH || json.claudePath || '~/.local/bin/claude'),
+    logFile: expand(env.THREADBEAR_LOG || path.join(userHome, 'Library', 'Logs', 'threadbear-runner.log')),
+    claudePath: expand(env.THREADBEAR_CLAUDE_PATH || json.claudePath || findClaude(env.PATH ?? '', userHome)),
     idleMs,
     defaults: {
-      cwd: expandHome(json.defaults?.cwd || DEFAULT_CWD),
+      cwd: expand(json.defaults?.cwd || DEFAULT_CWD),
       accountId: json.defaults?.accountId,
       ...(nonEmpty(json.defaults?.poolId) ? { poolId: nonEmpty(json.defaults?.poolId) } : {}),
       model: nonEmpty(json.defaults?.model),
       ...(models ? { models } : {}),
       ...(efforts ? { efforts } : {}),
+      ...((m) => (m ? { permissionMode: m } : {}))(defaultModeOf(json.defaults?.permissionMode)),
     },
-    claudeMainDir: expandHome(env.THREADBEAR_CLAUDE_MAIN_DIR || '~/.claude'),
-    claudeMainJson: expandHome(env.THREADBEAR_CLAUDE_MAIN_JSON || '~/.claude.json'),
-    tokenStatsAccountsDir: expandHome(
+    claudeMainDir: expand(env.THREADBEAR_CLAUDE_MAIN_DIR || '~/.claude'),
+    claudeMainJson: expand(env.THREADBEAR_CLAUDE_MAIN_JSON || '~/.claude.json'),
+    tokenStatsAccountsDir: expand(
       env.THREADBEAR_ACCOUNTS_DIR || '~/Library/Application Support/Token Stats/Accounts',
     ),
     accountsDir: path.join(home, 'accounts'),
@@ -266,51 +468,81 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // On unless runner.json turns it off (2 Nov: Mike found it the right
     // balance, and it's no longer in Settings).
     oneReply: json.oneReply !== false,
-    ...(json.releases?.publish === true ? { releases: { publish: true, ...(typeof json.releases.signingKey === 'string' ? { signingKey: expandHome(json.releases.signingKey) } : {}) } } : {}),
+    labReview: json.labReview !== false,
+    ...labReviewersFrom(json.labReviewers),
+    // On for everyone since 10 Nov 2026, after a few days as an experiment
+    // on Mike's Mac; Settings turns it off for anyone who'd rather.
+    keepAwake: json.keepAwake !== false,
+    ...(json.releases?.publish === true ? { releases: { publish: true, ...(typeof json.releases.signingKey === 'string' ? { signingKey: expand(json.releases.signingKey) } : {}), ...(typeof json.releases.signingProvider === 'string' ? { signingProvider: expand(json.releases.signingProvider) } : {}) } } : {}),
     models: modelSettingsFrom(json),
-    ...(codexPath ? { codexPath: expandHome(codexPath) } : {}),
+    ...(codexPath ? { codexPath: expand(codexPath) } : {}),
+    ...(nonEmpty(json.cursorPath) ? { cursorPath: expand(nonEmpty(json.cursorPath)!) } : {}),
+    ...(nonEmpty(json.opencodePath) ? { opencodePath: expand(nonEmpty(json.opencodePath)!) } : {}),
+    ...(nonEmpty(json.grokPath) ? { grokPath: expand(nonEmpty(json.grokPath)!) } : {}),
     codexArgs: Array.isArray(json.codexArgs) ? json.codexArgs.filter((a): a is string => typeof a === 'string') : [],
-    codexMainDir: expandHome(env.THREADBEAR_CODEX_MAIN_DIR || '~/.codex'),
-    tokenStatsLimitsFile: expandHome(
+    codexMainDir: expand(env.THREADBEAR_CODEX_MAIN_DIR || '~/.codex'),
+    tokenStatsLimitsFile: expand(
       env.THREADBEAR_TOKEN_STATS_LIMITS || '~/Library/Application Support/Token Stats/limits.json',
     ),
     cliUpdates: cliUpdatesConfig(json.cliUpdates, env.THREADBEAR_CLI_UPDATES),
     tokenTally: env.THREADBEAR_TOKEN_TALLY !== 'off',
     accountNotes: stringMap(json.accountNotes) ?? { ...DEFAULT_ACCOUNT_NOTES },
     poolFolders: folderMap(json.poolFolders) ?? { ...DEFAULT_POOL_FOLDERS },
+    ...((sb) => (sb ? { sandbox: sb } : {}))(readSandbox(json.sandbox, expand)),
     ...(Array.isArray(json.pools) && json.pools.length ? { pools: json.pools } : {}),
     sync: syncConfig(json.sync, env),
     secretCheck: json.secretCheck?.enabled === true,
-    ...connectorsConfig(json.connectors, env, expandHome(env.THREADBEAR_CLAUDE_MAIN_JSON || '~/.claude.json')),
+    ...connectorsConfig(json.connectors, env, expand(env.THREADBEAR_CLAUDE_MAIN_JSON || '~/.claude.json')),
   };
 }
 
 // THREADBEAR_CONNECTORS_URL wins (empty or "off" turns it off, for tests),
-// then runner.json, then the main login's `connectors` MCP server.
-function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsClient'> {
+// then runner.json, then the main login's `connectors` MCP server. The
+// gateway's calls carry its token, so a URL that isn't https (or plain
+// http to this Mac) leaves it off rather than falling back on the next.
+function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsClient' | 'connectorsRefused'> {
   const fromEnv = env.THREADBEAR_CONNECTORS_URL;
-  const url = fromEnv !== undefined ? (fromEnv.trim() && fromEnv.trim() !== 'off' ? gatewayBase(fromEnv.trim()) : undefined) : findGateway(raw, claudeJson);
+  const found = fromEnv !== undefined ? (fromEnv.trim() && fromEnv.trim() !== 'off' ? { url: fromEnv.trim(), from: 'THREADBEAR_CONNECTORS_URL' } : undefined) : gatewayUrlFrom(raw, claudeJson);
+  if (!found) return {};
+  const problem = credentialUrlProblem(found.url);
+  if (problem) return { connectorsRefused: `${found.from} ${problem}` };
+  const url = gatewayBase(found.url);
   if (!url) return {};
   const client = fromEnv !== undefined ? undefined : findGatewayClient(raw, claudeJson);
   return { connectorsUrl: url, ...(client ? { connectorsClient: client } : {}) };
 }
 
 // THREADBEAR_SYNC=off wins over runner.json; THREADBEAR_SYNC_URL points a
-// test or dev runner at its own deployment.
+// test or dev runner at its own deployment. Every post carries the runner
+// key and thread text, so a URL that isn't https (or plain http to this
+// Mac, a local backend) isn't used: sync stays off and says why, rather
+// than falling back on runner.json's.
 function syncConfig(raw: RunnerJson['sync'], env: NodeJS.ProcessEnv): Config['sync'] {
-  const url = nonEmpty(env.THREADBEAR_SYNC_URL) ?? nonEmpty(raw?.url);
+  const fromEnv = nonEmpty(env.THREADBEAR_SYNC_URL);
+  const url = fromEnv ?? nonEmpty(raw?.url);
   const out: Config['sync'] = { enabled: env.THREADBEAR_SYNC === 'off' ? false : raw?.enabled !== false };
-  if (url) out.url = url;
+  const problem = url ? credentialUrlProblem(url) : undefined;
+  if (problem) out.urlRefused = `${fromEnv ? 'THREADBEAR_SYNC_URL' : 'sync.url in runner.json'} ${problem}`;
+  else if (url) out.url = url;
+  // Where the website is, for a self-hosted backend, which serves it on a
+  // port of its own (docs/self-hosting.md). A cloud deployment leaves it
+  // out: its site is the .convex.site twin of url.
+  const site = nonEmpty(raw?.site);
+  if (site) out.site = site;
   const name = nonEmpty(raw?.name);
   if (name) out.name = name;
   const runnerId = nonEmpty(raw?.runnerId);
   if (runnerId) out.runnerId = runnerId;
   const icon = nonEmpty(raw?.icon);
   if (icon) out.icon = icon;
-  const rpcUrl = nonEmpty(raw?.rpcUrl);
-  if (rpcUrl) out.rpcUrl = rpcUrl;
   if (raw?.pastedPictures === false) out.pastedPictures = false;
+  // Unset stays unset: an install from before full sync was the default is
+  // asked, never switched on by an update (docs/full-convex.md step 6).
   if (raw?.full === true) out.full = true;
+  else if (raw?.full === false) out.full = false;
+  const asked = nonEmpty(raw?.fullAsked);
+  if (asked) out.fullAsked = asked;
+  if (raw?.usageWarning === false) out.usageWarning = false;
   return out;
 }
 
@@ -357,6 +589,7 @@ function cliUpdatesConfig(raw: Partial<CliUpdatesConfig> | undefined, envValue: 
     checkMinutes: count(raw?.checkMinutes, DEFAULT_CLI_UPDATES.checkMinutes, 1),
     // Fewer than 2 would leave nothing for "Go back".
     keepCodexVersions: count(raw?.keepCodexVersions, DEFAULT_CLI_UPDATES.keepCodexVersions, 2),
+    extra: extraUpdatesFrom(raw?.extra, envValue),
   };
 }
 

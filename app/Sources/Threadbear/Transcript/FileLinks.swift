@@ -1,6 +1,43 @@
 import AppKit
 import ThreadbearCore
 
+/// How a Markdown file shows in the panel: Preview draws it as a page
+/// (headings, lists, tables, pictures), Markdown is its raw text, ready to
+/// type in. The menu in the panel's bar switches one file and remembers the
+/// choice for the next (Wayne, 7 Nov: he wanted to read a `.md` like a doc,
+/// and to flip to its text from the same place).
+enum MarkdownView: String, CaseIterable {
+    case preview
+    case markdown
+
+    static let key = "filesMarkdownView"
+
+    static var current: MarkdownView {
+        get { UserDefaults.standard.string(forKey: key).flatMap(MarkdownView.init(rawValue:)) ?? .preview }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+    }
+
+    var title: String {
+        switch self {
+        case .preview: "Preview"
+        case .markdown: "Markdown"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .preview: "doc.richtext"
+        case .markdown: "chevron.left.forwardslash.chevron.right"
+        }
+    }
+
+    /// Whether a file opens with its raw text up for typing: a Markdown
+    /// file once Markdown was the last pick. Anything else opens to read.
+    static func opensRaw(path: String, markdown: MarkdownView = current) -> Bool {
+        PreviewRules.isMarkdown(path) && markdown == .markdown
+    }
+}
+
 /// What a file link in the transcript can do, from its right-click menu.
 /// The menu also sets which one a plain click does.
 enum FileLinkAction: String, CaseIterable {
@@ -19,8 +56,8 @@ enum FileLinkAction: String, CaseIterable {
     }
 
     /// What a click on a file link in the transcript does: ⌘ always means
-    /// its app, and so does a project file on this Mac (a copy fetched from
-    /// another Mac has none of its media, so that's left to the pane).
+    /// its app, and so does a project file on this Mac (another Mac's is
+    /// left to the pane).
     static func forClick(on path: String, commandKey: Bool, remote: Bool, appFor: (URL) -> URL? = defaultApp) -> FileLinkAction {
         if commandKey { return .app }
         return !remote && opensInItsApp(path, appFor: appFor) ? .app : click
@@ -29,12 +66,17 @@ enum FileLinkAction: String, CaseIterable {
     /// A project file with an app here to open it. Asking for the app means
     /// a missing file, or a Mac without that app, still gets the pane and
     /// its "isn't there any more" rather than a click that does nothing.
+    /// The file itself counts, not the name a symlink gives it: a
+    /// `project.tandem` linked to a `.command` isn't a project (Daybreak,
+    /// 7 Nov). OpenGate looks again before anything opens.
     static func opensInItsApp(_ path: String, appFor: (URL) -> URL? = defaultApp) -> Bool {
-        PreviewRules.isAppProject(path) && appFor(URL(fileURLWithPath: path)) != nil
+        guard PreviewRules.isAppProject(path) else { return false }
+        let real = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        return PreviewRules.isAppProject(real.path) && appFor(real) != nil
     }
 
     static func defaultApp(_ url: URL) -> URL? {
-        FileManager.default.fileExists(atPath: url.path) ? NSWorkspace.shared.urlForApplication(toOpen: url) : nil
+        FileManager.default.fileExists(atPath: url.path) ? OpenGate.appFor(url) : nil
     }
 
     /// The app macOS opens `path` in, for "Open in Xcode".
@@ -137,8 +179,11 @@ final class FileLinkMenu: NSObject {
 
     @objc private func copyPath() {
         guard let path else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
+        // The app's pasteboard, as its other Copy items use: a scripted
+        // run's own, so a script's copies leave Mike's clipboard be.
+        let pasteboard = AppModel.shared.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(path, forType: .string)
     }
 }
 
@@ -192,25 +237,40 @@ enum WebLinkAction: String, CaseIterable {
 }
 
 /// The right-click menu on a web link in the transcript: browser or
-/// panel, Copy Link, and "Default", like FileLinkMenu.
+/// panel, Copy Link, and "Default", like FileLinkMenu. With more than one
+/// Chrome profile open, the browser item is one per profile.
 @MainActor
 final class WebLinkMenu: NSObject {
     let url: URL
     let open: (URL, WebLinkAction) -> Void
+    let profiles: [ChromeProfile]
+    let openInProfile: (URL, ChromeProfile) -> Void
 
-    init(url: URL, open: @escaping (URL, WebLinkAction) -> Void) {
+    init(
+        url: URL,
+        open: @escaping (URL, WebLinkAction) -> Void,
+        profiles: [ChromeProfile] = ChromeProfiles.open(),
+        openInProfile: @escaping (URL, ChromeProfile) -> Void = { url, profile in MainActor.assumeIsolated { ChromeProfiles.open(url, in: profile) } }
+    ) {
         self.url = url
         self.open = open
+        self.profiles = profiles
+        self.openInProfile = openInProfile
     }
 
     func menu() -> NSMenu {
         let menu = NSMenu()
-        for action in [WebLinkAction.browser, .panel] {
-            let item = NSMenuItem(title: action.title, symbol: action.symbol, action: #selector(openItem(_:)), target: self)
-            item.setIcon(action.image)
-            item.representedObject = action.rawValue
-            menu.addItem(item)
+        if profiles.isEmpty {
+            menu.addItem(actionItem(.browser))
+        } else {
+            for (index, profile) in profiles.enumerated() {
+                let item = NSMenuItem(title: ChromeProfiles.title(profile), symbol: WebLinkAction.browser.symbol, action: #selector(openProfile(_:)), target: self)
+                item.setIcon(ChromeProfiles.icon(profile))
+                item.tag = index
+                menu.addItem(item)
+            }
         }
+        menu.addItem(actionItem(.panel))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Copy Link", symbol: "link", action: #selector(copyLink), target: self))
         menu.addItem(.separator())
@@ -232,6 +292,18 @@ final class WebLinkMenu: NSObject {
 
     nonisolated(unsafe) private static var retainKey: UInt8 = 0
 
+    private func actionItem(_ action: WebLinkAction) -> NSMenuItem {
+        let item = NSMenuItem(title: action.title, symbol: action.symbol, action: #selector(openItem(_:)), target: self)
+        item.setIcon(action.image)
+        item.representedObject = action.rawValue
+        return item
+    }
+
+    @objc private func openProfile(_ item: NSMenuItem) {
+        guard profiles.indices.contains(item.tag) else { return }
+        openInProfile(url, profiles[item.tag])
+    }
+
     @objc private func openItem(_ item: NSMenuItem) {
         guard let action = (item.representedObject as? String).flatMap(WebLinkAction.init(rawValue:)) else { return }
         open(url, action)
@@ -243,7 +315,8 @@ final class WebLinkMenu: NSObject {
     }
 
     @objc private func copyLink() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        let pasteboard = AppModel.shared.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(url.absoluteString, forType: .string)
     }
 }

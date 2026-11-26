@@ -139,7 +139,9 @@ cd threadbear
 
 Setup checks your Mac, logs you in to Convex, makes a Convex project in your
 account and deploys the backend and website to it, then builds and installs
-the runner and the Mac app. If something goes wrong, fix it and run setup
+the runner and the Mac app. Messages go to that deployment; tool output stays on
+your Mac until you pair a phone or add a machine, when Threadbear offers to send
+that too (scrubbed first, not a guarantee) so they can show it. If something goes wrong, fix it and run setup
 again: it only does what's missing. `./threadbear setup --dry-run` shows what
 it would do first.
 
@@ -197,4 +199,5 @@ Where things are:
 ## Licence
 
 MIT, see [LICENSE](LICENSE). The fonts and icons under `site/` keep their own
-licences, beside them.
+licences, beside them, as does [Pele](https://pele.run/) (MIT), the diagram
+library bundled in the Mac and iPhone apps (`Rich/pele-LICENSE.txt`).
