@@ -23,3 +23,4 @@ Away is currently a local Claude permission hook plus a patch that exposes its s
 - The standalone Codex binary reports its version and can use `codex update` under the selected CLI update policy. Other manually configured binaries retain upstream’s behavior.
 - Check that Fleet Listen stays off inside threads, that Fleet, Away, and NEOCRM still load, and that NEOCRM’s scheduled checks use the intended scripts and trust scope. Use local fixtures or read-only probes when checking these workflows. A check needs a separate go-ahead if it would change project or account data.
 - Confirm that the shared build fixes still work, including Node selection, SwiftPM without a Keychain prompt, and pasting an image in both the composer and an answer box.
+- Use a Rust toolchain supported by the release when checking the desktop app. If the Mac’s default is too old, select a separate toolchain for the check and keep the Mac’s default in place.
