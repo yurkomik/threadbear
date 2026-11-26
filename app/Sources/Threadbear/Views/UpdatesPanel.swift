@@ -109,6 +109,7 @@ struct UpdatesPanel: View {
                         if UpdatesText.runnerAvailable(runner) {
                             Button("Install") { app.installRunnerUpdate(commit: runner.installCommit) }
                                 .tip("Build this runner update and switch to it. Turns in progress finish first.")
+                                .busy(app.isBusy(BusyKey.installRunnerUpdate))
                         }
                         if let old = lines[1] {
                             line(old)

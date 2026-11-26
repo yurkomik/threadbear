@@ -44,11 +44,12 @@ extension AppModel {
 
     func installRunnerUpdate(commit: String?) {
         guard let client else { return }
-        Task {
+        whileBusy(BusyKey.installRunnerUpdate) { [self] in
             do {
-                _ = try await client.installRunnerUpdate(commit: commit)
+                let started = try await client.installRunnerUpdate(commit: commit)
+                if !started { flashDone("This update is no longer available.") }
             } catch {
-                AppLog.write("rpc", "runner.installUpdate failed: \(error.localizedDescription)")
+                show(error)
             }
         }
     }

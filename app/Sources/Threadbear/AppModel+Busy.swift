@@ -26,6 +26,7 @@ enum BusyKey {
     static let newProject = "newProject"
     static let pauseLibrarian = "pauseLibrarian"
     static let checkClis = "checkClis"
+    static let installRunnerUpdate = "installRunnerUpdate"
     static let refreshRunners = "refreshRunners"
     static let refreshConnectors = "refreshConnectors"
     static let startRunner = "startRunner"

@@ -24,7 +24,7 @@ final class EveryClickShowsTests: XCTestCase {
     private static let changing: Set<String> = [
         "send", "editMessage", "createThread", "hibernateWhen", "removeHighlight", "runAction", "trustPatches",
         "interrupt", "updateThread", "share", "tickAsk", "respond", "answerStartRequest", "approvePlan",
-        "answerSecret", "checkClis", "updateCli", "setCliPolicy", "createSchedule", "updateSchedule",
+        "answerSecret", "checkClis", "installRunnerUpdate", "updateCli", "setCliPolicy", "createSchedule", "updateSchedule",
         "deleteSchedule", "setRunnerOrder", "runSchedule", "createProject", "updateProject", "setProjectIcon",
         "mergeProject", "deleteProject", "deleteThread", "setThreadProjects", "runLibrarian", "updateLibrarian", "savePools", "moveThread", "cancelMove",
     ]
